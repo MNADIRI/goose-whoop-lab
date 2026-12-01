@@ -118,8 +118,10 @@ Références : [ActivityKit — Displaying live data](https://developer.apple.co
   Toucher la carte ouvre la séance (`gooseswift://sport/live`). Séances libres : sport, durée, mesure utile.
 - **Voix** (`SportVoiceCoach`) : `AVSpeechSynthesizer` local, session `.playback` + `.voicePrompt` +
   `.mixWithOthers` (`.duckOthers` en option), libérée après chaque consigne ; mode audio d'arrière-plan. Annonce à
-  chaque phase, préavis 10 s avant un effort, bip au départ des sprints (pas de parole pendant), cible dite au premier
-  effort puis seulement si elle change, « Séance prévue terminée », départ et fin des séances libres. Aucune annonce
+  chaque phase (« Échauffement, 15 minutes, à 5 minutes 50 au kilomètre. », « Premier bloc sur 6, 90 secondes, à
+  3 minutes 45 au kilomètre. », « Repos à 5 minutes 50 au kilomètre, 2 minutes. », « Deuxième bloc, à … », « Dernier
+  bloc, à … » : nombre de blocs et durée annoncés au premier bloc seulement, allure = milieu de la plage), préavis 10 s
+  avant un bloc, bip au départ des sprints (pas de parole pendant), « Séance prévue terminée », départ et fin des séances libres. Aucune annonce
   rejouée en retard (fenêtre 5 s), file vidée à l'arrêt, à l'annulation et sur interruption audio. Réglages dans
   Sport › Réglages : annonces, atténuation, voix française (premium d'abord), « Écouter un exemple ».
 

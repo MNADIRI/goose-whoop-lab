@@ -564,7 +564,7 @@ final class SportVoiceCoach: NSObject, AVSpeechSynthesizerDelegate {
   }
 
   func preview() {
-    say("Allure objectif 1 sur 6. 90 secondes, entre 3 minutes 42 et 3 minutes 48 au kilomètre.", replacing: true, force: true)
+    say("Premier bloc sur 6, 90 secondes, à 3 minutes 45 au kilomètre.", replacing: true, force: true)
   }
 
   func cancelAll() {

@@ -1959,12 +1959,20 @@ fn say_duration(sec: f64) -> String {
     if r == 0 { format!("{m} {unit}") } else { format!("{m} {unit} {r}") }
 }
 
+/// Spoken target: the middle of the pace band ("à 3 minutes 45 au kilomètre"), or the heart-rate band.
 fn say_target(p: &Value) -> Option<String> {
     match (p["pace_lo"].as_f64(), p["pace_hi"].as_f64(), p["hr_lo"].as_f64(), p["hr_hi"].as_f64()) {
-        (Some(a), Some(b), _, _) => Some(format!("entre {} et {} au kilomètre", say_pace(a), say_pace(b))),
-        (_, _, Some(a), Some(b)) => Some(format!("pouls entre {a:.0} et {b:.0}")),
+        (Some(a), Some(b), _, _) => Some(format!("à {} au kilomètre", say_pace((a + b) / 2.0))),
+        (_, _, Some(a), Some(b)) => Some(format!("à un pouls de {a:.0} à {b:.0}")),
         _ => None,
     }
+}
+
+/// "Premier", "Deuxième" ... ; "12e" beyond twenty.
+fn ordinal(n: u64) -> String {
+    const W: [&str; 20] = ["Premier", "Deuxième", "Troisième", "Quatrième", "Cinquième", "Sixième", "Septième", "Huitième", "Neuvième", "Dixième",
+        "Onzième", "Douzième", "Treizième", "Quatorzième", "Quinzième", "Seizième", "Dix-septième", "Dix-huitième", "Dix-neuvième", "Vingtième"];
+    W.get((n as usize).wrapping_sub(1)).map_or(format!("{n}e"), |w| w.to_string())
 }
 
 fn cue_target(p: &Value) -> Option<String> {
@@ -1984,47 +1992,54 @@ fn cue_target(p: &Value) -> Option<String> {
 /// efforts only), short (effort < 60 s: a beep instead of words while sprinting).
 pub fn guide_phases(prescription: &Value) -> Value {
     let Some(steps) = prescription["steps"].as_array() else { return json!([]) };
+    // the easy pace of the session (warm-up / footing) is the pace of the jogged recoveries
+    let easy = steps.iter().find(|st| st["work_min"].is_null() && st["pace_lo"].is_number()).and_then(say_target);
     let mut out: Vec<Value> = Vec::new();
     let mut t = 0.0;
-    let mut last_target: Option<String> = None;
     for (i, st) in steps.iter().enumerate() {
         let Some(minutes) = st["minutes"].as_f64().filter(|m| m.is_finite() && *m > 0.0) else { continue };
         let reps = st["reps"].as_u64().unwrap_or(1).clamp(1, 60);
         let cycle = minutes * 60.0;
         let label = st["label"].as_str().unwrap_or("Bloc");
         let targets = json!({"pace_lo": st["pace_lo"], "pace_hi": st["pace_hi"], "hr_lo": st["hr_lo"], "hr_hi": st["hr_hi"]});
+        let target = cue_target(st);
+        let spoken = say_target(st);
+        let with_targets = |mut ph: Value| -> Value {
+            if let (Some(o), Some(tg)) = (ph.as_object_mut(), targets.as_object()) { for (k, v) in tg { o.insert(k.clone(), v.clone()); } }
+            ph
+        };
         let work = st["work_min"].as_f64().filter(|w| w.is_finite() && *w > 0.0).map(|w| (w * 60.0).min(cycle));
         match work {
             Some(w) => {
                 let work_label = st["work_label"].as_str().unwrap_or("Effort");
                 let rest_label = st["rest_label"].as_str().unwrap_or("Récupération");
+                let walk = rest_label.to_lowercase().contains("march");
                 let short = w < 60.0;
-                let target = cue_target(st);
                 for r in 1..=reps {
-                    let first = r == 1 || target != last_target;
-                    let say = if short { String::new() } else {
-                        let mut x = format!("{work_label} {r} sur {reps}.");
-                        if first {
-                            x += &format!(" {}", say_duration(w));
-                            if let Some(t) = say_target(st) { x += &format!(", {t}") }
-                            x += ".";
-                        }
-                        x
+                    // "Premier bloc sur 6", then "Deuxième bloc", ..., "Dernier bloc"
+                    let name = if reps == 1 { "Bloc".to_string() } else if r == 1 { format!("Premier bloc sur {reps}") }
+                        else if r == reps { "Dernier bloc".to_string() } else { format!("{} bloc", ordinal(r)) };
+                    let what = match (&spoken, short) {
+                        (_, true) => format!("{}, {}", work_label.to_lowercase(), say_duration(w)),
+                        (Some(s), false) if r == 1 => format!("{}, {s}", say_duration(w)),
+                        (Some(s), false) => s.clone(),
+                        (None, false) if r == 1 => say_duration(w),
+                        (None, false) => String::new(),
                     };
-                    let pre_say = if short {
-                        format!("{work_label} de {}, départ au bip dans dix secondes.", say_duration(w))
-                    } else { format!("{work_label} {r} dans dix secondes.") };
-                    let mut ph = json!({"kind": "work", "title": work_label, "rep": r, "reps": reps, "start_s": t, "dur_s": w,
-                        "cue": target, "say": say, "pre_say": pre_say, "short": short});
-                    if let (Some(o), Some(tg)) = (ph.as_object_mut(), targets.as_object()) { for (k, v) in tg { o.insert(k.clone(), v.clone()); } }
-                    out.push(ph);
-                    last_target = target.clone();
+                    let say = if short { String::new() } else if what.is_empty() { format!("{name}.") } else { format!("{name}, {what}.") };
+                    let pre_say = if short { format!("{name}, {what}, départ au bip dans dix secondes.") }
+                        else { format!("{name} dans dix secondes.") };
+                    out.push(with_targets(json!({"kind": "work", "title": work_label, "rep": r, "reps": reps, "start_s": t, "dur_s": w,
+                        "cue": target, "say": say, "pre_say": pre_say, "short": short})));
                     if cycle - w >= 1.0 {
-                        let mut say = if r == reps { format!("Dernier effort terminé. {rest_label}, {}.", say_duration(cycle - w)) }
-                            else { format!("{rest_label}, {}.", say_duration(cycle - w)) };
+                        let mut say = match (&easy, walk) {
+                            (_, true) => format!("Repos en marchant, {}.", say_duration(cycle - w)),
+                            (Some(e), false) => format!("Repos {e}, {}.", say_duration(cycle - w)),
+                            (None, false) => format!("Repos en trottinant, {}.", say_duration(cycle - w)),
+                        };
                         if short && r < reps { say += " Prochain départ au bip."; }
-                        out.push(json!({"kind": "recovery", "title": rest_label, "rep": r, "reps": reps, "start_s": t + w, "dur_s": cycle - w,
-                            "cue": null, "say": say, "short": false}));
+                        out.push(json!({"kind": "recovery", "title": "Repos", "detail": rest_label, "rep": r, "reps": reps,
+                            "start_s": t + w, "dur_s": cycle - w, "cue": null, "say": say, "short": false}));
                     }
                     t += cycle;
                 }
@@ -2032,22 +2047,14 @@ pub fn guide_phases(prescription: &Value) -> Value {
             None => {
                 let kind = if label.starts_with("Retour") { "cooldown" } else if i == 0 && label.starts_with("Échauffement") { "warmup" }
                     else if reps > 1 { "block" } else { "steady" };
-                let target = cue_target(st);
+                let title = match kind { "warmup" => "Échauffement", "cooldown" => "Retour au calme", _ => label };
                 for r in 1..=reps {
-                    let mut say = if reps > 1 { format!("{label}, {r} sur {reps}, {}", say_duration(cycle)) } else { format!("{label}, {}", say_duration(cycle)) };
-                    if r == 1 || target != last_target {
-                        match (kind, say_target(st)) {
-                            ("warmup" | "cooldown", _) => say += ", allure facile",
-                            (_, Some(t)) => say += &format!(", {t}"),
-                            _ => {}
-                        }
-                    }
+                    let mut say = if reps > 1 { format!("{title}, {r} sur {reps}, {}", say_duration(cycle)) } else { format!("{title}, {}", say_duration(cycle)) };
+                    if let Some(s) = &spoken { say += &format!(", {s}") }
                     say += ".";
                     let mut ph = json!({"kind": kind, "title": label, "start_s": t, "dur_s": cycle, "cue": target, "say": say, "short": false});
                     if reps > 1 { ph["rep"] = json!(r); ph["reps"] = json!(reps); }
-                    if let (Some(o), Some(tg)) = (ph.as_object_mut(), targets.as_object()) { for (k, v) in tg { o.insert(k.clone(), v.clone()); } }
-                    out.push(ph);
-                    last_target = target.clone();
+                    out.push(with_targets(ph));
                     t += cycle;
                 }
             }
@@ -2182,20 +2189,24 @@ mod tests {
         let a = ph.as_array().unwrap();
         assert_eq!(a.len(), 1 + 12 + 1);
         assert_eq!(a[0]["kind"], "warmup");
-        assert_eq!(a[0]["say"], "Échauffement, 15 minutes, allure facile.");
+        assert_eq!(a[0]["say"], "Échauffement, 15 minutes, à 5 minutes 50 au kilomètre.");
         assert_eq!(a[1]["kind"], "work");
         assert_eq!(a[1]["start_s"], 900.0);
-        assert_eq!(a[1]["say"], "Allure objectif 1 sur 6. 90 secondes, entre 3 minutes 42 et 3 minutes 48 au kilomètre.");
+        // the number of blocks only with the first one, its duration once
+        assert_eq!(a[1]["say"], "Premier bloc sur 6, 90 secondes, à 3 minutes 45 au kilomètre.");
+        assert_eq!(a[1]["pre_say"], "Premier bloc sur 6 dans dix secondes.");
         assert_eq!(a[2]["kind"], "recovery");
         assert_eq!(a[2]["start_s"], 990.0);
-        assert_eq!(a[2]["say"], "Trot, 2 minutes.");
-        // the target is said once, then only the repetition
-        assert_eq!(a[3]["say"], "Allure objectif 2 sur 6.");
+        assert_eq!(a[2]["say"], "Repos à 5 minutes 50 au kilomètre, 2 minutes.");
+        assert_eq!(a[3]["say"], "Deuxième bloc, à 3 minutes 45 au kilomètre.");
         assert_eq!(a[3]["start_s"], 1110.0);
-        // the last recovery exists and says the efforts are over
+        assert_eq!(a[9]["say"], "Cinquième bloc, à 3 minutes 45 au kilomètre.");
+        assert_eq!(a[11]["say"], "Dernier bloc, à 3 minutes 45 au kilomètre.");
+        assert_eq!(a[11]["pre_say"], "Dernier bloc dans dix secondes.");
+        // the last recovery exists
         assert_eq!(a[12]["kind"], "recovery");
-        assert_eq!(a[12]["say"], "Dernier effort terminé. Trot, 2 minutes.");
         assert_eq!(a[13]["kind"], "cooldown");
+        assert_eq!(a[13]["say"], "Retour au calme, 10 minutes, à 5 minutes 50 au kilomètre.");
         assert_eq!(a[13]["start_s"], 900.0 + 6.0 * 210.0);
         // sprints: no words while sprinting, a beep announced beforehand
         let strides = json!({"steps": [
@@ -2203,11 +2214,12 @@ mod tests {
             {"label": "Accélération 20 s, retour en marchant", "minutes": 1.5, "reps": 4, "work_min": 0.3333333, "work_label": "Accélération", "rest_label": "Retour en marchant"},
         ]});
         let s = guide_phases(&strides);
-        assert_eq!(s[0]["say"], "Footing, 20 minutes, pouls entre 130 et 145.");
+        assert_eq!(s[0]["say"], "Footing, 20 minutes, à un pouls de 130 à 145.");
         assert_eq!(s[1]["short"], true);
         assert_eq!(s[1]["say"], "");
-        assert_eq!(s[1]["pre_say"], "Accélération de 20 secondes, départ au bip dans dix secondes.");
-        assert_eq!(s[2]["say"], "Retour en marchant, 70 secondes. Prochain départ au bip.");
+        assert_eq!(s[1]["pre_say"], "Premier bloc sur 4, accélération, 20 secondes, départ au bip dans dix secondes.");
+        assert_eq!(s[2]["say"], "Repos en marchant, 70 secondes. Prochain départ au bip.");
+        assert_eq!(s[7]["pre_say"], "Dernier bloc, accélération, 20 secondes, départ au bip dans dix secondes.");
         // a repeated step without work_min is not split by guessing; invalid steps are skipped
         let legacy = json!({"steps": [{"label": "3 min vite, 2 min trot", "minutes": 5, "reps": 3}, {"label": "x", "minutes": -1}, {"label": "y"}]});
         let l = guide_phases(&legacy);
@@ -2215,6 +2227,8 @@ mod tests {
         assert_eq!(l[1]["kind"], "block");
         assert_eq!(l[1]["say"], "3 min vite, 2 min trot, 2 sur 3, 5 minutes.");
         assert_eq!(guide_phases(&json!({})), json!([]));
+        assert_eq!(ordinal(2), "Deuxième");
+        assert_eq!(ordinal(25), "25e");
         // every generated session expands with continuous boundaries
         let p = paces(Some(45.0), 170.0, 190.0, Some(280.0), 225.0);
         for sess in [intervals(&p, 5, 3.0), threshold(&p, 3, 8.0), fartlek(&p, 40.0, 6), hills(&p, 40.0, 6), goal_reps(&p, 8), race_pace(&p, 3, 10.0)] {
