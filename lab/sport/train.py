@@ -2,7 +2,9 @@
 
 Reads whoop-lab/sport/sessions.jsonl, trains a multinomial logistic regression on the engine's
 session features (Rust/core/src/sport.rs FEATURES), evaluates it leave-one-session-out against the
-rules-v1 predictions stored with each session, and writes models/<version>.json. The app installs
+deployed predictions stored with each session. Writes to models/ only when the
+candidate beats the deployed baseline on macro recall and preserves accuracy.
+Other fits remain in candidates/ for offline review. The app installs
 the newest file of that folder at its next dataset export (sport.install_model) and every later
 prediction records the model version.
 
@@ -44,25 +46,38 @@ def main(root):
     if not np.isfinite(X).all():
         sys.exit("non-finite features: repair the dataset before training")
     y = np.array([CLASSES.index(r["label_type"]) for r in rows])
-    rules_ok = np.mean([r.get("predicted_type") == r["label_type"] for r in rows])
-    ok = 0
+    baseline = np.array([r.get("predicted_type") for r in rows])
+    predictions = np.empty_like(y)
     for i in range(len(rows)):
         tr = np.arange(len(rows)) != i
         mu, sd = X[tr].mean(0), X[tr].std(0) + 1e-6
         W, b = fit((X[tr] - mu) / sd, y[tr])
-        ok += int(np.argmax(((X[i] - mu) / sd) @ W.T + b) == y[i])
-    loso = ok / len(rows)
+        predictions[i] = np.argmax(((X[i] - mu) / sd) @ W.T + b)
+    candidate_ok = predictions == y
+    deployed_ok = baseline == np.asarray(CLASSES)[y]
+    loso = float(candidate_ok.mean())
+    recalls = {}
+    for idx, label in enumerate(CLASSES):
+        mask = y == idx
+        if mask.any():
+            recalls[label] = {"n": int(mask.sum()), "candidate": float(candidate_ok[mask].mean()),
+                              "deployed": float(deployed_ok[mask].mean())}
+    complete = all(recalls.get(k, {}).get("n", 0) >= 2 for k in CLASSES)
+    improved = sum(r["candidate"] - r["deployed"] for r in recalls.values()) > 0
+    promote = complete and all(p in CLASSES for p in baseline) and improved and loso >= deployed_ok.mean()
     mu, sd = X.mean(0), X.std(0) + 1e-6
     W, b = fit((X - mu) / sd, y)
-    version = time.strftime("personal-logreg-%Y%m%d-%H%M")
+    version = f"personal-logreg-{time.time_ns()}"
     model = {"version": version, "kind": "logreg", "params": {"features": FEATURES, "classes": CLASSES, "mean": mu.tolist(), "std": sd.tolist(), "weights": W.tolist(), "bias": b.tolist()},
-             "metrics": {"n_sessions": len(rows), "loso_accuracy": round(loso, 3), "rules_v1_accuracy": round(float(rules_ok), 3)}}
-    os.makedirs(os.path.join(root, "models"), exist_ok=True)
-    out = os.path.join(root, "models", version + ".json")
-    json.dump(model, open(out, "w"), indent=1)
-    print(f"{len(rows)} sessions | leave-one-session-out {loso:.0%} vs rules-v1 {rules_ok:.0%} -> {out}")
-    if loso < rules_ok:
-        print("personal model is not better than the rules yet: delete the file to keep rules-v1")
+             "metrics": {"n_sessions": len(rows), "loso_accuracy": round(loso, 3), "deployed_accuracy": round(float(deployed_ok.mean()), 3), "recall_by_class": recalls}}
+    folder = os.path.join(root, "models" if promote else "candidates")
+    os.makedirs(folder, exist_ok=True)
+    out = os.path.join(folder, version + ".json")
+    with open(out + ".tmp", "w") as stream:
+        json.dump(model, stream, indent=1)
+    os.replace(out + ".tmp", out)
+    print(f"{len(rows)} sessions | leave-one-session-out {loso:.0%} vs deployed {deployed_ok.mean():.0%} -> {out}")
+
 
 
 if __name__ == "__main__":
