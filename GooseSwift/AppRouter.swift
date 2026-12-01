@@ -4,6 +4,7 @@ import SwiftUI
 struct PlannedStart: Equatable {
   let kind: SportKind
   let title: String
+  let prescription: Data?
 }
 
 @MainActor

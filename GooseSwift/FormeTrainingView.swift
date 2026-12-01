@@ -25,6 +25,7 @@ struct TrainingSession: Identifiable {
   let kind: String
   let title: String
   let summary: String
+  let prescription: Data?
   let purpose: String
   let minutes: Double
   let km: Double?
@@ -34,6 +35,7 @@ struct TrainingSession: Identifiable {
   let steps: [TrainingStep]
 
   init(_ j: J, index: Int = 0) {
+    prescription = (j.v as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .sortedKeys) }
     kind = j["kind"].s ?? "rest"
     title = j["title"].s ?? "Séance"
     id = "\(index)-\(kind)-\(title)"
@@ -284,7 +286,7 @@ struct FormeSportView: View {
       router.plannedStart = nil
       return
     }
-    router.plannedStart = PlannedStart(kind: k, title: s.title)
+    router.plannedStart = PlannedStart(kind: k, title: s.title, prescription: s.prescription)
   }
 
   // MARK: week strip

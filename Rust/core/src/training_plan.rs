@@ -738,7 +738,11 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                         if *h < 0.90 * ph.lthr { a.low_min += 1.0 } else if *h < 0.95 * ph.lthr { a.mid_min += 1.0 } else { a.high_min += 1.0 }
                     },
                 }
-                a.runs.push(json!({"id": id, "start": start, "minutes": round(minutes, 0), "moving_min": round(moving, 1), "distance_m": dist,
+                let prescription: Option<(i64, String)> = conn.query_row(
+                    "SELECT started_at, session_json FROM sport_prescriptions WHERE session_id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let started = prescription.as_ref().map(|p| p.0);
+                let prescribed = prescription.and_then(|p| serde_json::from_str::<Value>(&p.1).ok());
+                a.runs.push(json!({"prescription": prescribed, "planned_start": started,"id": id, "start": start, "minutes": round(minutes, 0), "moving_min": round(moving, 1), "distance_m": dist,
                                    "hr_mean": m["hr"]["moving_mean"].as_f64().or(sm["hr_mean"].as_f64()),
                                    "pace_s_km": m["gps"]["pace_s_km"].as_f64().or(sm["gps"]["pace_s_per_km"].as_f64()), "gap_s_km": m["gps"]["gap_s_km"],
                                    "ef": m["physio"]["ef"], "decoupling_pct": m["physio"]["decoupling_pct"], "vdot_est": m["physio"]["vdot_est"],
@@ -789,7 +793,7 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
     let offset: f64 = steps.iter().take_while(|s| !std::ptr::eq(*s, main))
         .map(|s| s["minutes"].as_f64().unwrap_or_default() * s["reps"].as_f64().unwrap_or(1.0)).sum();
     let planned_work = work_minutes * reps;
-    let start = run["start"].as_f64()?;
+    let start = run["planned_start"].as_f64().or(run["start"].as_f64())?;
     let times = run["series"]["t"].as_array()?;
     let samples = |name: &str| -> Vec<f64> {
         let Some(values) = run["series"][name].as_array() else { return vec![] };
@@ -833,11 +837,9 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
 fn attach_executions(week: &mut Value, out: &mut serde_json::Map<String, Value>) {
     let Some(days) = week["days"].as_array_mut() else { return };
     for day in days.iter_mut() {
-        let planned = day["planned_sessions"].as_array().or(day["sessions"].as_array()).and_then(|a| a.iter().find(|x| x["run"] == true)).cloned();
-        let Some(planned) = planned else { continue };
         if let Some(runs) = day["actual"]["runs"].as_array_mut() {
             for r in runs.iter_mut() {
-                if let Some(e) = execution(r, &planned) {
+                if let Some(e) = execution(r, &r["prescription"]) {
                     if let Some(id) = r["id"].as_str() { out.insert(id.to_string(), e.clone()); }
                     r["execution"] = e;
                 }

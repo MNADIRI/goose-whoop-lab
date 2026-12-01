@@ -26,7 +26,7 @@ use crate::GooseResult;
 pub mod heat;
 pub mod metrics;
 
-pub const ENGINE_VERSION: &str = "sport-4"; // 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
+pub const ENGINE_VERSION: &str = "sport-5"; // 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
 pub const RULES_MODEL: &str = "rules-v1";
 pub const CLASSES: [&str; 4] = ["course", "tennis", "musculation", "autre"];
 /// Session feature vector (order is the contract with lab/sport/train.py and installed models).
@@ -52,6 +52,11 @@ pub fn ensure_tables(conn: &Connection) -> GooseResult<()> {
             label_type TEXT, label_status TEXT NOT NULL DEFAULT 'pending', analyzed_at INTEGER,
             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS sport_prescriptions (
+            session_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, session_json TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS delete_sport_prescription AFTER DELETE ON sport_sessions
+        BEGIN DELETE FROM sport_prescriptions WHERE session_id = OLD.id; END;
         CREATE TABLE IF NOT EXISTS sport_segments (
             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, start_ts REAL NOT NULL, end_ts REAL NOT NULL,
             reps_pred INTEGER, reps_label INTEGER, exercise_pred TEXT, exercise_conf REAL, exercise_label TEXT,
@@ -1637,7 +1642,7 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
             let f = session_features(&mins, &p, &recent_imu, &rs, rk.len(), start.max(now - 600), now);
             let pr = rules_v1(&f);
             let b = pr.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(3);
-            json!({"id": id, "start_ts": start, "label_type": label, "guess": CLASSES[b], "guess_p": round(pr[b], 2), "reps_last10": rs.iter().filter(|s| s.periodic).map(|s| s.reps).sum::<usize>(), "sets_last10": rs.iter().filter(|s| s.periodic).count(), "strokes_last10": rk.len()})
+            json!({"id": id, "start_ts": start, "planned_start": st["planned_start"], "prescription": st["prescription"], "label_type": label, "guess": CLASSES[b], "guess_p": round(pr[b], 2), "reps_last10": rs.iter().filter(|s| s.periodic).map(|s| s.reps).sum::<usize>(), "sets_last10": rs.iter().filter(|s| s.periodic).count(), "strokes_last10": rk.len()})
         }
         _ => Value::Null,
     };
@@ -1654,6 +1659,7 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
 
 #[derive(Debug, Deserialize)]
 pub struct ManualArgs {
+    pub prescription: Option<Value>,
     pub database_path: String,
     /// "start" or "stop"
     pub action: String,
@@ -1666,9 +1672,10 @@ pub struct ManualArgs {
 }
 
 pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
-    let conn = Connection::open(&args.database_path)?;
+    let mut conn = Connection::open(&args.database_path)?;
     ensure_tables(&conn)?;
     let now = args.now_unix.unwrap_or_else(now_s);
+    let conn = conn.transaction()?;
     let mut st = state_get(&conn, "engine")?.unwrap_or_else(|| json!({"state": "idle"}));
     match args.action.as_str() {
         "start" => {
@@ -1688,7 +1695,15 @@ pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
                 }
             };
             st = json!({"state": "active", "session_id": id, "active_start": now, "last_active": now, "manual": true});
+            if let Some(plan) = &args.prescription {
+                conn.execute("INSERT OR IGNORE INTO sport_prescriptions VALUES (?1, ?2, ?3)", params![id, now, plan.to_string()])?;
+                let (started, saved): (i64, String) = conn.query_row(
+                    "SELECT started_at, session_json FROM sport_prescriptions WHERE session_id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                st["planned_start"] = json!(started);
+                st["prescription"] = serde_json::from_str(&saved)?;
+            }
             state_set(&conn, "engine", &st)?;
+            conn.commit()?;
             Ok(json!({"state": "active", "session_id": id, "want_streams": true}))
         }
         "stop" => {
@@ -1697,6 +1712,7 @@ pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
             log_acq(&conn, Some(&id), false, now, "manual_stop")?;
             state_set(&conn, "engine", &json!({"state": "idle", "cooldown_until": now + 300}))?;
             let a = analyze_session(&conn, &id, args.age)?;
+            conn.commit()?;
             Ok(json!({"state": "idle", "session_id": id, "want_streams": false, "analysis": a}))
         }
         other => Err(crate::GooseError::Message(format!("unknown action {other}"))),

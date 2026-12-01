@@ -454,8 +454,10 @@ final class SportController: ObservableObject {
 
   // MARK: user actions
 
-  func startManual(_ kind: SportKind) {
-    call("sport.manual", ["action": "start", "sport": kind.rawValue]) { [weak self] r in
+  func startManual(_ kind: SportKind, prescription: Data? = nil) {
+    var args: [String: Any] = ["action": "start", "sport": kind.rawValue]
+    if let prescription { args["prescription"] = try? JSONSerialization.jsonObject(with: prescription) }
+    call("sport.manual", args) { [weak self] r in
       self?.state = r["state"] as? String ?? "active"
       if !(self?.capturing ?? true) { self?.setStreams(true) }
       self?.update()

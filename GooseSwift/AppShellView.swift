@@ -52,7 +52,7 @@ struct AppShellView: View {
           showLive = true
         } else if router.selectedTab == .sport, let p = router.plannedStart {
           // today's session is on screen: start it at once (GPS for a run), straight to the live view
-          model.sport.startManual(p.kind)
+          model.sport.startManual(p.kind, prescription: p.prescription)
           if p.kind == .course { model.activityLocationTracker.start(reset: true) }
           UIImpactFeedbackGenerator(style: .medium).impactOccurred()
           router.plannedStart = nil
