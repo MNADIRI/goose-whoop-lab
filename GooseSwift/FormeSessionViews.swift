@@ -224,7 +224,7 @@ struct FormeSessionView: View {
       HStack(spacing: 8) {
         MiniStat(label: "Moyen", value: FF.num(s.hrMean), unit: "bpm")
         MiniStat(label: "Max", value: FF.num(s.hrMax), unit: "bpm")
-        MiniStat(label: "Capteurs 100 Hz", value: FF.num(s.imuMinutes), unit: "min")
+        MiniStat(label: "IMU demandée", value: FF.num(s.imuMinutes), unit: "min")
       }
     }
     .padding(.top, 12)
@@ -374,7 +374,7 @@ struct FormeSessionView: View {
       ("Modèle", "Version qui a classé la séance", s.modelVersion ?? "—"),
       ("Confiance", "Probabilité du type retenu", s.confidence.map { "\(Int(($0 * 100).rounded())) %" } ?? "—"),
       ("Origine", "Détection automatique ou départ manuel", s.source.contains("manual") ? "Manuelle" : "Automatique"),
-      ("Capteurs 100 Hz", "Accéléromètre et gyroscope enregistrés", s.imuMinutes.map { "\(FF.num($0, 1)) min" } ?? "—"),
+      ("IMU demandée", "Accéléromètre et gyroscope enregistrés", s.imuMinutes.map { "\(FF.num($0, 1)) min" } ?? "—"),
       ("Pouls de repos · max", "Référence des zones", "\(FF.num(s.restHR)) · \(FF.num(s.maxHR)) bpm"),
       ("Séries détectées", "Mouvements répétitifs nommés", "\(s.sets ?? 0)"),
     ]
@@ -473,7 +473,7 @@ struct FormeStartSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Démarrer une activité").font(Forme.sans(24, .regular, relativeTo: .title2)).foregroundStyle(Forme.ink)
-      Text("Enregistrée dans Sport, capteurs du bracelet à 100 Hz.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+      Text("Le bracelet enregistre le pouls. Les mouvements sont échantillonnés à 100 Hz quand le flux IMU est actif.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
         .fixedSize(horizontal: false, vertical: true)
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
         ForEach(SportKind.allCases) { k in
@@ -522,13 +522,62 @@ struct FormeLiveSessionView: View {
   private var start: Date { (sport.current["start_ts"] as? Int).map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date() }
   private var running: Bool { sport.state == "active" || sport.state == "ending" }
 
+  @State private var aboveTargetSince: Date?
+  @State private var previousTarget: String?
+  @State private var previousSample: Date?
+
+  private func freshHR(_ now: Date) -> Int? {
+    guard running, ble.connectionState == "ready", let at = ble.liveHeartRateUpdatedAt,
+          (0...10).contains(now.timeIntervalSince(at)) else { return nil }
+    return ble.liveHeartRateBPM
+  }
+
+  private func block(at date: Date) -> (label: String, target: String?, ceiling: Double?, key: String)? {
+    let current = J(sport.current)
+    guard running, let epoch = current["planned_start"].d else { return nil }
+    var seconds = date.timeIntervalSince1970 - epoch
+    guard seconds >= 0 else { return nil }
+    for (index, step) in current["prescription"]["steps"].arr.enumerated() {
+      guard let minutes = step["minutes"].d, minutes > 0 else { continue }
+      let cycle = minutes * 60
+      let reps = max(1, step["reps"].i ?? 1)
+      if seconds >= cycle * Double(reps) { seconds -= cycle * Double(reps); continue }
+      let rep = Int(seconds / cycle) + 1
+      let age = seconds.truncatingRemainder(dividingBy: cycle)
+      let work = min(cycle, (step["work_min"].d ?? minutes) * 60)
+      let rest = age >= work
+      let label = rest ? "Récupération entre efforts" : (step["label"].s ?? "Bloc prévu")
+      let title = reps > 1 ? "\(label) · \(rep)/\(reps)" : label
+      let pace = TF.paceRange(step["pace_lo"].d, step["pace_hi"].d)
+      let hr = step["hr_lo"].d.flatMap { lo in step["hr_hi"].d.map { "\(Int(lo))–\(Int($0)) bpm" } }
+      let key = "\(epoch)-\(index)-\(rep)"
+      return (title, rest ? nil : (pace ?? (work >= 180 ? hr : nil)),
+              !rest && age >= 120 && work >= 180 ? step["hr_hi"].d : nil, key)
+    }
+    return ("Blocs prévus terminés", nil, nil, "end")
+  }
+
+  private func observeHeartRate(_ at: Date?) {
+    guard let at, let bpm = freshHR(Date()), let phase = block(at: at),
+          let ceiling = phase.ceiling, Double(bpm) > ceiling else {
+      aboveTargetSince = nil
+      previousSample = nil
+      return
+    }
+    if previousTarget != phase.key || previousSample.map({ !(0...10).contains(at.timeIntervalSince($0)) }) != false {
+      aboveTargetSince = at
+    }
+    previousTarget = phase.key
+    previousSample = at
+  }
+
   var body: some View {
     VStack(spacing: 0) {
       HStack {
         Text(running ? (sport.current["label_type"] == nil ? "\(kind.title) probable" : (kind == .course ? "Course à pied" : kind.title)) : "Séance terminée")
           .font(Forme.sans(20, .regular, relativeTo: .title3)).foregroundStyle(Forme.ink)
         Spacer()
-        FormePill(text: sport.capturing ? "Capteurs 100 Hz" : "Historique 1 Hz", ink: Forme.strainInk, bg: Forme.strainBg)
+        FormePill(text: sport.capturing ? "IMU demandée" : "Historique 1 Hz", ink: Forme.strainInk, bg: Forme.strainBg)
       }
       .padding(.top, 28)
       TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -539,7 +588,11 @@ struct FormeLiveSessionView: View {
           .accessibilityLabel("Durée \(elapsed(ctx.date))")
       }
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-        MetricTile(label: "Pouls", value: ble.liveHeartRateBPM.map { "\($0)" } ?? "—", unit: "bpm", note: "En direct")
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+          let bpm = freshHR(ctx.date)
+          MetricTile(label: "Pouls", value: bpm.map(String.init) ?? "—", unit: "bpm",
+                     note: bpm == nil ? "En attente du bracelet" : "En direct")
+        }
         switch kind {
         case .course:
           MetricTile(label: "Distance", value: FF.num(tracker.distanceMeters / 1000, 2), unit: "km", note: tracker.gpsStatus)
@@ -561,6 +614,20 @@ struct FormeLiveSessionView: View {
         }
         .padding(.top, 12)
       }
+      TimelineView(.periodic(from: .now, by: 1)) { ctx in
+        if let phase = block(at: ctx.date) {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(phase.label).font(Forme.sans(16, .semibold))
+            if let target = phase.target { Text(target) }
+            if phase.key == previousTarget, phase.ceiling != nil, freshHR(ctx.date) != nil,
+               let since = aboveTargetSince, let last = previousSample, last.timeIntervalSince(since) >= 30 {
+              Text("Pouls au-dessus de la cible depuis 30 s. Relâche l’allure si l’effort te paraît élevé.")
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+        }
+      }
+      .onChange(of: ble.liveHeartRateUpdatedAt) { _, at in observeHeartRate(at) }
       Spacer(minLength: 24)
       if running {
         Button {
