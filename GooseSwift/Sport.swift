@@ -63,6 +63,7 @@ struct SportSession: Identifiable, Hashable {
   let label: String?
   let labelStatus: String
   let modelVersion: String?
+  let rpe: Int?
   let durationMin: Double?
   let hrMean: Double?
   let hrMax: Double?
@@ -100,6 +101,7 @@ struct SportSession: Identifiable, Hashable {
     labelStatus = d["label_status"] as? String ?? "pending"
     modelVersion = d["model_version"] as? String
     let s = d["summary"] as? [String: Any] ?? [:]
+    rpe = d["rpe"] as? Int
     durationMin = s["duration_min"] as? Double
     hrMean = s["hr_mean"] as? Double
     hrMax = s["hr_max"] as? Double

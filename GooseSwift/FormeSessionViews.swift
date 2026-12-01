@@ -21,6 +21,23 @@ struct FormeSessionView: View {
         let kind = SportKind.of(s.type)
         let m = s.metrics
         hero(s, kind).padding(.top, 24)
+        if s.status == "ended", kind != .sauna, let end = s.end {
+          Menu {
+            ForEach(0...10, id: \.self) { value in
+              Button("\(value) / 10") { sport.annotate("session", s.id, "rpe", String(value)) }
+            }
+            if s.rpe != nil { Button("Effacer") { sport.annotate("session", s.id, "rpe") } }
+          } label: {
+            VStack(alignment: .leading) {
+              Text(s.rpe.map { "Effort ressenti · \($0)/10" } ?? "Évaluer l’effort de la séance")
+              if let rpe = s.rpe {
+                let minutes = max(0, end.timeIntervalSince(s.start) / 60)
+                Text("\(FF.num(Double(rpe) * minutes)) UA · ressenti × \(FF.num(minutes)) min")
+              } else { Text("0 repos · 5 difficile · 10 maximal") }
+            }
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+          }
+        }
         if kind == .course {
           runSections(s, m)
         } else {
@@ -182,7 +199,7 @@ struct FormeSessionView: View {
       RunRouteCard(route: m["route"].arr).padding(.top, 12)
     }
     if let e = execution(s) {
-      SectionTitle(title: "Par rapport au plan", subtitle: "Bloc principal de la séance prévue ce jour-là")
+      SectionTitle(title: "Par rapport au plan", subtitle: "Bloc principal de la séance démarrée depuis le plan")
       ExecutionCard(e: e).padding(.top, 12)
     }
     if m["series"]["t"].arr.count >= 3 {

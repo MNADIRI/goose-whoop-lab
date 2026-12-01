@@ -68,6 +68,7 @@ pub fn ensure_tables(conn: &Connection) -> GooseResult<()> {
             field TEXT NOT NULL, old_value TEXT, new_value TEXT, predicted_value TEXT, confidence REAL,
             model_version TEXT, engine_version TEXT NOT NULL, source TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS sport_annotation_lookup ON sport_annotations(target, target_id, field, id);
         CREATE TABLE IF NOT EXISTS sport_models (
             version TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0,
             params_json TEXT NOT NULL, metrics_json TEXT
@@ -1750,6 +1751,15 @@ pub fn annotate(args: &AnnotateArgs) -> GooseResult<Value> {
     let now = now_s();
     let v = args.value.as_deref();
     match (args.target.as_str(), args.field.as_str()) {
+        ("session", "rpe") => {
+            let tx = conn.unchecked_transaction()?;
+            let ended: bool = tx.query_row("SELECT status = 'ended' FROM sport_sessions WHERE id=?1", [&args.id], |r| r.get(0))?;
+            if !ended || v.is_some_and(|s| s.parse::<u8>().map_or(true, |rpe| rpe > 10)) {
+                return Err(crate::GooseError::Message("RPE requires a finished session and a rating from 0 to 10".into()));
+            }
+            annotate_row(&tx, "session", &args.id, "rpe", None, v, "athlete")?;
+            tx.commit()?;
+        }
         ("session", "confirm") => {
             let old: Option<String> = conn.query_row("SELECT label_type FROM sport_sessions WHERE id = ?1", [&args.id], |r| r.get(0))?;
             let pred: Option<String> = conn.query_row("SELECT predicted_type FROM sport_sessions WHERE id = ?1", [&args.id], |r| r.get(0))?;
@@ -2158,6 +2168,10 @@ pub fn list(args: &ListArgs) -> GooseResult<Value> {
             })?
             .collect::<Result<_, _>>()?;
         s["segments"] = json!(segs);
+        let rating: Option<String> = conn.query_row(
+            "SELECT new_value FROM sport_annotations WHERE target='session' AND target_id=?1 AND field='rpe' ORDER BY id DESC LIMIT 1",
+            [&id], |r| r.get(0)).optional()?.flatten();
+        s["rpe"] = json!(rating.and_then(|v| v.parse::<u8>().ok()));
     }
     // review queue: unlabelled finished sessions, least confident first
     let mut queue: Vec<&Value> = sessions.iter().filter(|s| s["label_status"] == "pending" && s["status"] == "ended").collect();
