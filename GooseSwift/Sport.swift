@@ -370,7 +370,7 @@ final class SportController: ObservableObject {
     let want = r["want_streams"] as? Bool ?? false
     if want && !capturing { setStreams(true) }
     if !want && capturing { setStreams(false) }
-    if let event = r["event"] as? String, event == "end" || event == "start" || event == "cancelled" {
+    if let event = r["event"] as? String, event == "end" || event == "start" || event == "cancelled" || event == "reanalyzed" {
       if event == "start" {
         buzz(Self.startAlert, "start")
       } else if event == "cancelled" {
@@ -378,7 +378,7 @@ final class SportController: ObservableObject {
         current = [:]
       }
       refresh()
-      if event != "start" { exportDataset() }
+      if event != "start" && event != "reanalyzed" { exportDataset() }
     }
     // a triple tap cancels an auto-detected session for 10 minutes after the alert: read the live
     // IMU every 5 s meanwhile so the cancel is felt quickly

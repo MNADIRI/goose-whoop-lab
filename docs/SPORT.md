@@ -42,6 +42,14 @@ after 6 min quiet (rests between sets / games) · `→ ended` after 10 min quiet
 sessions shorter than 8 min are discarded (stairs, a sprint to the bus). Manual start/stop overrides everything and is a
 label.
 
+**After a manual stop** nothing opens automatically until the body has settled: ≥ 20 min after the stop and 5 calm
+minutes in a row (minute score ≤ 0.35: heart rate near rest, no sustained motion), at most 3 h; only minutes after
+that calm can start a session, so none is backdated into the closed one (1 Dec: a run stopped at 20:23 reopened at
+once as a "musculation" session backdated to 19:57). Cancelling the current session blocks detection 30 min, like a
+triple tap. A session closed by hand is analysed at the stop, before its post-exercise minutes exist; it is analysed
+again once the strap has delivered them (≥ 90 s of heart rate between +60 and +180 s, within 6 h): heart-rate
+recovery at 1–2 min and recovery HRV.
+
 **Catch-up (`sport.backfill`)** replays history the live engine did not see (app stopped, strap out of range), up to
 10 min before the newest synced second, never into what the live engine follows. A session still open at the end of the
 synced history is dropped and its window replayed once the rest has arrived; sessions left open by an earlier replay are

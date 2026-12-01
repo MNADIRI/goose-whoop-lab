@@ -1298,6 +1298,13 @@ const PLAY_MIN: usize = 7;
 /// a watch with nothing promising ends after this (s); a cool-down follows a dropped watch
 const WATCH_EARLY_DROP_S: i64 = 8 * 60;
 const WATCH_COOLDOWN_S: i64 = 15 * 60;
+/// After a session the athlete closed: no automatic session before the body has settled, i.e. at
+/// least 20 min and 5 calm minutes in a row (score <= 0.35: heart rate back near rest, no sustained
+/// motion). 1 Dec: a run stopped at 20:23 reopened at once as an automatic session backdated into
+/// the run, because the heart rate stayed high on the walk home. Released after 3 h whatever happens.
+const HOLD_AFTER_STOP_MIN_S: i64 = 20 * 60;
+const HOLD_CALM_MINUTES: usize = 5;
+const HOLD_MAX_S: i64 = 3 * 3600;
 
 /// some sign of a sport in the watch's signature: the heart working, or any stroke, set, running,
 /// play or sustained minute
@@ -1490,10 +1497,24 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
     } else {
         match state.as_str() {
             "idle" => {
+                // after a session closed by the athlete: wait until the body has settled
+                let held = match st["hold_since"].as_i64() {
+                    Some(stop) => {
+                        let calm: Vec<&(i64, f64)> = scores.iter().rev().take_while(|s| s.1 <= 0.35).collect();
+                        let settled = calm.len() >= HOLD_CALM_MINUTES && now >= stop + HOLD_AFTER_STOP_MIN_S;
+                        if settled || now >= stop + HOLD_MAX_S {
+                            if let Some(o) = st.as_object_mut() { o.remove("hold_since"); }
+                            // only what happens after the calm can open a session
+                            st["after"] = json!(calm.last().map_or(now, |s| s.0));
+                            false
+                        } else { true }
+                    }
+                    None => false,
+                };
                 // speculative capture on the first sign (HR reserve or sustained motion)
                 // after a dropped watch, only a clear effort reopens one within 15 min
                 let cooled = now >= st["cooldown_until"].as_i64().unwrap_or(0) || recent(3).iter().any(|v| *v > 0.7);
-                if cooled && recent(3).iter().any(|v| *v > 0.35) && data_until > now - 15 * 60 {
+                if !held && cooled && recent(3).iter().any(|v| *v > 0.35) && data_until > now - 15 * 60 {
                     next = "watch".into();
                     st["watch_since"] = json!(now);
                     event = Some("watch");
@@ -1622,6 +1643,21 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
     st["state"] = json!(next);
     state_set(&conn, "engine", &st)?;
     // saunas, from the R18 temperatures (every 5 min, last 6 h): stored as ended sessions
+    // A session closed by hand is analysed at once, before its post-exercise minutes exist: analyse
+    // it again once the strap has delivered them (heart-rate recovery at 1-2 min, recovery HRV).
+    if !args.replay && next == "idle" {
+        let pending: Vec<(String, i64)> = conn
+            .prepare("SELECT id, end_ts FROM sport_sessions WHERE status = 'ended' AND end_ts BETWEEN ?1 AND ?2 AND COALESCE(analyzed_at, 0) < end_ts + ?3")?
+            .query_map(params![now - 6 * 3600, now - POST_BUFFER_S, POST_BUFFER_S], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (id, end) in pending {
+            let post: i64 = conn.query_row("SELECT COUNT(*) FROM whoop5_r18 WHERE ts BETWEEN ?1 AND ?2 AND hr > 0", params![end + 60, end + POST_BUFFER_S], |r| r.get(0)).unwrap_or(0);
+            if post >= 90 {
+                analyze_session(&conn, &id, args.age)?;
+                if event.is_none() { event = Some("reanalyzed") }
+            }
+        }
+    }
     let mut saunas: Vec<String> = Vec::new();
     if !args.replay {
         let last = state_get(&conn, "heat")?.and_then(|v| v["checked"].as_i64()).unwrap_or(0);
@@ -1711,7 +1747,9 @@ pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
             let Some(id) = st["session_id"].as_str().map(String::from) else { return Ok(json!({"state": "idle"})) };
             conn.execute("UPDATE sport_sessions SET end_ts = ?2, status = 'ended', updated_at = ?2 WHERE id = ?1", params![id, now])?;
             log_acq(&conn, Some(&id), false, now, "manual_stop")?;
-            state_set(&conn, "engine", &json!({"state": "idle", "cooldown_until": now + 300}))?;
+            // the minutes of this session never open another one, and nothing opens automatically
+            // until the body has settled (HOLD_*)
+            state_set(&conn, "engine", &json!({"state": "idle", "after": now, "hold_since": now}))?;
             let a = analyze_session(&conn, &id, args.age)?;
             conn.commit()?;
             Ok(json!({"state": "idle", "session_id": id, "want_streams": false, "analysis": a}))
@@ -2114,7 +2152,8 @@ pub fn delete_session(args: &DeleteArgs) -> GooseResult<Value> {
     let mut stopped = false;
     if let Some(st) = state_get(&conn, "engine")? {
         if st["session_id"].as_str() == Some(args.id.as_str()) {
-            state_set(&conn, "engine", &json!({"state": "idle", "cooldown_until": now + 300}))?;
+            // cancelled by the athlete while still moving: same rule as a triple-tap cancel
+            state_set(&conn, "engine", &json!({"state": "idle", "after": now + TAP_CANCEL_COOLDOWN_S, "cooldown_until": now + TAP_CANCEL_COOLDOWN_S}))?;
             stopped = true;
         }
     }
@@ -2658,6 +2697,64 @@ mod tests {
 
     /// End to end, as on the phone: auto start, then the real tap frames of the 12 Nov sensor session
     /// (double tap, pause, triple tap) re-stamped and sent as live IMU through `update`.
+    /// GOOSE_DB: a COPY of the phone database. One engine tick now: sessions closed by hand get
+    /// their post-exercise metrics (heart-rate recovery, recovery HRV).
+    #[test]
+    #[ignore]
+    fn reanalyze_real_manual_sessions() {
+        let db = std::env::var("GOOSE_DB").unwrap();
+        let r = update(&UpdateArgs { database_path: db.clone(), now_unix: None, live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: true, history_lag_s: None, replay: false }).unwrap();
+        println!("event {} state {}", r["event"], r["state"]);
+        let conn = Connection::open(&db).unwrap();
+        let mut st = conn.prepare("SELECT id, summary_json FROM sport_sessions WHERE source = 'manual' ORDER BY start_ts DESC LIMIT 3").unwrap();
+        for (id, sm) in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap().flatten() {
+            let v: Value = serde_json::from_str(&sm).unwrap();
+            println!("{id} {}", v["metrics"]["physio"]);
+        }
+    }
+
+    #[test]
+    fn a_closed_session_does_not_reopen_while_the_body_settles() {
+        // run 0-40 min (started by hand at 1 min, stopped at 40), walk home with a high heart rate
+        // 40-60, rest 60-85, a new run 85-110
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        ensure_tables(&conn).unwrap();
+        crate::whoop5_store::ensure_tables(&conn).unwrap();
+        let t0: i64 = 1_800_000_000;
+        let mut steps = 0_i64;
+        for t in t0 - 1800..t0 + 6600 {
+            let e = t - t0;
+            let (hr, sps, dyn_g, act) = if (0..2400).contains(&e) || (5100..6600).contains(&e) { (150, 3, 0.3, "run") }
+                else if (2400..3600).contains(&e) { (118, 2, 0.2, "walk") } else { (58, 0, 0.01, "still") };
+            steps += sps;
+            conn.execute(
+                "INSERT INTO whoop5_r18 (ts, record_index, frame_id, hr, rr_ms, steps, dyn_accel_g, activity, band_state, decoder_version) VALUES (?1, ?2, 'f', ?3, '', ?4, ?5, ?6, 'wake', 'v')",
+                params![t, t - t0 + 1800, hr, steps % 65536, dyn_g, act],
+            ).unwrap();
+        }
+        let dbs = db.to_string_lossy().to_string();
+        let manual_at = |now: i64, action: &str| manual(&ManualArgs { database_path: dbs.clone(), now_unix: Some(now), age: Some(30.0),
+            action: action.into(), sport: Some("course".into()), prescription: None }).unwrap();
+        let mut starts = Vec::new();
+        let mut now = t0 + 30;
+        while now < t0 + 6600 {
+            if now == t0 + 60 { manual_at(now, "start"); }
+            if now == t0 + 2400 { manual_at(now, "stop"); }
+            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
+            if r["event"] == "start" { starts.push(now - t0) }
+            now += 30;
+        }
+        let auto: Vec<(i64, String)> = conn.prepare("SELECT start_ts, status FROM sport_sessions WHERE source = 'auto'").unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? - t0, r.get(1)?))).unwrap().flatten().collect();
+        println!("auto starts at {starts:?}, sessions {auto:?}");
+        // nothing during the walk home nor backdated into the run; the later run is detected
+        assert!(starts.iter().all(|t| *t >= 5100), "{starts:?}");
+        assert!(auto.iter().all(|(s, _)| *s >= 3600), "{auto:?}");
+        assert_eq!(starts.len(), 1, "{starts:?}");
+    }
+
     #[test]
     #[ignore]
     fn triple_tap_cancels_auto_session_end_to_end() {
