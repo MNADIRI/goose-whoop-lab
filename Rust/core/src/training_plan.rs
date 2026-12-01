@@ -1371,36 +1371,10 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let v = if r.kind == "test30" { vo2_of_speed(r.distance_km * 1000.0 / 30.0) / sustainable_fraction(30.0) } else { vdot_from_race(r.distance_km * 1000.0, r.time_s) };
         obs.push(LevelObs { dn, value: v, weight: 3.0, kind: "race", note: format!("course de {} km", r.distance_km) });
     }
-    // how the key sessions were run vs their targets (stored plans, independent of today's level)
-    let mut exec_nudge: f64 = 0.0;
-    for wk in [week0 - 7, week0] {
-        if let Some(mut w) = stored_week(i.conn, &key_of(wk))? {
-            annotate_week(&mut w, wk, today, start_dn, &actuals, i.days);
-            let mut m = serde_json::Map::new();
-            attach_executions(&mut w, &mut m);
-            for (d, day) in w["days"].as_array().cloned().unwrap_or_default().iter().enumerate() {
-                for r in day["actual"]["runs"].as_array().cloned().unwrap_or_default() {
-                    let e = &r["execution"];
-                    if e["key"] != true { continue }
-                    let delta = match e["verdict"].as_str() { Some("held") => 0.15, Some("too_fast") => 0.4, Some("too_slow") => -0.3, _ => 0.0 };
-                    if delta != 0.0 {
-                        exec_nudge += delta;
-                        obs.push(LevelObs { dn: wk + d as i64, value: f64::NAN, weight: 0.0, kind: "execution",
-                            note: format!("{} : {}", e["session"].as_str().unwrap_or("séance clé"), match e["verdict"].as_str() { Some("held") => "tenue", Some("too_fast") => "plus rapide que la cible", _ => "plus lente que la cible" }) });
-                    }
-                }
-            }
-        }
-    }
-    let exec_nudge = exec_nudge.clamp(-1.5, 1.5);
-    let level_obs: Vec<LevelObs> = obs.iter().filter(|o| o.value.is_finite()).cloned().collect();
-    let (model_v, mut trace) = level_model(prior, &level_obs, today);
-    for o in obs.iter().filter(|o| o.kind == "execution") {
-        trace.push(json!({"date": key_of(o.dn), "kind": "execution", "note": o.note}));
-    }
-    trace.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
+    // Adherence describes execution. Fitness observations require measured performance.
+    let level_obs = obs;
+    let (vdot, trace) = level_model(prior, &level_obs, today);
     let run_obs = level_obs.iter().filter(|o| o.kind != "history").count();
-    let vdot: Option<f64> = model_v.map(|v| v + exec_nudge);
     let source: &str = if s.result.is_some() { "course + sorties" } else if run_obs >= 3 { "tes sorties" } else if prior.is_some() { "historique + sorties" } else { "calibration" };
     // provisional while fewer than 3 sessions carry the estimate
     let provisional = run_obs < 3 && s.result.is_none();
@@ -1560,8 +1534,6 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let yesterday_key = yday["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["key"] == true && x["run"] == true)).then(|| {
         yday["actual"]["runs"].as_array().and_then(|r| r.iter().find_map(|x| x["execution"].as_object().cloned()))
     }).flatten().map(|e| (e["in_pct"].as_f64().unwrap_or(100.0), e["verdict"] == "too_slow"));
-    let key_execs: Vec<String> = [&prev, &week].iter().flat_map(|w| w["days"].as_array().cloned().unwrap_or_default()).flat_map(|d| d["actual"]["runs"].as_array().cloned().unwrap_or_default())
-        .filter_map(|r| (r["execution"]["key"] == true).then(|| r["execution"]["verdict"].as_str().unwrap_or("").to_string())).collect();
     let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None);
     annotate_week(&mut next, week0 + 7, today, start_dn, &actuals, i.days);
 
@@ -1615,9 +1587,6 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let planned_today: Vec<Value> = week["days"][td]["sessions"].as_array().cloned().unwrap_or_default();
     let done_today = matches!(week["days"][td]["status"].as_str(), Some("done") | Some("extra"));
     let mut ad = adapt_day(&planned_today, &dims, &p, &ri);
-    if ad.boost.is_none() && key_execs.len() >= 2 && key_execs[key_execs.len() - 2..].iter().all(|v| v == "too_fast") {
-        ad.boost = Some("Tes 2 dernières séances clés étaient plus rapides que la cible : ton niveau et tes allures ont été relevés.".into());
-    }
     let is_key = |d: &Value| d["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["key"] == true && x["run"] == true));
     let mut moved_to: Option<usize> = None;
     if let Some(k) = ad.reschedule.clone() {
@@ -1715,7 +1684,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     }).collect()).unwrap_or_default();
     let fitness = json!({
         "calibrated": calibrated, "provisional": provisional, "vdot": vdot, "source": source, "run_estimates": run_estimates.len(),
-        "trace": trace, "execution_nudge": round(exec_nudge, 2), "observations": run_obs,
+        "trace": trace, "execution_nudge": 0.0, "observations": run_obs,
         "history": if hist.is_null() { Value::Null } else { json!({
             "source": hist["source"], "runs": hist["runs"], "total_km": hist["total_km"], "first_run": hist["first_run"], "last_run": hist["last_run"],
             "days_since_last_run": hist["days_since_last_run"], "current_vdot": hist["current_vdot"], "current_range": hist["current_range"],
