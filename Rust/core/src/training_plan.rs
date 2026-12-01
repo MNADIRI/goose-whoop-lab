@@ -310,6 +310,11 @@ pub struct Step {
     pub pace_hi: Option<f64>,
     pub hr_lo: Option<f64>,
     pub hr_hi: Option<f64>,
+    /// repeated blocks: what the effort and the recovery are called in the live guidance
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -363,7 +368,7 @@ fn paces(vdot: Option<f64>, lthr: f64, hrmax: f64, race_pace: Option<f64>, goal_
 
 fn step(label: &str, minutes: f64, reps: u32, b: Option<Band>) -> Step {
     Step {
-        label: label.into(), minutes, reps, work_min: None,
+        label: label.into(), minutes, reps, work_min: None, work_label: None, rest_label: None,
         pace_lo: b.and_then(|x| x.pace).map(|p| p.0.round()), pace_hi: b.and_then(|x| x.pace).map(|p| p.1.round()),
         hr_lo: b.and_then(|x| (x.hr.0 > 0.0).then_some(x.hr.0)), hr_hi: b.and_then(|x| (x.hr.1 > 0.0).then_some(x.hr.1)),
     }
@@ -371,6 +376,12 @@ fn step(label: &str, minutes: f64, reps: u32, b: Option<Band>) -> Step {
 
 fn work_step(label: &str, work_min: f64, cycle_min: f64, reps: u32, band: Option<Band>) -> Step {
     Step { work_min: Some(work_min), ..step(label, cycle_min, reps, band) }
+}
+
+fn named(mut s: Step, work: &str, rest: &str) -> Step {
+    s.work_label = Some(work.into());
+    s.rest_label = Some(rest.into());
+    s
 }
 
 /// Pace range when calibrated, heart-rate range otherwise.
@@ -406,14 +417,14 @@ fn recovery_run(p: &Paces, minutes: f64) -> Session {
 fn strides(p: &Paces, minutes: f64, n: u32) -> Session {
     let base = (minutes - n as f64 * 1.5).max(20.0).round();
     run_session("strides", "Footing + lignes droites", "Endurance + foulée : les accélérations de 20 s améliorent l'économie sans fatigue.", "facile", false,
-        vec![step("Footing", base, 1, Some(p.easy)), work_step("Accélération 20 s, retour en marchant", 1.0/3.0, 1.5, n, Some(p.rep))],
+        vec![step("Footing", base, 1, Some(p.easy)), named(work_step("Accélération 20 s, retour en marchant", 1.0/3.0, 1.5, n, Some(p.rep)), "Accélération", "Retour en marchant")],
         format!("{} + {} × 20 s vite et relâché", dur_text(base), n))
 }
 
 fn hills(p: &Paces, minutes: f64, n: u32) -> Session {
     let base = (minutes - n as f64 * 1.5).max(20.0).round();
     run_session("hills", "Footing + côtes courtes", "Force spécifique et recrutement musculaire : 12 s en côte à fond, récupération complète.", "modérée", true,
-        vec![step("Footing", base, 1, Some(p.easy)), work_step("Côte 12 s à fond, redescente en marchant", 0.2, 1.5, n, None)],
+        vec![step("Footing", base, 1, Some(p.easy)), named(work_step("Côte 12 s à fond, redescente en marchant", 0.2, 1.5, n, None), "Côte", "Redescente en marchant")],
         format!("{} + {} × 12 s en côte", dur_text(base), n))
 }
 
@@ -421,33 +432,33 @@ fn fartlek(p: &Paces, minutes: f64, n: u32) -> Session {
     let wu = 12.0;
     let cd = (minutes - wu - n as f64 * 3.0).max(8.0).round();
     run_session("fartlek", "Fartlek", "Premier contact avec l'allure seuil, en douceur.", "modérée", true,
-        vec![step("Échauffement", wu, 1, Some(p.easy)), work_step("1 min allure seuil / 2 min footing", 1.0, 3.0, n, Some(p.threshold)), step("Retour au calme", cd, 1, Some(p.easy))],
+        vec![step("Échauffement", wu, 1, Some(p.easy)), named(work_step("1 min allure seuil / 2 min footing", 1.0, 3.0, n, Some(p.threshold)), "Allure seuil", "Footing"), step("Retour au calme", cd, 1, Some(p.easy))],
         format!("{n} × (1 min à {} / 2 min footing)", band_text(p.threshold)))
 }
 
 fn threshold(p: &Paces, reps: u32, len: f64) -> Session {
     let rec = if reps > 1 { 2.0 } else { 0.0 };
     run_session("threshold", "Seuil", "Repousser le seuil lactique : l'allure que tu tiens ~1 h. Effort « confortablement dur ».", "soutenue", true,
-        vec![step("Échauffement", 15.0, 1, Some(p.easy)), work_step(&format!("{} min allure seuil, {} min trot", len, rec), len, len + rec, reps, Some(p.threshold)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement", 15.0, 1, Some(p.easy)), named(work_step(&format!("{} min allure seuil, {} min trot", len, rec), len, len + rec, reps, Some(p.threshold)), "Seuil", "Trot"), step("Retour au calme", 10.0, 1, Some(p.easy))],
         if reps > 1 { format!("{reps} × {len} min à {}", band_text(p.threshold)) } else { format!("{len} min continu à {}", band_text(p.threshold)) })
 }
 
 fn intervals(p: &Paces, reps: u32, len: f64) -> Session {
     let rec = (len * 0.8).round().max(2.0);
     run_session("intervals", "Fractionné VO₂max", "Développer la VO₂max : répétitions proches de ton allure 3 000 m, récupération en trottinant.", "intense", true,
-        vec![step("Échauffement + 3 lignes droites", 18.0, 1, Some(p.easy)), work_step(&format!("{} min vite, {} min trot", len, rec), len, len + rec, reps, Some(p.interval)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement + 3 lignes droites", 18.0, 1, Some(p.easy)), named(work_step(&format!("{} min vite, {} min trot", len, rec), len, len + rec, reps, Some(p.interval)), "Effort", "Trot"), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{reps} × {len} min à {}", band_text(p.interval)))
 }
 
 fn race_pace(p: &Paces, reps: u32, len: f64) -> Session {
     run_session("race_pace", "Allure course", "Mémoriser l'allure du jour J et l'économie à cette vitesse.", "soutenue", true,
-        vec![step("Échauffement", 15.0, 1, Some(p.easy)), work_step(&format!("{} min allure 20 km, 2 min trot", len), len, len + 2.0, reps, Some(p.race)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement", 15.0, 1, Some(p.easy)), named(work_step(&format!("{} min allure 20 km, 2 min trot", len), len, len + 2.0, reps, Some(p.race)), "Allure 20 km", "Trot"), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{reps} × {len} min à {}", band_text(p.race)))
 }
 
 fn goal_reps(p: &Paces, n: u32) -> Session {
     run_session("goal_pace", "Allure objectif", "Habituer jambes et foulée à l'allure du 1:15, en blocs courts et récupération complète.", "intense", true,
-        vec![step("Échauffement + 4 lignes droites", 18.0, 1, Some(p.easy)), work_step("90 s allure objectif (≈ 400 m), 2 min trot", 1.5, 3.5, n, Some(p.goal)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement + 4 lignes droites", 18.0, 1, Some(p.easy)), named(work_step("90 s allure objectif (≈ 400 m), 2 min trot", 1.5, 3.5, n, Some(p.goal)), "Allure objectif", "Trot"), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{n} × 90 s à {} (allure du 1:15)", band_text(p.goal)))
 }
 
@@ -1931,6 +1942,120 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     }))
 }
 
+// ------------------------------------------------------------------ live guidance
+
+/// Spoken pace: "4 minutes 15" (text-to-speech reads the digits; units in words).
+fn say_pace(s: f64) -> String {
+    let t = s.round() as i64;
+    if t % 60 == 0 { format!("{} minutes", t / 60) } else { format!("{} minutes {:02}", t / 60, t % 60) }
+}
+
+/// Spoken duration: "20 secondes", "90 secondes", "2 minutes", "1 minute 30", "12 minutes".
+fn say_duration(sec: f64) -> String {
+    let t = sec.round() as i64;
+    let (m, r) = (t / 60, t % 60);
+    if t < 120 && r != 0 { return format!("{t} secondes") }
+    let unit = if m == 1 { "minute" } else { "minutes" };
+    if r == 0 { format!("{m} {unit}") } else { format!("{m} {unit} {r}") }
+}
+
+fn say_target(p: &Value) -> Option<String> {
+    match (p["pace_lo"].as_f64(), p["pace_hi"].as_f64(), p["hr_lo"].as_f64(), p["hr_hi"].as_f64()) {
+        (Some(a), Some(b), _, _) => Some(format!("entre {} et {} au kilomètre", say_pace(a), say_pace(b))),
+        (_, _, Some(a), Some(b)) => Some(format!("pouls entre {a:.0} et {b:.0}")),
+        _ => None,
+    }
+}
+
+fn cue_target(p: &Value) -> Option<String> {
+    match (p["pace_lo"].as_f64(), p["pace_hi"].as_f64(), p["hr_lo"].as_f64(), p["hr_hi"].as_f64()) {
+        (Some(a), Some(b), _, _) => Some(format!("{}–{}/km", fmt_pace(a), fmt_pace(b))),
+        (_, _, Some(a), Some(b)) => Some(format!("{a:.0}–{b:.0} bpm")),
+        _ => None,
+    }
+}
+
+/// The prescription of a session, expanded into timed phases for the live guidance (screen, Live
+/// Activity, voice). `minutes` of a repeated step is the cycle, `work_min` its effort: each cycle
+/// gives an effort then a recovery (the last one too). Without `work_min` a repeated step is shown
+/// cycle by cycle, never split by guessing from its label. Non-finite or non-positive durations are
+/// skipped. Each phase: kind (warmup / steady / work / recovery / cooldown / block), title, rep/reps,
+/// start_s, dur_s, targets, cue (target text), say (spoken at its start), pre_say (10 s before,
+/// efforts only), short (effort < 60 s: a beep instead of words while sprinting).
+pub fn guide_phases(prescription: &Value) -> Value {
+    let Some(steps) = prescription["steps"].as_array() else { return json!([]) };
+    let mut out: Vec<Value> = Vec::new();
+    let mut t = 0.0;
+    let mut last_target: Option<String> = None;
+    for (i, st) in steps.iter().enumerate() {
+        let Some(minutes) = st["minutes"].as_f64().filter(|m| m.is_finite() && *m > 0.0) else { continue };
+        let reps = st["reps"].as_u64().unwrap_or(1).clamp(1, 60);
+        let cycle = minutes * 60.0;
+        let label = st["label"].as_str().unwrap_or("Bloc");
+        let targets = json!({"pace_lo": st["pace_lo"], "pace_hi": st["pace_hi"], "hr_lo": st["hr_lo"], "hr_hi": st["hr_hi"]});
+        let work = st["work_min"].as_f64().filter(|w| w.is_finite() && *w > 0.0).map(|w| (w * 60.0).min(cycle));
+        match work {
+            Some(w) => {
+                let work_label = st["work_label"].as_str().unwrap_or("Effort");
+                let rest_label = st["rest_label"].as_str().unwrap_or("Récupération");
+                let short = w < 60.0;
+                let target = cue_target(st);
+                for r in 1..=reps {
+                    let first = r == 1 || target != last_target;
+                    let say = if short { String::new() } else {
+                        let mut x = format!("{work_label} {r} sur {reps}.");
+                        if first {
+                            x += &format!(" {}", say_duration(w));
+                            if let Some(t) = say_target(st) { x += &format!(", {t}") }
+                            x += ".";
+                        }
+                        x
+                    };
+                    let pre_say = if short {
+                        format!("{work_label} de {}, départ au bip dans dix secondes.", say_duration(w))
+                    } else { format!("{work_label} {r} dans dix secondes.") };
+                    let mut ph = json!({"kind": "work", "title": work_label, "rep": r, "reps": reps, "start_s": t, "dur_s": w,
+                        "cue": target, "say": say, "pre_say": pre_say, "short": short});
+                    if let (Some(o), Some(tg)) = (ph.as_object_mut(), targets.as_object()) { for (k, v) in tg { o.insert(k.clone(), v.clone()); } }
+                    out.push(ph);
+                    last_target = target.clone();
+                    if cycle - w >= 1.0 {
+                        let mut say = if r == reps { format!("Dernier effort terminé. {rest_label}, {}.", say_duration(cycle - w)) }
+                            else { format!("{rest_label}, {}.", say_duration(cycle - w)) };
+                        if short && r < reps { say += " Prochain départ au bip."; }
+                        out.push(json!({"kind": "recovery", "title": rest_label, "rep": r, "reps": reps, "start_s": t + w, "dur_s": cycle - w,
+                            "cue": null, "say": say, "short": false}));
+                    }
+                    t += cycle;
+                }
+            }
+            None => {
+                let kind = if label.starts_with("Retour") { "cooldown" } else if i == 0 && label.starts_with("Échauffement") { "warmup" }
+                    else if reps > 1 { "block" } else { "steady" };
+                let target = cue_target(st);
+                for r in 1..=reps {
+                    let mut say = if reps > 1 { format!("{label}, {r} sur {reps}, {}", say_duration(cycle)) } else { format!("{label}, {}", say_duration(cycle)) };
+                    if r == 1 || target != last_target {
+                        match (kind, say_target(st)) {
+                            ("warmup" | "cooldown", _) => say += ", allure facile",
+                            (_, Some(t)) => say += &format!(", {t}"),
+                            _ => {}
+                        }
+                    }
+                    say += ".";
+                    let mut ph = json!({"kind": kind, "title": label, "start_s": t, "dur_s": cycle, "cue": target, "say": say, "short": false});
+                    if reps > 1 { ph["rep"] = json!(r); ph["reps"] = json!(reps); }
+                    if let (Some(o), Some(tg)) = (ph.as_object_mut(), targets.as_object()) { for (k, v) in tg { o.insert(k.clone(), v.clone()); } }
+                    out.push(ph);
+                    last_target = target.clone();
+                    t += cycle;
+                }
+            }
+        }
+    }
+    json!(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2043,6 +2168,66 @@ mod tests {
         assert!(hr_response(&steady_run(0.0, &[(240.0, 165.0)]), &refs, 50.0).is_none());
         // one reference run is not enough
         assert!(hr_response(&tired, &refs[..1], 50.0).is_none());
+    }
+
+    #[test]
+    fn guidance_expands_efforts_and_recoveries_with_exact_boundaries() {
+        // 15 min + 6 x (90 s effort / 120 s trot) + 10 min
+        let rx = json!({"steps": [
+            {"label": "Échauffement", "minutes": 15, "reps": 1, "pace_lo": 330, "pace_hi": 370},
+            {"label": "90 s allure objectif, 2 min trot", "minutes": 3.5, "reps": 6, "work_min": 1.5, "pace_lo": 222, "pace_hi": 228, "work_label": "Allure objectif", "rest_label": "Trot"},
+            {"label": "Retour au calme", "minutes": 10, "reps": 1, "pace_lo": 330, "pace_hi": 370},
+        ]});
+        let ph = guide_phases(&rx);
+        let a = ph.as_array().unwrap();
+        assert_eq!(a.len(), 1 + 12 + 1);
+        assert_eq!(a[0]["kind"], "warmup");
+        assert_eq!(a[0]["say"], "Échauffement, 15 minutes, allure facile.");
+        assert_eq!(a[1]["kind"], "work");
+        assert_eq!(a[1]["start_s"], 900.0);
+        assert_eq!(a[1]["say"], "Allure objectif 1 sur 6. 90 secondes, entre 3 minutes 42 et 3 minutes 48 au kilomètre.");
+        assert_eq!(a[2]["kind"], "recovery");
+        assert_eq!(a[2]["start_s"], 990.0);
+        assert_eq!(a[2]["say"], "Trot, 2 minutes.");
+        // the target is said once, then only the repetition
+        assert_eq!(a[3]["say"], "Allure objectif 2 sur 6.");
+        assert_eq!(a[3]["start_s"], 1110.0);
+        // the last recovery exists and says the efforts are over
+        assert_eq!(a[12]["kind"], "recovery");
+        assert_eq!(a[12]["say"], "Dernier effort terminé. Trot, 2 minutes.");
+        assert_eq!(a[13]["kind"], "cooldown");
+        assert_eq!(a[13]["start_s"], 900.0 + 6.0 * 210.0);
+        // sprints: no words while sprinting, a beep announced beforehand
+        let strides = json!({"steps": [
+            {"label": "Footing", "minutes": 20, "reps": 1, "hr_lo": 130, "hr_hi": 145},
+            {"label": "Accélération 20 s, retour en marchant", "minutes": 1.5, "reps": 4, "work_min": 0.3333333, "work_label": "Accélération", "rest_label": "Retour en marchant"},
+        ]});
+        let s = guide_phases(&strides);
+        assert_eq!(s[0]["say"], "Footing, 20 minutes, pouls entre 130 et 145.");
+        assert_eq!(s[1]["short"], true);
+        assert_eq!(s[1]["say"], "");
+        assert_eq!(s[1]["pre_say"], "Accélération de 20 secondes, départ au bip dans dix secondes.");
+        assert_eq!(s[2]["say"], "Retour en marchant, 70 secondes. Prochain départ au bip.");
+        // a repeated step without work_min is not split by guessing; invalid steps are skipped
+        let legacy = json!({"steps": [{"label": "3 min vite, 2 min trot", "minutes": 5, "reps": 3}, {"label": "x", "minutes": -1}, {"label": "y"}]});
+        let l = guide_phases(&legacy);
+        assert_eq!(l.as_array().unwrap().len(), 3);
+        assert_eq!(l[1]["kind"], "block");
+        assert_eq!(l[1]["say"], "3 min vite, 2 min trot, 2 sur 3, 5 minutes.");
+        assert_eq!(guide_phases(&json!({})), json!([]));
+        // every generated session expands with continuous boundaries
+        let p = paces(Some(45.0), 170.0, 190.0, Some(280.0), 225.0);
+        for sess in [intervals(&p, 5, 3.0), threshold(&p, 3, 8.0), fartlek(&p, 40.0, 6), hills(&p, 40.0, 6), goal_reps(&p, 8), race_pace(&p, 3, 10.0)] {
+            let v = serde_json::to_value(&sess).unwrap();
+            let ph = guide_phases(&v);
+            let a = ph.as_array().unwrap();
+            let total: f64 = v["steps"].as_array().unwrap().iter().map(|s| s["minutes"].as_f64().unwrap() * 60.0 * s["reps"].as_f64().unwrap()).sum();
+            let end = a.last().map(|x| x["start_s"].as_f64().unwrap() + x["dur_s"].as_f64().unwrap()).unwrap();
+            assert!((end - total).abs() < 1e-6, "{}", sess.kind);
+            for w in a.windows(2) {
+                assert!((w[0]["start_s"].as_f64().unwrap() + w[0]["dur_s"].as_f64().unwrap() - w[1]["start_s"].as_f64().unwrap()).abs() < 1e-6, "{}", sess.kind);
+            }
+        }
     }
 
     #[test]

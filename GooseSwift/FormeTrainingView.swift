@@ -1115,6 +1115,10 @@ struct TrainingSettingsSheet: View {
   @State private var targetMin = 75
   @State private var autoDetect = true
   @State private var loaded = false
+  @AppStorage(SportVoiceCoach.enabledKey) private var voiceOn = true
+  @AppStorage(SportVoiceCoach.duckKey) private var duck = false
+  @AppStorage(SportVoiceCoach.voiceKey) private var voiceID = ""
+  private let voices = SportVoiceCoach.frenchVoices()
 
   var body: some View {
     NavigationStack {
@@ -1130,6 +1134,24 @@ struct TrainingSettingsSheet: View {
         }
         Section("Objectif · \(settings["race_name"].s ?? "")") {
           Stepper("Temps visé : \(targetMin / 60) h \(String(format: "%02d", targetMin % 60))", value: $targetMin, in: 60...200)
+        }
+        Section {
+          Toggle("Annonces vocales", isOn: $voiceOn)
+          if voiceOn {
+            Toggle("Atténuer la musique pendant les consignes", isOn: $duck)
+            if voices.count > 1 {
+              Picker("Voix", selection: $voiceID) {
+                ForEach(voices, id: \.identifier) { v in
+                  Text(v.name + (v.quality == .premium ? " · premium" : v.quality == .enhanced ? " · améliorée" : "")).tag(v.identifier)
+                }
+              }
+            }
+            Button("Écouter un exemple") { SportVoiceCoach.shared.preview() }
+          }
+        } header: {
+          Text("Guidage pendant la séance")
+        } footer: {
+          Text("Changements de bloc, efforts et récupérations annoncés par-dessus ta musique, sans la couper ; un bip donne le départ des sprints. L'écran verrouillé et la Dynamic Island affichent le bloc, le temps restant et la cible. Voix premium : Réglages › Accessibilité › Contenu énoncé › Voix.")
         }
         Section {
           Toggle("Détection automatique des séances", isOn: $autoDetect)
@@ -1159,6 +1181,7 @@ struct TrainingSettingsSheet: View {
         longDay = settings["long_run_weekday"].i ?? 7
         targetMin = Int((settings["target_s"].d ?? 4500) / 60)
         autoDetect = sport.enabled
+        if voiceID.isEmpty, let best = voices.first { voiceID = best.identifier }
       }
     }
   }

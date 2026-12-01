@@ -96,7 +96,7 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
   func stop() {
     wantsUpdates = false
     manager.stopUpdatingLocation()
-    gpsStatus = routePointCount == 0 ? "GPS en veille" : "GPS paused"
+    gpsStatus = routePointCount == 0 ? "GPS en veille" : "GPS en pause"
   }
 
   func resetRoute() {

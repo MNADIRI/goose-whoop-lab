@@ -22,6 +22,8 @@ final class AppRouter: ObservableObject {
   @Published var morePath: [MoreRoute] = []
   /// Profile, device and settings (the former "More" tab) live in a sheet.
   @Published var showProfile = false
+  /// opened from the Live Activity: Sport tab and the live session sheet
+  @Published var showLiveSession = false
 
   func openHealth(_ route: HealthRoute?) {
     showProfile = false
@@ -60,6 +62,11 @@ final class AppRouter: ObservableObject {
 
   @discardableResult
   func handleDeepLink(_ url: URL) -> Bool {
+    if url.scheme == "gooseswift", url.host == "sport" {
+      selectedTab = .sport
+      if url.pathComponents.dropFirst().first == "live" { showLiveSession = true }
+      return true
+    }
     if url.scheme == "gooseswift", url.host == "more" {
       let routeName = url.pathComponents.dropFirst().first ?? ""
       if routeName.isEmpty {

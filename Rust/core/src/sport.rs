@@ -1679,7 +1679,7 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
             let f = session_features(&mins, &p, &recent_imu, &rs, rk.len(), start.max(now - 600), now);
             let pr = rules_v1(&f);
             let b = pr.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(3);
-            json!({"id": id, "start_ts": start, "planned_start": st["planned_start"], "prescription": st["prescription"], "label_type": label, "guess": CLASSES[b], "guess_p": round(pr[b], 2), "reps_last10": rs.iter().filter(|s| s.periodic).map(|s| s.reps).sum::<usize>(), "sets_last10": rs.iter().filter(|s| s.periodic).count(), "strokes_last10": rk.len()})
+            json!({"id": id, "start_ts": start, "planned_start": st["planned_start"], "prescription": st["prescription"], "guide": crate::training_plan::guide_phases(&st["prescription"]), "label_type": label, "guess": CLASSES[b], "guess_p": round(pr[b], 2), "reps_last10": rs.iter().filter(|s| s.periodic).map(|s| s.reps).sum::<usize>(), "sets_last10": rs.iter().filter(|s| s.periodic).count(), "strokes_last10": rk.len()})
         }
         _ => Value::Null,
     };

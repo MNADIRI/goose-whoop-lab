@@ -321,6 +321,7 @@ final class GooseAppModel: ObservableObject {
     ble = GooseBLEClient(startCentral: startBLE)
     smartWake.attach(ble: ble)
     sport.attach(ble: ble, smartWake: smartWake, export: whoopLabExport, tracker: activityLocationTracker)
+    SportGuideRunner.shared.attach(sport: sport, ble: ble, tracker: activityLocationTracker)
     healthWidget.attach(labResults: labResults, smartWake: smartWake, sport: sport, ble: ble)
     labResults.log = { [weak ble] in ble?.record(source: "whoop_lab", title: "analysis", body: $0) }
     AppSigning.logExpiry(ble)

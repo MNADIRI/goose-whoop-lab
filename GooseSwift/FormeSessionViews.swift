@@ -567,29 +567,23 @@ struct FormeLiveSessionView: View {
     return ble.liveHeartRateBPM
   }
 
-  private func block(at date: Date) -> (label: String, target: String?, ceiling: Double?, key: String)? {
-    let current = J(sport.current)
-    guard running, let epoch = current["planned_start"].d else { return nil }
-    var seconds = date.timeIntervalSince1970 - epoch
-    guard seconds >= 0 else { return nil }
-    for (index, step) in current["prescription"]["steps"].arr.enumerated() {
-      guard let minutes = step["minutes"].d, minutes > 0 else { continue }
-      let cycle = minutes * 60
-      let reps = max(1, step["reps"].i ?? 1)
-      if seconds >= cycle * Double(reps) { seconds -= cycle * Double(reps); continue }
-      let rep = Int(seconds / cycle) + 1
-      let age = seconds.truncatingRemainder(dividingBy: cycle)
-      let work = min(cycle, (step["work_min"].d ?? minutes) * 60)
-      let rest = age >= work
-      let label = rest ? "Récupération entre efforts" : (step["label"].s ?? "Bloc prévu")
-      let title = reps > 1 ? "\(label) · \(rep)/\(reps)" : label
-      let pace = TF.paceRange(step["pace_lo"].d, step["pace_hi"].d)
-      let hr = step["hr_lo"].d.flatMap { lo in step["hr_hi"].d.map { "\(Int(lo))–\(Int($0)) bpm" } }
-      let key = "\(epoch)-\(index)-\(rep)"
-      return (title, rest ? nil : (pace ?? (work >= 180 ? hr : nil)),
-              !rest && age >= 120 && work >= 180 ? step["hr_hi"].d : nil, key)
+  @ObservedObject private var guide = SportGuideRunner.shared
+
+  /// The phase of the plan at `date`, from the projection shared with the Live Activity and the voice.
+  private func block(at date: Date) -> (label: String, target: String?, ceiling: Double?, key: String, end: Date?, next: String?)? {
+    guard running, let p = guide.projection, p.sessionID == (sport.current["id"] as? String) else { return nil }
+    switch p.position(at: date) {
+    case .before:
+      return nil
+    case .finished:
+      return ("Plan terminé", nil, nil, "end", nil, nil)
+    case .phase(let i):
+      let ph = p.phases[i]
+      let since = date.timeIntervalSince(p.phaseStart(i))
+      let next = i + 1 < p.phases.count ? p.phases[i + 1].nextText : "Fin du plan"
+      let ceiling = ph.isWork && ph.duration >= 180 && since >= 120 ? ph.hrHi : nil
+      return (ph.label, ph.kind == "recovery" ? nil : ph.cue, ceiling, "\(p.sessionID)-\(i)", p.phaseEnd(i), next)
     }
-    return ("Blocs prévus terminés", nil, nil, "end")
   }
 
   private func observeHeartRate(_ at: Date?) {
@@ -654,10 +648,22 @@ struct FormeLiveSessionView: View {
           let above = phase.key == previousTarget && phase.ceiling != nil && freshHR(ctx.date) != nil
             && (aboveTargetSince.flatMap { since in previousSample.map { $0.timeIntervalSince(since) >= 30 } } ?? false)
           FrostCard(radius: 28, padding: 16, spacing: 4) {
-            Text(phase.label).font(Forme.sans(16, .semibold, relativeTo: .callout)).foregroundStyle(Forme.ink)
-              .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline) {
+              Text(phase.label).font(Forme.sans(16, .semibold, relativeTo: .callout)).foregroundStyle(Forme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer(minLength: 8)
+              if let end = phase.end, end > ctx.date {
+                Text(timerInterval: ctx.date...end, countsDown: true)
+                  .font(Forme.sans(20, .bold, relativeTo: .title3)).monospacedDigit().foregroundStyle(Forme.ink)
+                  .frame(minWidth: 64, alignment: .trailing)
+              }
+            }
             if let target = phase.target {
               Text("Cible " + target).font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+            }
+            if let next = phase.next {
+              Text("À suivre · " + next).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
+                .fixedSize(horizontal: false, vertical: true)
             }
             if above {
               Label("Pouls au-dessus de la cible depuis 30 s : relâche un peu si l’effort te paraît élevé.", systemImage: "heart.fill")

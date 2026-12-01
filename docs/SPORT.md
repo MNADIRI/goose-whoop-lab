@@ -193,3 +193,10 @@ session held < 50 % and too slow â†’ amber "Charge"; two key sessions too fast â
 
 Session screen (runs): distance hero, route coloured by pace (tap = full screen), plan execution, one chart with a
 metric picker (pace / HR / altitude / cadence), splits, best efforts, numbers, zones, physiology.
+
+## Guidance during a session
+
+The prescription started from Sport is expanded by the engine into timed phases (`training_plan::guide_phases`,
+returned as `current.guide`); one runner in the app (`SportGuide.swift`) drives the live screen, the Live Activity
+(`SportGuideAttributes`, lock screen and Dynamic Island) and the spoken cues (local text-to-speech mixed over the
+music). Details, choices and what is still to be validated on the phone: [IOS_LIVE_ACTIVITIES_SPEC.md](IOS_LIVE_ACTIVITIES_SPEC.md).

@@ -1,4 +1,5 @@
 import Charts
+import Combine
 import Foundation
 import SwiftUI
 
@@ -209,6 +210,9 @@ final class SportController: ObservableObject {
   @Published private(set) var dataset: [String: Int] = [:]
   @Published private(set) var capturing = false
   @Published private(set) var liveHR: Int?
+  /// "stopped" (closed by the athlete) or "cancelled" (deleted, triple tap): sent before the state
+  /// turns idle so the guidance can tell a summary from a removal
+  let lifecycle = PassthroughSubject<String, Never>()
   @Published private(set) var lagSeconds: Int?
   @Published var enabled: Bool = UserDefaults.standard.object(forKey: "sport.enabled") as? Bool ?? true {
     didSet { UserDefaults.standard.set(enabled, forKey: "sport.enabled") }
@@ -355,6 +359,7 @@ final class SportController: ObservableObject {
     // published only when they change: every assignment re-renders the screens observing the
     // controller (the Today screen), and the lag changes at each 30 s tick
     let newState = r["state"] as? String ?? state
+    if r["event"] as? String == "cancelled" { lifecycle.send("cancelled") }
     if newState != state { state = newState }
     let newCurrent = r["current"] as? [String: Any] ?? [:]
     if !(newCurrent as NSDictionary).isEqual(to: current) { current = newCurrent }
@@ -489,6 +494,7 @@ final class SportController: ObservableObject {
     if let points = tracker?.drainPoints(), !points.isEmpty {
       call("sport.gps", ["points": points]) { _ in }
     }
+    lifecycle.send("stopped")
     call("sport.manual", ["action": "stop"]) { [weak self] r in
       if let gps, let id = r["session_id"] as? String,
          let data = try? JSONSerialization.data(withJSONObject: gps), let text = String(data: data, encoding: .utf8) {
@@ -510,6 +516,7 @@ final class SportController: ObservableObject {
     call("sport.delete", ["id": id]) { [weak self] r in
       guard let self else { return }
       if r["stopped"] as? Bool == true {
+        self.lifecycle.send("cancelled")
         self.state = "idle"
         self.current = [:]
         if self.capturing { self.setStreams(false) }

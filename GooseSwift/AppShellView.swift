@@ -85,6 +85,12 @@ struct AppShellView: View {
       .presentationDragIndicator(.visible)
       .presentationCornerRadius(36)
     }
+    .onChange(of: router.showLiveSession) { _, open in
+      guard open else { return }
+      router.showLiveSession = false
+      // the card of a finished session opens Sport (its detail is in the list)
+      if model.sport.state == "active" || model.sport.state == "ending" { showLive = true }
+    }
     .sheet(isPresented: $showLive) {
       FormeLiveSessionView(sport: model.sport, ble: model.ble, tracker: model.activityLocationTracker)
         .presentationDetents([.large])
