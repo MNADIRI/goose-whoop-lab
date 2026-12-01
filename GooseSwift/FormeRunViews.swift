@@ -334,9 +334,14 @@ struct ZonesCard: View {
 struct PhysioCard: View {
   let m: J
   var running = true
+  /// heart rate vs the usual heart rate at the same speed (training.hr_response[id])
+  var response: J? = nil
   var body: some View {
     let p = m["physio"]
     var rows: [(String, String, String)] = []
+    if running, let r = response, let d = r["delta_bpm"].d {
+      rows.append(("Pouls à allure égale", "Écart à ton pouls habituel aux mêmes allures (\(r["ref_runs"].i ?? 0) sorties des 6 semaines précédentes, \(FF.num(r["matched_min"].d)) min comparées) · au-dessus de +5 : fatigue, chaleur ou déshydratation", "\(FF.signed(d, 0)) bpm"))
+    }
     if running, let e = p["ef"].d { rows.append(("Efficacité cardiaque", "Mètres par minute pour un battement · monte quand tu progresses", FF.num(e, 2))) }
     if let d = p["decoupling_pct"].d { rows.append(("Découplage cardiaque", "Variation du rapport vitesse/pouls entre les deux moitiés · interprétable surtout à effort et terrain réguliers", "\(FF.num(d, 1)) %")) }
     if let v = p["vdot_est"].d { rows.append(("Niveau de la séance", "VDOT équivalent : allure ajustée ÷ part de ta réserve cardiaque", FF.num(v, 1))) }

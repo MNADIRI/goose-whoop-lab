@@ -759,7 +759,8 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                                    "pace_s_km": m["gps"]["pace_s_km"].as_f64().or(sm["gps"]["pace_s_per_km"].as_f64()), "gap_s_km": m["gps"]["gap_s_km"],
                                    "ef": m["physio"]["ef"], "decoupling_pct": m["physio"]["decoupling_pct"], "vdot_est": m["physio"]["vdot_est"],
                                    "cadence": m["cadence"]["mean_spm"], "elev_gain_m": m["gps"]["elev_gain_m"],
-                                   "series": {"t": m["series"]["t"], "pace": m["series"]["pace"], "hr": m["series"]["hr"]}}));
+                                   "best": m["best"],
+                                   "series": {"t": m["series"]["t"], "pace": m["series"]["pace"], "hr": m["series"]["hr"], "alt": m["series"]["alt"]}}));
             }
             Some("musculation") => a.strength = true,
             Some("tennis") => { a.tennis = true; a.tennis_minutes += minutes; a.other_min += minutes }
@@ -989,6 +990,75 @@ pub fn hr_speed_level(runs: &[&Value], lthr: f64, rest: f64) -> Option<(f64, f64
     (v_t > 100.0).then(|| (vo2_of_speed(v_t) / 0.88, confidence, used))
 }
 
+/// 15-s samples of a run for comparing heart rate at equal speed: minutes 5 to 45 (heart-rate lag
+/// at the start, cardiac drift later), pace 2'30"-10'00"/km, heart rate >= rest + 20, flat ground
+/// (|grade| <= 3 % between the neighbouring bins when the altitude is known). (speed m/min, bpm)
+fn hr_speed_samples(r: &Value, rest: f64) -> Vec<(f64, f64)> {
+    let (Some(t), Some(p), Some(h)) = (r["series"]["t"].as_array(), r["series"]["pace"].as_array(), r["series"]["hr"].as_array()) else { return vec![] };
+    let alt = r["series"]["alt"].as_array();
+    let t0 = t.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let n = t.len().min(p.len()).min(h.len());
+    (0..n).filter_map(|i| {
+        let (tt, pp, hh) = (t[i].as_f64()?, p[i].as_f64()?, h[i].as_f64()?);
+        if !(300.0..2700.0).contains(&(tt - t0)) || !(150.0..600.0).contains(&pp) || hh < rest + 20.0 { return None }
+        let v = 60_000.0 / pp;
+        if let Some(a) = alt {
+            if let (Some(a0), Some(a1)) = (i.checked_sub(1).and_then(|k| a.get(k)).and_then(|x| x.as_f64()), a.get(i + 1).and_then(|x| x.as_f64())) {
+                if ((a1 - a0) / (v * 0.5)).abs() > 0.03 { return None }
+            }
+        }
+        Some((v, hh))
+    }).collect()
+}
+
+/// Heart rate of a run compared with the athlete's own heart rate at the same speed in the runs of
+/// the 6 previous weeks (Buchheit 2014: exercise heart rate at a fixed submaximal speed). Speeds
+/// are matched in 5 m/min bins (about 2 s/km at 4'30"), each needing >= 8 reference samples; the
+/// result is the median difference over >= 5 matched minutes. Positive = heart higher than usual:
+/// fatigue, heat, dehydration or illness; negative = more economical (fitness, or freshness).
+fn hr_response(run: &Value, reference: &[&Value], rest: f64) -> Option<Value> {
+    let mut bins: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+    let mut ref_runs = 0;
+    for r in reference {
+        let smp = hr_speed_samples(r, rest);
+        if smp.len() >= 20 { ref_runs += 1 }
+        for (v, h) in smp { bins.entry((v / 5.0).floor() as i64).or_default().push(h) }
+    }
+    if ref_runs < 2 { return None }
+    let expected: std::collections::BTreeMap<i64, f64> = bins.iter().filter(|(_, v)| v.len() >= 8).filter_map(|(k, v)| Some((*k, median(v)?))).collect();
+    let deltas: Vec<f64> = hr_speed_samples(run, rest).iter()
+        .filter_map(|(v, h)| expected.get(&((v / 5.0).floor() as i64)).map(|e| h - e)).collect();
+    if deltas.len() < 20 { return None }
+    Some(json!({"delta_bpm": round(median(&deltas)?, 1), "matched_min": round(deltas.len() as f64 * 0.25, 1), "ref_runs": ref_runs}))
+}
+
+/// Critical speed and D' (Jones & Vanhatalo 2017; distance = CS x time + D') from the best efforts
+/// of the last 12 weeks lasting 2 to 25 min (>= 3 efforts, longest >= 3 x shortest). Training
+/// efforts are rarely maximal: below 92 % of the threshold speed of the current level the fit is
+/// reported as submaximal, not as a measure. Informational only: the same runs already feed the level.
+fn critical_speed(efforts: &[(&str, f64, f64, i64)], threshold_speed: Option<f64>, goal_speed: f64) -> Value {
+    // efforts: (name, distance m, best time s, day)
+    let pts: Vec<&(&str, f64, f64, i64)> = efforts.iter().filter(|e| (120.0..=1500.0).contains(&e.2)).collect();
+    let list: Vec<Value> = pts.iter().map(|e| json!({"name": e.0, "time_s": e.2, "date": key_of(e.3)})).collect();
+    let (tmin, tmax) = pts.iter().fold((f64::MAX, 0.0_f64), |(a, b), e| (a.min(e.2), b.max(e.2)));
+    if pts.len() < 3 || tmax < 3.0 * tmin {
+        return json!({"status": "pending", "efforts": list});
+    }
+    let n = pts.len() as f64;
+    let (mt, md) = (pts.iter().map(|e| e.2).sum::<f64>() / n, pts.iter().map(|e| e.1).sum::<f64>() / n);
+    let sxx: f64 = pts.iter().map(|e| (e.2 - mt).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|e| (e.2 - mt) * (e.1 - md)).sum();
+    let cs = sxy / sxx;
+    let dp = md - cs * mt;
+    let ss_tot: f64 = pts.iter().map(|e| (e.1 - md).powi(2)).sum();
+    let ss_res: f64 = pts.iter().map(|e| (e.1 - (cs * e.2 + dp)).powi(2)).sum();
+    let r2 = 1.0 - ss_res / ss_tot.max(1e-9);
+    let status = if !(0.0..=500.0).contains(&dp) || r2 < 0.98 { "inconsistent" }
+        else if threshold_speed.is_some_and(|v| cs < 0.92 * v) { "submaximal" } else { "ok" };
+    json!({"status": status, "cs_pace_s_km": round(1000.0 / cs, 0), "d_prime_m": round(dp, 0), "r2": round(r2, 3),
+           "goal_pct": round(100.0 * goal_speed / cs, 0), "efforts": list})
+}
+
 /// Highest mean heart rate over 20 continuous minutes in the recent runs (15 s samples).
 fn best_20min_hr(runs: &[&Value]) -> Option<f64> {
     runs.iter().filter_map(|r| {
@@ -1049,13 +1119,16 @@ pub struct ReadinessInputs {
     /// yesterday's hardest session RPE (0-10) and whether an easy run (>= 70 % below the zone 3
     /// threshold) felt hard (>= 7): perceived effort out of proportion to the heart rate
     pub rpe_yesterday: Option<(f64, bool)>,
+    /// yesterday's run: heart rate minus the usual heart rate at the same speed (bpm)
+    pub hr_response_yesterday: Option<f64>,
 }
 
 /// Six dimensions, each from its own literature:
 /// - health: illness signals (temperature, resting HR, respiration; Mishra 2020) -> no intensity,
 ///   "above the neck" rule (Eichner 1993) for mild signs
 /// - autonomic: ln RMSSD 7-night trend outside the smallest worthwhile change (0.5 SD; Plews 2013),
-///   single-night drop, resting HR up, rising HRV CV with a falling mean (Plews 2012)
+///   single-night drop, resting HR up, rising HRV CV with a falling mean (Plews 2012), yesterday's
+///   run >= 5 bpm above the usual heart rate at the same speed (Buchheit 2014)
 /// - sleep: < 6 h (Fullagar 2015; Milewski 2014: < 8 h raises injury risk 1.7x), 7-night debt
 /// - muscular: legs check-in, strength in the last 24 h and hard running in the last 48 h
 ///   (muscle damage and glycogen: Cheung 2003, Burke 2011), long tennis yesterday (eccentric work)
@@ -1080,11 +1153,18 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     if let Some(z) = r.rhr_z {
         if z >= 2.0 { auto.flag(2, "pouls au repos très élevé") } else if z >= 1.0 { auto.flag(1, "pouls au repos élevé") }
     }
+    if let Some(d) = r.hr_response_yesterday.filter(|d| *d >= 5.0) {
+        auto.flag(1, format!("pouls d'hier {d:+.0} bpm au-dessus de ton habituel à la même allure"));
+    }
     if r.hrv_cv_pct.is_some_and(|cv| cv >= 12.0) && r.hrv7_z.is_some_and(|z| z < 0.0) {
         auto.flag(1, "VFC instable et en baisse (début de surmenage possible)");
     }
-    if r.score.is_some_and(|s| s < 34.0) && auto.status < 2 {
-        auto.flag(2, "récupération globale basse");
+    // The recovery score already contains sleep, load and the check-in, which have their own
+    // dimensions: counting it here would count them twice. Only its autonomic part is used: VFC
+    // (night, 7 nights) and resting HR degraded together.
+    let autonomic: Vec<f64> = [r.hrv_z, r.hrv7_z, r.rhr_z.map(|z| -z)].into_iter().flatten().collect();
+    if autonomic.len() >= 2 && autonomic.iter().sum::<f64>() / autonomic.len() as f64 <= -1.5 && auto.status < 2 {
+        auto.flag(2, "VFC et pouls au repos nettement dégradés ensemble");
     }
     let mut sleep = Dimension::new("sleep", "Sommeil");
     if let Some(a) = r.asleep_min {
@@ -1416,7 +1496,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let lthr_prior = (rest_hr + 0.85 * (hrmax - rest_hr)).round();
     let lthr0 = lthr_test.or(s.threshold_hr).or(s.auto_lthr).unwrap_or(lthr_prior);
     let ph0 = Physio { rest: rest_hr, hrmax, lthr: lthr0 };
-    let actuals = load_actuals(i.conn, week0 - 63, i.off, &ph0)?;
+    let actuals = load_actuals(i.conn, week0 - 91, i.off, &ph0)?;
     let recent_runs: Vec<&Value> = actuals.range(today - 56..=today).flat_map(|(_, a)| a.runs.iter()).collect();
     // threshold heart rate from the sessions: a sustained 20-min effort sits at or below it (Friel)
     let lthr_auto = best_20min_hr(&recent_runs).map(|b| b.min(0.93 * hrmax).max(lthr_prior).round());
@@ -1427,6 +1507,14 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         i.conn.execute("INSERT OR REPLACE INTO training_state (key, value) VALUES ('settings', ?1)", [serde_json::to_string(&st).unwrap_or_default()])?;
     }
     let ph = Physio { rest: rest_hr, hrmax, lthr };
+    // heart rate at equal speed, run by run, against the runs of the 6 previous weeks
+    let all_runs: Vec<&Value> = actuals.values().flat_map(|a| a.runs.iter()).collect();
+    let mut hr_resp = serde_json::Map::new();
+    for r in &all_runs {
+        let start = r["start"].as_f64().unwrap_or(0.0);
+        let refs: Vec<&Value> = all_runs.iter().copied().filter(|x| x["start"].as_f64().is_some_and(|t| t < start && t >= start - 42.0 * DAY as f64)).collect();
+        if let (Some(id), Some(v)) = (r["id"].as_str(), hr_response(r, &refs, rest_hr)) { hr_resp.insert(id.to_string(), v); }
+    }
 
     // ---- running level: updated by every session, never by a single test
     let hist = s.history.clone().unwrap_or(Value::Null);
@@ -1667,6 +1755,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         yesterday_key,
         rpe_yesterday: yday.rpe.iter().map(|x| x.0).reduce(f64::max)
             .map(|max| (max, yday.rpe.iter().any(|(r, _, low)| *r >= 7.0 && low.is_some_and(|l| l >= 0.7)))),
+        hr_response_yesterday: yday.runs.iter().filter_map(|r| hr_resp.get(r["id"].as_str()?)?["delta_bpm"].as_f64()).reduce(f64::max),
     };
     let dims = assess(&ri);
 
@@ -1771,6 +1860,15 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let t = race_time(v, *d);
         json!({"name": nm, "time_s": t.round(), "pace_s_km": (t / (d / 1000.0)).round()})
     }).collect()).unwrap_or_default();
+    // critical speed from the best efforts of the last 12 weeks (best time per distance)
+    let mut efforts: Vec<(&str, f64, f64, i64)> = Vec::new();
+    for (name, dist) in [("1 km", 1000.0), ("1 mile", 1609.0), ("5 km", 5000.0), ("10 km", 10_000.0)] {
+        let best = actuals.range(today - 84..=today)
+            .flat_map(|(dn, a)| a.runs.iter().filter_map(move |r| r["best"][name].as_f64().map(|t| (t, *dn))))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((t, dn)) = best { efforts.push((name, dist, t, dn)) }
+    }
+    let cs = critical_speed(&efforts, vdot.map(|v| 1000.0 / pace_at(v, 0.88)), d_m / s.target_s);
     let fitness = json!({
         "calibrated": calibrated, "provisional": provisional, "vdot": vdot, "source": source, "run_estimates": run_estimates.len(),
         "trace": trace, "execution_nudge": 0.0, "observations": run_obs,
@@ -1782,6 +1880,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             "years": hist["years"], "notes": hist["notes"],
         }) },
         "threshold_pace_s_km": vdot.map(|v| round(pace_at(v, 0.88), 0)), "threshold_hr": lthr.round(),
+        "critical_speed": cs,
         "training_vdot": train_vdot(w_now).map(|v| round(v, 1)),
         "lthr_source": if lthr_test.is_some() { "contre-la-montre" } else if s.threshold_hr.is_some() { "saisie" } else if lthr_auto.is_some() { "déduite de tes efforts de 20 min" } else { "estimée (85 % de ta réserve cardiaque), affinée par tes sorties" },
         "rest_hr": round(rest_hr, 0), "hr_max": hrmax.round(), "progression": progression, "gauge_max": 85.0,
@@ -1799,6 +1898,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         },
         "calibration": calibration,
         "executions": executions,
+        "hr_response": hr_resp,
         "goal": goal,
         "fitness": fitness,
         "zones": zones_json,
@@ -1917,6 +2017,46 @@ mod tests {
         let days = [row(1, Some(40)), row(2, Some(60)), row(4, Some(80)), row(5, Some(20))];
         // a single missing day is filled with the median of the observed days, not with zero
         assert_eq!(recent_load(&days, 6), vec![40.0, 60.0, 50.0, 80.0, 20.0]);
+    }
+
+    fn steady_run(start: f64, speeds_hr: &[(f64, f64)]) -> Value {
+        // 15-s bins, 40 min, alternating the given (pace s/km, hr) blocks of 5 min, flat
+        let n = 160;
+        let blk = |i: usize| speeds_hr[(i / 20) % speeds_hr.len()];
+        json!({"start": start, "series": {
+            "t": (0..n).map(|i| start + 15.0 * i as f64).collect::<Vec<_>>(),
+            "pace": (0..n).map(|i| blk(i).0).collect::<Vec<_>>(),
+            "hr": (0..n).map(|i| blk(i).1).collect::<Vec<_>>(),
+            "alt": vec![json!(50.0); n]}})
+    }
+
+    #[test]
+    fn heart_rate_at_equal_speed_against_previous_runs() {
+        let usual = [(300.0, 140.0), (270.0, 150.0)];
+        let refs = [steady_run(0.0, &usual), steady_run(86_400.0, &usual)];
+        let refs: Vec<&Value> = refs.iter().collect();
+        let tired = steady_run(2.0 * 86_400.0, &[(300.0, 147.0), (270.0, 157.0)]);
+        let r = hr_response(&tired, &refs, 50.0).unwrap();
+        assert_eq!(r["delta_bpm"], 7.0, "{r}");
+        assert_eq!(r["ref_runs"], 2);
+        // a speed never run before has no reference: no verdict
+        assert!(hr_response(&steady_run(0.0, &[(240.0, 165.0)]), &refs, 50.0).is_none());
+        // one reference run is not enough
+        assert!(hr_response(&tired, &refs[..1], 50.0).is_none());
+    }
+
+    #[test]
+    fn critical_speed_from_best_efforts() {
+        // CS 4.5 m/s (3'42"/km), D' 200 m
+        let e = |name, d: f64| (name, d, (d - 200.0) / 4.5, 0_i64);
+        let efforts = [e("1 km", 1000.0), e("1 mile", 1609.0), e("5 km", 5000.0)];
+        let cs = critical_speed(&efforts, Some(4.4), 20_000.0 / 4500.0);
+        assert_eq!(cs["status"], "ok", "{cs}");
+        assert_eq!(cs["cs_pace_s_km"], 222.0);
+        assert_eq!(cs["d_prime_m"], 200.0);
+        // easy training efforts far below the threshold speed are not a measure of capacity
+        assert_eq!(critical_speed(&efforts, Some(5.2), 4.44)["status"], "submaximal");
+        assert_eq!(critical_speed(&efforts[..2], Some(4.4), 4.44)["status"], "pending");
     }
 
     #[test]
@@ -2129,6 +2269,16 @@ mod tests {
         let reps = a.sessions[0]["steps"][1]["reps"].as_u64().unwrap();
         assert!((2..6).contains(&reps), "{reps}");
         let ratio_only = ReadinessInputs { acwr: Some(1.8), ..base.clone() };
+        // a low recovery score made of a short night stays a sleep matter, not a nervous-system red
+        let short = ReadinessInputs { score: Some(20.0), asleep_min: Some(300.0), hrv_z: Some(0.2), rhr_z: Some(0.1), ..base.clone() };
+        let d = assess(&short);
+        assert_eq!(d.iter().find(|x| x.id == "autonomic").unwrap().status, 0);
+        assert_eq!(d.iter().find(|x| x.id == "sleep").unwrap().status, 2);
+        let both = ReadinessInputs { hrv_z: Some(-1.4), hrv7_z: Some(-1.2), rhr_z: Some(1.9), ..base.clone() };
+        assert_eq!(assess(&both).iter().find(|x| x.id == "autonomic").unwrap().status, 2);
+        // yesterday's run 6 bpm above the usual heart rate at that speed
+        let hot = ReadinessInputs { hr_response_yesterday: Some(6.0), ..base.clone() };
+        assert_eq!(assess(&hot).iter().find(|x| x.id == "autonomic").unwrap().status, 1);
         // an easy run that felt hard yesterday lowers energy; a hard rating on a hard day does not
         let felt = |rpe, easy| assess(&ReadinessInputs { rpe_yesterday: Some((rpe, easy)), ..base.clone() });
         assert_eq!(felt(8.0, true).iter().find(|d| d.id == "energy").unwrap().status, 1);

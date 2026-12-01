@@ -623,8 +623,31 @@ struct FormeSportView: View {
         MiniStat(label: "Allure seuil", value: TF.pace(f["threshold_pace_s_km"].d), unit: "/km")
         MiniStat(label: "FC seuil", value: FF.num(f["threshold_hr"].d), unit: "bpm")
       }
+      criticalSpeed(f["critical_speed"])
       levelHistory(f)
       resultButton
+    }
+  }
+
+  /// Critical speed from the best efforts (informational: the level stays the reference).
+  @ViewBuilder private func criticalSpeed(_ c: J) -> some View {
+    switch c["status"].s {
+    case "ok":
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .firstTextBaseline) {
+          Text("Vitesse critique").font(Forme.sans(13, .bold, relativeTo: .footnote)).foregroundStyle(Forme.ink)
+          Spacer()
+          Text("\(TF.pace(c["cs_pace_s_km"].d))/km · D′ \(FF.num(c["d_prime_m"].d)) m")
+            .font(Forme.sans(13, .bold, relativeTo: .footnote)).monospacedDigit().foregroundStyle(Forme.ink)
+        }
+        Text("Allure tenable sans fatigue croissante, tirée de tes meilleurs passages sur 12 semaines (\(c["efforts"].arr.compactMap { $0["name"].s }.joined(separator: ", "))). L'allure objectif en représente \(FF.num(c["goal_pct"].d)) %.")
+          .font(Forme.sans(11, .medium, relativeTo: .caption2)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+      }
+    case "submaximal":
+      Text("Vitesse critique : tes meilleurs passages viennent d'efforts faciles. Elle se mesurera après des séances de seuil ou de fractionné.")
+        .font(Forme.sans(11, .medium, relativeTo: .caption2)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+    default:
+      EmptyView()
     }
   }
 
@@ -659,7 +682,7 @@ struct FormeSportView: View {
         }
       }
     }
-    Text("Ton niveau se met à jour après chaque sortie : relation allure–pouls de tes 6 dernières semaines, niveau de chaque séance, cibles tenues ou non. Sans course, il baisse doucement.")
+    Text("Ton niveau se met à jour après chaque sortie : relation allure–pouls de tes 6 dernières semaines et niveau de chaque séance. Sans course, il baisse doucement.")
       .font(Forme.sans(11, .medium, relativeTo: .caption2)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
   }
 

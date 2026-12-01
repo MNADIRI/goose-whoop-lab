@@ -67,7 +67,7 @@ struct FormeSessionView: View {
         }
         if m["physio"].exists, kind != .sauna {
           SectionTitle(title: "Physiologie", subtitle: "Ce que la séance dit de ton cœur et de ta récupération")
-          PhysioCard(m: m, running: kind == .course).padding(.top, 12)
+          PhysioCard(m: m, running: kind == .course, response: hrResponse(s)).padding(.top, 12)
         }
         // a session you started yourself has a known type: no "detection" to confirm
         if !s.source.contains("manual") { detection(s, kind) }
@@ -201,6 +201,11 @@ struct FormeSessionView: View {
   // MARK: run
 
   /// How this run followed the planned session (training plan, recent weeks only).
+  private func hrResponse(_ s: SportSession) -> J? {
+    let r = J(GooseAppModel.current.labResults.raw)["training"]["hr_response"][s.id]
+    return r.exists ? r : nil
+  }
+
   private func execution(_ s: SportSession) -> J? {
     let e = J(GooseAppModel.current.labResults.raw)["training"]["executions"][s.id]
     return e.exists ? e : nil

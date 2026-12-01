@@ -57,13 +57,14 @@ is on screen the tab bar's ▶︎ turns into a pulsing green "Démarrer" that st
 | Dimension | Amber | Red | Literature |
 |---|---|---|---|
 | Health | 2 signals off ("watch") | illness signals ("alert"); the decoded optical SpO₂ is kept out of the vote until validated | Mishra 2020; Eichner 1993 "neck check" |
-| Nervous system | 7-night ln RMSSD ≤ −0.5 SD (outside the SWC band), tonight ≤ −1 SD, RHR ≥ +1 SD, CV ≥ 12 % with a falling mean | 7-night ≤ −1.5 SD, tonight ≤ −2 SD, RHR ≥ +2 SD, recovery < 34 | Plews 2012/2013, Kiviniemi 2007 |
+| Nervous system | 7-night ln RMSSD ≤ −0.5 SD (outside the SWC band), tonight ≤ −1 SD, RHR ≥ +1 SD, CV ≥ 12 % with a falling mean, yesterday's run ≥ 5 bpm above the usual heart rate at the same speed | 7-night ≤ −1.5 SD, tonight ≤ −2 SD, RHR ≥ +2 SD, mean of the HRV and RHR z-scores ≤ −1.5 | Plews 2012/2013, Kiviniemi 2007, Buchheit 2014 |
 | Sleep | < 7 h, 7-night debt ≥ 5 h | < 6 h | Fullagar 2015, Milewski 2014 |
 | Muscles & tendons | legs 2/5, strength yesterday, hard run yesterday, ≥ 60 min tennis yesterday | legs 1/5, 3 causes together | Cheung 2003, Burke 2011 |
 | Load | ACWR > 1.3 only with another sign of fatigue (muscles, sleep, nervous system, energy ≤ 2), monotony > 2, TSB/CTL < −0.3 | — | Gabbett 2016 read with Impellizzeri 2020, Foster 1998, Banister |
 | Energy | 2/5; easy run yesterday (≥ 70 % below zone 3) rated ≥ 7/10 | 1/5 | Saw 2016; session RPE, Foster 2001 |
 
-A dimension without data is "not observed", never green: the day stays "kept" (not "go"), and the boost and the
+The recovery score itself is not a vote: it already contains sleep, load and the check-in, which have their own
+dimensions (no composite counted together with its components). A dimension without data is "not observed", never green: the day stays "kept" (not "go"), and the boost and the
 catch-up of a missed key session need every dimension observed and green. A session rated ≥ 9/10 yesterday is a
 muscular amber.
 
@@ -164,3 +165,17 @@ Held ≥ 70 % inside the band (pace ± 5 s, heart rate ± 3 bpm), too fast / too
 
 **Effort ressenti** (session RPE, CR-10): rated 0–10 on any finished session; perceived load = rating × minutes, shown
 on the session and summed per day (`actual.srpe`). It feeds the next morning (energy, muscles).
+
+## 7. Heart rate at equal speed and critical speed (`plan-6`)
+
+**Heart rate at equal speed** (`training.hr_response[id]`, Buchheit 2014): for each run, the 15-s bins of minutes
+5–45 on flat ground (|grade| ≤ 3 %) are matched by speed (5 m/min bins) with the runs of the 6 previous weeks
+(≥ 2 runs, ≥ 8 reference samples per bin); the median difference over ≥ 5 matched minutes is the heart rate above
+(+) or below (−) the usual one at that speed. Yesterday's run ≥ +5 bpm is a nervous-system amber the next morning
+(fatigue, heat, dehydration, illness). Shown in the session (Physiologie › Pouls à allure égale).
+
+**Critical speed** (`fitness.critical_speed`, Jones & Vanhatalo 2017): linear fit distance = CS × time + D′ on
+the best 1 km / 1 mile / 5 km / 10 km of the last 12 weeks lasting 2–25 min (≥ 3 efforts, longest ≥ 3 × shortest).
+`ok` when r² ≥ 0.98, 0 ≤ D′ ≤ 500 m and CS ≥ 92 % of the threshold speed of the level; `submaximal` below (training
+efforts, not a capacity), `pending` without enough efforts. Informational: the same runs already feed the level, so
+it is not a second level observation. Shown in Sport › Progression with the goal pace as a share of CS.
