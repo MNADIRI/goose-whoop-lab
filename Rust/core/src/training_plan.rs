@@ -680,6 +680,7 @@ struct Actual {
     run_km: f64,
     strength: bool,
     tennis: bool,
+    tennis_minutes: f64,
     other_min: f64,
     trimp: f64,
     runs: Vec<Value>,
@@ -750,7 +751,7 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                                    "series": {"t": m["series"]["t"], "pace": m["series"]["pace"], "hr": m["series"]["hr"]}}));
             }
             Some("musculation") => a.strength = true,
-            Some("tennis") => { a.tennis = true; a.other_min += minutes }
+            Some("tennis") => { a.tennis = true; a.tennis_minutes += minutes; a.other_min += minutes }
             Some("sauna") => {}
             _ => a.other_min += minutes,
         }
@@ -954,11 +955,12 @@ pub struct Dimension {
     pub label: &'static str,
     pub status: u8,
     pub reasons: Vec<String>,
+    pub observed: bool,
 }
 
 impl Dimension {
     fn new(id: &'static str, label: &'static str) -> Self {
-        Dimension { id, label, status: 0, reasons: Vec::new() }
+        Dimension { id, label, status: 0, observed: false, reasons: Vec::new() }
     }
     fn flag(&mut self, status: u8, why: impl Into<String>) {
         self.status = self.status.max(status);
@@ -1057,6 +1059,12 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
         Some(e) if e <= 2.0 => energy.flag(1, "peu d'énergie"),
         _ => {}
     }
+    health.observed = health.status > 0 || (r.rhr_z.is_some() && r.hrv_z.is_some());
+    auto.observed = r.hrv_z.is_some() || r.hrv7_z.is_some() || r.rhr_z.is_some() || auto.status > 0;
+    sleep.observed = r.asleep_min.is_some() || sleep.status > 0;
+    muscle.observed = r.legs.is_some() || muscle.status > 0;
+    load.observed = r.acwr.is_some() || r.tsb_ratio.is_some() || load.status > 0;
+    energy.observed = r.energy.is_some();
     vec![health, auto, sleep, muscle, load, energy]
 }
 
@@ -1213,7 +1221,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
         }
     }
     // green on every dimension with a rising HRV: room for a little more (Javaloyes 2019)
-    let boost = (dims.iter().all(|d| d.status == 0) && r.hrv7_z.is_some_and(|z| z >= 0.5) && r.tsb_ratio.is_none_or(|t| t >= 0.0)
+    let boost = (dims.iter().all(|d| d.observed && d.status == 0) && r.hrv7_z.is_some_and(|z| z >= 0.5) && r.tsb_ratio.is_some_and(|t| t >= 0.0)
         && planned.iter().any(|x| intensity_class(x["kind"].as_str().unwrap_or("")) == "high"))
         .then(|| "Tout est au vert et ta VFC monte : une répétition de plus est possible si les sensations suivent.".to_string());
     Adapted { sessions: out, level, changes, boost, reschedule }
@@ -1576,7 +1584,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         strength_yesterday: yday.strength,
         hard_run_yesterday: hard(&yday),
         hard_run_2d: hard(&d2),
-        tennis_yesterday_min: if yday.tennis { yday.other_min } else { 0.0 },
+        tennis_yesterday_min: yday.tennis_minutes,
         acwr, monotony, tsb_ratio,
         yesterday_key,
     };
@@ -1626,7 +1634,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let day = &week["days"][d];
         (day["status"] == "missed" || day["status"] == "replaced").then(|| day["sessions"].as_array().and_then(|a| a.iter().find(|x| x["key"] == true && x["run"] == true && x["kind"] != "long")).cloned().map(|x| (d, x))).flatten()
     });
-    if let (Some((d, sess)), true) = (&missed, ad.level == "go" && dims.iter().all(|x| x.status == 0)) {
+    if let (Some((d, sess)), true) = (&missed, ad.level == "go" && dims.iter().all(|x| x.observed && x.status == 0)) {
         let easy_today = !planned_today.iter().any(|x| x["key"] == true);
         let tomorrow_key = td + 1 < 7 && is_key(&week["days"][td + 1]);
         let yesterday_hard = ri.hard_run_yesterday;
@@ -1644,7 +1652,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         week["days"][td]["sessions"] = json!(ad.sessions);
     }
     // "go" only when every dimension is green; an unchanged day with something to watch is "kept"
-    let level = if done_today { "done" } else if ad.level == "go" && dims.iter().any(|d| d.status > 0) { "kept" } else { ad.level };
+    let level = if done_today { "done" } else if ad.level == "go" && dims.iter().any(|d| !d.observed || d.status > 0) { "kept" } else { ad.level };
     let reason = match level {
         "done" => "Séance faite. Récupère : sommeil, protéines, glucides.".to_string(),
         "rest" => "Repos aujourd'hui.".to_string(),
@@ -1653,6 +1661,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         _ => {
             let watch: Vec<&str> = dims.iter().filter(|d| d.status > 0).map(|d| d.label).collect();
             if planned_today.iter().all(|x| x["kind"] == "rest") { "Jour de repos au programme.".to_string() }
+            else if watch.is_empty() && dims.iter().any(|d| !d.observed) { "Séance prévue maintenue. Certaines dimensions restent à renseigner.".to_string() }
             else if watch.is_empty() { "Tout est au vert : séance comme prévue.".to_string() }
             else { format!("Séance maintenue : elle reste adaptée. À surveiller : {}.", watch.join(", ").to_lowercase()) }
         }
@@ -1871,7 +1880,7 @@ mod tests {
         // heart-rate targets only, no pace borrowed from anywhere
         let easy = wk[5]["sessions"][0]["steps"][0].clone();
         assert!(easy["pace_lo"].is_null() && easy["hr_lo"].is_number(), "{easy}");
-        assert_eq!(v["today"]["level"], "go");
+        assert_eq!(v["today"]["level"], "kept");
         assert_eq!(v["weeks"].as_array().unwrap().len(), 3);
         let v2 = plan(&PlanInputs { conn: &conn, days: &days, now: now + 3600, off: 0, age: 30.0 }).unwrap();
         assert_eq!(v["week"]["days"], v2["week"]["days"]);

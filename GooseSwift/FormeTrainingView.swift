@@ -98,6 +98,7 @@ struct TrainingDimension: Identifiable {
   let id: String
   let label: String
   let status: Int
+  let observed: Bool
   let reasons: [String]
 }
 
@@ -116,7 +117,7 @@ struct TrainingPlan {
   var hasCheckin: Bool { today["checkin"].exists }
   var calibrated: Bool { j["fitness"]["calibrated"].b ?? false }
   var dimensions: [TrainingDimension] {
-    today["dimensions"].arr.map { TrainingDimension(id: $0["id"].s ?? "", label: $0["label"].s ?? "", status: $0["status"].i ?? 0, reasons: $0["reasons"].arr.compactMap(\.s)) }
+    today["dimensions"].arr.map { TrainingDimension(id: $0["id"].s ?? "", label: $0["label"].s ?? "", status: $0["status"].i ?? 0, observed: $0["observed"].b ?? false, reasons: $0["reasons"].arr.compactMap(\.s)) }
   }
   /// Threshold heart rate used to draw the intensity profile.
   var lthr: Double { j["fitness"]["threshold_hr"].d ?? 165 }
@@ -442,9 +443,14 @@ struct FormeSportView: View {
             ForEach(flagged) { d in dimensionChip(d) }
           }
         }
-        let fine = dims.filter { $0.status == 0 }.map { $0.label.lowercased(with: Locale(identifier: "fr_FR")) }
+        let fine = dims.filter { $0.observed && $0.status == 0 }.map { $0.label.lowercased(with: Locale(identifier: "fr_FR")) }
+        let missing = dims.filter { !$0.observed && $0.status == 0 }.map { $0.label }.joined(separator: ", ")
+        if !missing.isEmpty {
+          Text("Données insuffisantes · " + missing)
+            .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
+        }
         if !fine.isEmpty {
-          Label(cap1(fine.joined(separator: ", ")) + (fine.count > 1 ? " : normaux" : " : normal"), systemImage: "checkmark.circle")
+          Label(cap1(fine.joined(separator: ", ")) + " · sans alerte", systemImage: "checkmark.circle")
             .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.posInk)
         }
         Text(changes.isEmpty ? (plan.today["reason"].s ?? "") : changes.joined(separator: "\n"))
@@ -456,7 +462,7 @@ struct FormeSportView: View {
       }
     }
     .buttonStyle(FormePressStyle())
-    .accessibilityLabel("Pourquoi cette séance. " + dims.map { "\($0.label) \(["normal", "à surveiller", "en alerte"][min($0.status, 2)])" }.joined(separator: ", "))
+    .accessibilityLabel("Pourquoi cette séance. " + dims.map { "\($0.label) \($0.observed ? ["sans alerte", "à surveiller", "en alerte"][min($0.status, 2)] : "données insuffisantes")" }.joined(separator: ", "))
   }
 
   private func dimensionChip(_ d: TrainingDimension) -> some View {
