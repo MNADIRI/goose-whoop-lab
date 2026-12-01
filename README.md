@@ -1,211 +1,142 @@
-# Goose - Local Companion for WHOOP 5.0
+# mn health
 
-**Alpha proof of concept. This build is for developers to evaluate whether a project of this scope is viable. It is not ready to use as an app for tracking personal health data yet.**
+Application iOS personnelle et 100 % locale pour le bracelet **WHOOP 5.0** : récupération, sommeil, effort, sport et
+plan d'entraînement, calculés sur l'iPhone à partir des données brutes du bracelet, sans compte ni serveur.
 
-If you don't know what Xcode is, or how to build the Rust core, this build is not for you. Come back on 13 June 2026 for the first public beta on TestFlight.
+> Build personnel, non distribué. Il s'installe depuis Xcode sur un iPhone de développement (voir
+> [Installation](#installation)). Seul le WHOOP 5.0 est pris en charge.
 
-![Goose app hero showing a connected WHOOP 5.0 device](docs/assets/readme-hero.png)
+mn health est né d'un fork de **Goose** (application locale compagnon du WHOOP 5.0). Les noms techniques hérités
+restent dans le code (`GooseSwift`, `goose_core`, `GooseSwift.xcodeproj`) ; le produit s'appelle désormais
+**mn health** (nom affiché, widget, notifications).
 
-This prototype targets WHOOP 5.0 only. Other WHOOP generations are not supported in this build.
+## Ce que fait l'app
 
-The app and backend have had very little attention put into performance. The app will lag, very considerably. Performance PRs are welcome, or you can wait until I address it in due course.
+**Quatre onglets**, une charte unique (cartes « aura », chiffres matriciels, Manrope) :
 
-Goose is a local-first WHOOP 5.0 data and health metrics project. The iOS app connects to WHOOP 5.0 bands, routes packet data through the Goose Rust core, and turns that data into daily health, recovery, sleep, strain, stress, cardio, energy, coach, and debug views.
+| Onglet | Contenu |
+|---|---|
+| **Aujourd'hui** | Séance du jour (ouvre Sport), récupération, effort et sommeil, signes de santé décalés, mesures au repos de la journée |
+| **Sommeil** | Score, phases, régularité, SpO₂, perfusion, respiration, onde de pouls, réveil intelligent |
+| **Sport** | Semaine du plan jour par jour, séance du jour adaptée au matin, séances enregistrées, charge, progression vers l'objectif |
+| **Indicateurs** | Signaux de santé, fatigue, rythme circadien, forme d'entraînement, composition corporelle, bilan de la semaine, méthodes |
 
-## Project Layout
+**Récupération (v3)** — VFC de la nuit et sur 7 nuits, pouls au repos, durée, qualité et dette de sommeil, charge des
+48 h, respiration, température, récupération cardiaque et ressenti du matin, comparés à ta propre référence ; plafonds
+de sécurité en cas de signes de maladie ou de nuit courte.
 
-```text
-GooseSwift/                         SwiftUI app source
-GooseWorkoutLiveActivityExtension/  Live Activity widget extension
-Rust/                               iOS static library, headers, per-platform outputs
-Scripts/build_ios_rust.sh           Xcode build phase for the Goose Rust core
-docs/goose-swift-mvp/               MVP plans, contracts, and data-readiness docs
-GooseSwift.xcodeproj                Xcode project
-```
+**Plan d'entraînement dynamique** — objectif chiffré (20 km de Bruxelles), trajectoire de niveau et jalons, périodisation
+à rebours du jour J. Le niveau (VDOT) se met à jour à **chaque séance** : relation allure–pouls, niveau de la séance,
+cibles tenues ou non, compétitions, désentraînement — sans test. Chaque matin, 6 dimensions (santé, système nerveux,
+sommeil, muscles, charge, énergie) ajustent la séance : intensité baissée d'un cran, volume réduit, séance clé reportée,
+repos.
 
-Key Swift entry points:
+**Séances** — détection automatique (course, tennis, musculation, sauna) ou départ manuel avec le bouton ▶︎ (qui devient
+« Démarrer » sur la séance du jour). Enregistrement : trace GPS complète du téléphone, FC et R-R, cadence, pas,
+température, capteurs de mouvement 100 Hz du bracelet. Calculs : tours, allure ajustée à la pente, dénivelé, cadence et
+foulée, zones, efficacité cardiaque, découplage, récupération cardiaque, respiration, séries et répétitions,
+comparaison à la séance prévue.
 
-- `GooseSwiftApp.swift`: app lifecycle and deep-link handling.
-- `RootView.swift`: onboarding gate and global sync toast host.
-- `AppShellView.swift`: tab shell and shared health store wiring.
-- `GooseAppModel.swift`: app state, BLE ownership, lifecycle, and bridge summaries.
-- `GooseBLEClient.swift`: Bluetooth scan/connect/sync logic.
-- `GooseRustBridge.swift`: Swift wrapper around the Rust C bridge.
-- `HealthView.swift` and `Health*` files: health dashboards, metric pages, trends, and sheets.
-- `CoachView.swift` and `Coach*` files: coach UI and chat support.
-- `MoreView.swift`: operational/debug/settings surfaces.
+**Widget** — écran verrouillé et écran d'accueil : récupération le matin, journée avec la séance prévue, préparation du
+sommeil le soir, réveil la nuit.
 
-This is an active prototype. Because the data pipeline is still evolving, some metrics appear as empty or unavailable until the app has a source for them.
-
-## Independence
-
-Goose is an independent project and is not affiliated with WHOOP. This repository does not include or reference source code owned by WHOOP. The app communicates with WHOOP 5.0 bands over Bluetooth using services and data exposed by the device, then parses and stores that local data through the Goose Rust core. Product names are used only to describe compatibility.
-
-## Design Credit
-
-The current health metric UI draws heavily from [Bevel](https://www.bevel.health/), especially the Sleep, Recovery, Strain, Stress, and trend-detail surfaces. Bevel is not affiliated with Goose; this credit is here because their product design has been a major visual reference.
-
-## Current Scope
-
-- SwiftUI app shell with Home, Health, Coach, and More tabs.
-- Onboarding and persisted profile state.
-- CoreBluetooth scan/connect flows for WHOOP 5.0 devices.
-- JSON-over-C bridge into the Goose Rust core.
-- Health metric surfaces for Sleep, Recovery, Strain, Stress, Cardio Load, Energy Bank, Health Monitor, Packet Inputs, Algorithms, References, and Calibration.
-- HealthKit sleep import and workout write support.
-- Coach surfaces that summarize local metrics and explain missing data.
-- More/Debug operational surfaces for device state, capture, sync, algorithms, storage, privacy, and support.
-- Workout Live Activity extension.
-
-## Requirements
-
-- macOS with Xcode installed.
-- iOS 26 SDK and an iOS 26 capable simulator/device.
-- Apple Developer signing configured for the `com.goose.swift` bundle identifier.
-- Rust and Cargo for building the Goose Rust core from the committed `Rust/core` source.
-- iOS Rust targets installed with `rustup`; see the Rust Core Bridge section below.
-
-Built Rust `.a` archives are generated locally during Xcode builds and are not committed. Set `GOOSE_SKIP_RUST_CORE_BUILD=1` only when the matching local archive already exists for the active Xcode platform.
-
-## Build
-
-Open `GooseSwift.xcodeproj` in Xcode and build the `GooseSwift` scheme, or build from the command line.
-
-Simulator build:
-
-```sh
-xcodebuild \
-  -project GooseSwift.xcodeproj \
-  -scheme GooseSwift \
-  -configuration Debug \
-  -destination 'platform=iOS Simulator,name=iPhone 17' \
-  -derivedDataPath /tmp/goose-swift-deriveddata \
-  build
-```
-
-Physical device build:
-
-```sh
-xcodebuild \
-  -project GooseSwift.xcodeproj \
-  -scheme GooseSwift \
-  -configuration Debug \
-  -destination 'platform=iOS,id=<device-id>' \
-  -derivedDataPath /tmp/goose-swift-deriveddata-device \
-  -allowProvisioningUpdates \
-  build
-```
-
-List connected devices:
-
-```sh
-xcrun devicectl list devices
-```
-
-## Reinstall On A Device
-
-After a successful physical-device build, reinstall and launch:
-
-```sh
-xcrun devicectl device uninstall app \
-  --device <device-id> \
-  com.goose.swift
-
-xcrun devicectl device install app \
-  --device <device-id> \
-  /tmp/goose-swift-deriveddata-device/Build/Products/Debug-iphoneos/GooseSwift.app
-
-xcrun devicectl device process launch \
-  --device <device-id> \
-  --terminate-existing \
-  com.goose.swift
-```
-
-## Rust Core Bridge
-
-The Rust bridge source is committed in `Rust/core`. Do not commit built `.a`
-archives; Xcode generates them locally through `Scripts/build_ios_rust.sh`.
-
-Prerequisites:
-
-- Xcode command line tools.
-- Rust via `rustup`.
-- iOS Rust targets:
-
-```bash
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-```
-
-`Scripts/build_ios_rust.sh` builds `Rust/core` for the active Xcode platform:
-
-- `iphoneos` -> `aarch64-apple-ios`
-- `iphonesimulator` on Apple Silicon -> `aarch64-apple-ios-sim`
-- `iphonesimulator` on Intel -> `x86_64-apple-ios`
-
-Outputs are staged into:
+## Architecture
 
 ```text
-Rust/iphoneos/libgoose_core.a
-Rust/iphonesimulator/libgoose_core.a
+GooseSwift/                         App SwiftUI (écrans Forme*, BLE, contrôleurs sport / réveil / analyse)
+GooseWorkoutLiveActivityExtension/  Widget « mn health » et Live Activity de séance
+Rust/core/                          Moteur Rust (protocole, stockage SQLite, tous les algorithmes)
+Rust/core/include/                  En-tête du pont C (JSON sur C)
+Scripts/                            Build Rust pour Xcode, renouvellement de la signature
+docs/                               Documentation technique par domaine
+lab/                                Outils Python hors app (analyses, jeux de données, import Strava)
 ```
 
-The Swift target links `Rust/$(PLATFORM_NAME)/libgoose_core.a` and reads the C
-bridge header from `Rust/core/include/goose_core_bridge.h`. The default Cargo
-target directory is `build/rust-target/goose-core`, so Rust build products stay
-outside the committed source tree.
+L'app parle au bracelet en Bluetooth, stocke les trames dans SQLite et appelle le moteur Rust par un pont JSON
+(`GooseRustBridge.swift` → `goose_core_bridge.h`). Modules principaux du moteur :
 
-Manual builds:
+| Module | Rôle |
+|---|---|
+| `whoop5_records.rs`, `whoop5_store.rs`, `historical_sync.rs` | Décodage des trames WHOOP 5.0, ingestion, synchronisation de l'historique |
+| `whoop_lab_analysis.rs` | Analyse jour par jour : nuit, phases, VFC, respiration, effort, calories, indices |
+| `health_indices.rs`, `baselines.rs` | Récupération v3, fatigue, alertes précoces, références personnelles |
+| `ppg.rs`, `optical.rs`, `night_optics.rs` | Onde de pouls, VFC et perfusion optiques, audit des capteurs |
+| `sport.rs`, `sport/metrics.rs`, `sport/heat.rs` | Détection et analyse des séances, métriques GPS + bracelet, sauna |
+| `training_plan.rs` | Plan d'entraînement, modèle de niveau dynamique, adaptation du matin |
+| `daily_context.rs` | Cartes du widget selon le moment de la journée |
+| `smart_wake.rs` | Réveil intelligent sur sommeil léger |
+| `body_comp.rs` | Composition corporelle (InBody, Santé) |
+
+## Installation
+
+Prérequis : macOS avec Xcode, SDK iOS 26, Rust via `rustup` avec les cibles iOS, un compte Apple pour la signature.
 
 ```bash
-# Simulator on Apple Silicon
-PLATFORM_NAME=iphonesimulator CURRENT_ARCH=arm64 Scripts/build_ios_rust.sh
-
-# Physical iPhone
-PLATFORM_NAME=iphoneos CURRENT_ARCH=arm64 Scripts/build_ios_rust.sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ```
 
-You normally do not need to run these by hand; the Xcode build phase runs the
-script before compiling Swift.
+Le moteur Rust est compilé par la phase de build Xcode (`Scripts/build_ios_rust.sh`) ; les archives `.a` ne sont pas
+versionnées.
 
-## Data And Privacy
+Build pour l'iPhone (identifiant d'appareil avec `xcrun devicectl list devices`) :
 
-- Metric views show empty, stale, or unavailable states when a source is missing.
-- Metric rows and trend sheets show where values came from when that information is available.
-- Raw packet payloads stay in debug/export flows rather than everyday health views.
-- Coach responses use the same local metric summaries shown in the app.
-- Health and fitness data is local by default. Any future backend or AI feature will need its own consent flow and privacy notes.
+```bash
+xcodebuild -project GooseSwift.xcodeproj -scheme GooseSwift -configuration Debug \
+  -destination 'id=<udid>' -derivedDataPath build/dd-device \
+  -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
+```
+
+Installation **par-dessus** l'app existante, puis lancement :
+
+```bash
+xcrun devicectl device install app --device <device-id> build/dd-device/Build/Products/Debug-iphoneos/GooseSwift.app
+xcrun devicectl device process launch --device <device-id> --terminate-existing com.marwannadiri.goose
+```
+
+> Ne jamais désinstaller l'app : toutes les données (historique du bracelet, nuits, séances) sont dans son conteneur
+> et seraient perdues.
+
+**Signature de 7 jours** (compte Apple gratuit) : `Scripts/renew-ios-app.sh` reconstruit et réinstalle l'app quand il
+reste moins de 3 jours ; `Scripts/com.marwannadiri.goose.renew.plist` le lance toutes les 3 h via launchd. Détails dans
+[docs/SYNC.md](docs/SYNC.md).
+
+## Tests
+
+```bash
+cd Rust/core && cargo test --lib
+```
+
+Les tests marqués `#[ignore]` rejouent des données réelles exportées du téléphone (variables d'environnement
+`GOOSE_*` décrites dans chaque test).
 
 ## Documentation
 
-Detailed implementation plans live in `docs/goose-swift-mvp/`:
+| Fichier | Sujet |
+|---|---|
+| [docs/TRAINING.md](docs/TRAINING.md) | Récupération v3, plan d'entraînement, adaptation, niveau dynamique, import Strava |
+| [docs/SPORT.md](docs/SPORT.md) | Détection et analyse des séances, métriques de séance |
+| [docs/OPTICAL.md](docs/OPTICAL.md) | Capteurs optiques, onde de pouls, VFC et perfusion optiques |
+| [docs/SENSORS.md](docs/SENSORS.md) | Ce que mesure chaque capteur du bracelet |
+| [docs/SYNC.md](docs/SYNC.md) | Synchronisation, rattrapage, analyse en arrière-plan, signature |
+| [docs/SMART_WAKE.md](docs/SMART_WAKE.md) | Réveil intelligent |
+| [docs/WIDGET.md](docs/WIDGET.md) | Widget écran verrouillé et écran d'accueil |
+| [docs/BODY_COMPOSITION.md](docs/BODY_COMPOSITION.md) | Composition corporelle |
+| [docs/STORAGE.md](docs/STORAGE.md) | Stockage local, volumes, CPU |
+| [docs/STRAP_BEHAVIOR_AUDIT.md](docs/STRAP_BEHAVIOR_AUDIT.md), [docs/WHOOP5_NOOP_AUDIT.md](docs/WHOOP5_NOOP_AUDIT.md) | Audits du comportement du bracelet |
 
-- `Home.md`: Home tab contract and remaining work.
-- `Health.md`: Health surfaces, metric pages, packet inputs, trends, and acceptance checks.
-- `Coach.md`: Coach tab plan and chat architecture notes.
-- `More.md`: operational settings/debug/capture/privacy surfaces.
-- `CodexCoachServer.md`: viability notes for a future Codex-powered coach.
-- `RemainingDataTodo.md`: unresolved data-source and persistence work.
+`docs/goose-swift-mvp/` contient les notes de conception héritées de Goose.
 
-Recovery-specific follow-up work is tracked in `recovery-todo.md`.
+## Données et confidentialité
 
-## Contributing
+- Tout reste sur l'iPhone : pas de compte, pas de serveur, pas d'envoi de données de santé.
+- L'export brut et les outils de débogage restent dans Profil › Développeur, hors des écrans du quotidien.
+- Les écrans montrent l'état réel d'une mesure (en calibration, incomplète, indisponible) plutôt qu'une valeur inventée.
+- Les contenus santé restent descriptifs : ce ne sont pas des avis médicaux.
 
-This project moves quickly, so small focused changes are easiest to review.
+## Indépendance et crédits
 
-Want to talk to other contributors? [Join the group here](https://x.com/i/chat/group_join/g2061785795330019536/3SHQtt2O8f).
+mn health est un projet indépendant, sans lien avec WHOOP. Il ne contient pas de code appartenant à WHOOP : l'app
+lit les données que le bracelet expose en Bluetooth. Les noms de produits ne servent qu'à décrire la compatibilité.
 
-- Keep changes close to the feature or bug you are working on.
-- Match the existing SwiftUI style before introducing new patterns.
-- Build after touching Swift, Rust bridge, project, or signing settings.
-- Check both empty and populated states for metric UI when possible.
-- Keep user-facing health copy plain and careful. Avoid medical claims.
-- Put debug tooling, packet details, and raw export behavior under More or Debug surfaces.
-- Update the relevant MVP doc when a change completes or changes an open task.
-- Mention any build warnings, skipped checks, or device-only assumptions in the PR notes.
-
-## Development Notes
-
-- Prefer small, typed Swift models over displaying raw summary strings.
-- Keep Home, Health, Coach, and More routes modular enough to work independently.
-- Metric pages should still look polished when data is missing.
-- Before installing to a device, run a simulator or device build and check that the Rust library target matches the destination platform.
+Basé sur le projet open source **Goose**. Le design des premiers écrans santé s'inspirait de
+[Bevel](https://www.bevel.health/), sans affiliation.
