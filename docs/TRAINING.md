@@ -179,3 +179,61 @@ the best 1 km / 1 mile / 5 km / 10 km of the last 12 weeks lasting 2–25 min (�
 `ok` when r² ≥ 0.98, 0 ≤ D′ ≤ 500 m and CS ≥ 92 % of the threshold speed of the level; `submaximal` below (training
 efforts, not a capacity), `pending` without enough efforts. Informational: the same runs already feed the level, so
 it is not a second level observation. Shown in Sport › Progression with the goal pace as a share of CS.
+
+## 8. Dynamics and double counting (`plan-6`)
+
+**Three time scales.**
+- *Each session*: the level (VDOT) moves (`level_model`), and with it the paces of the current week (the week is
+  rebuilt with the new paces; its volume and type stay as decided on its first day).
+- *Each morning*: seven dimensions adjust today's session (cut, intensity notch, endurance instead, key session
+  moved, or one more repetition on a green day).
+- *Each week* (first day): volume = growth curve (+10 %/loading week, every 4th week −30 %), corrected by what was
+  really done (< 70 % → restart from it; 70–90 % → no growth) and by the state of the last days: mean recovery
+  score < 45 over 7 days, Banister balance < −0.3 of fitness, or 7-night HRV ≤ −1 SD → recovery week now (`deload_reason`).
+
+**Seventh dimension, `response` (« Dernière séance »)**: yesterday's session judged once — execution (key session
+< 50 % in target and too slow), perception (easy run ≥ 7/10 for a low heart rate; any session ≥ 9/10), heart (≥ +5 bpm
+at the same speed). Amber with one channel, red when two agree. These signals used to flag the load, energy, muscle
+and nervous-system dimensions: one bad session could cut the next day three times.
+
+**No stacking of correlated reductions.** Cuts are grouped: 0 = whole-body physiology (health, nervous system, sleep:
+a short night lowers HRV, an infection raises resting HR), 1 = mechanical strain (legs, load, yesterday's response:
+the same sessions feed all three), 2 = morning energy. Within a group the strongest cut applies, groups multiply,
+an intensity notch covers its whole group; < 60 % left → endurance and the key session moves. In a recovery week the
+amber cuts count half (the volume is already −30 %).
+
+**Upside.** Every dimension observed and green, at least one physiological positive (7-night HRV ≥ +0.5 SD, yesterday
+≥ 3 bpm below the usual heart rate at the same speed, Banister balance ≥ +0.1), ACWR ≤ 1.3, not a recovery or taper
+week → the key session gets one more repetition (or +10 % on a continuous block), level `boosted`. A key session
+held yesterday is mentioned but never enough alone.
+
+**Goal vs state.** The goal acts on the paces (at most +2 VDOT above the measured level, toward the trajectory), the
+volume curve, the number of runs and the goal-pace sessions; the state only acts on the day (and on the week through
+the deload). The goal never overrides a red signal, and a "behind" status never adds load: it is reported.
+
+**Other double counts removed.** Relation pace–HR: same runs as the per-run level observations → half weight (0.75).
+Recovery score: its sleep-quality component excluded the duration it already counted (continuity, regularity,
+architecture only, against the athlete's own nights); the score itself is not a vote of the morning dimensions.
+Kept on purpose: 7-night HRV includes tonight (acute vs trend, Plews 2013), the safety caps of the recovery score
+(ceilings, not additions).
+
+## 9. On-call rota (`settings.duties`)
+
+Each duty day has a kind: `weekend_day` (8–20 h) and `astreinte` (8–21 h) leave no session; `night` (17 h – 8 h) keeps
+a short easy run in the morning (≤ 45 min); `recovery` (day after a night) gets a recovery run decided in the
+morning; `half_recovery` (back at 14 h) keeps all but the long run; `weekend_recovery` is a free day, preferred for a
+key session or the long run. Edited in Sport › Réglages › Gardes et astreintes (a night adds its recovery day), or
+imported from `Documents/duties.json`; any change rebuilds the current week (days to come only).
+
+**Placement for compliance** (`place_around_duties`). Sessions that do not fit their day are moved. The hard ones
+(long run, key sessions), displaced or still to come, are placed together by trying every combination of allowed
+days: fewest hard days in a row (100 per pair), then the smallest moves, the long run preferably on a weekend or a
+free day of the rota; the race never moves. Easy runs and strength then take the nearest free day; what finds no
+day is dropped and said (`duty_notes`). The weekly template itself now keeps its two key days ≥ 48 h apart and off
+the long run's neighbours when possible (with 5 runs it used to put them on Tuesday and Wednesday).
+
+**After a shift** (sleep loss lowers endurance performance, Fullagar 2015; recovery over 24–48 h). Recovery day,
+from the sleep recorded during the night shift: < 3 h → rest; 3–5 h → 20 min very easy, optional; ≥ 5 h → 30 min
+easy. Two days after: key session −20 % (< 3 h) or −10 % (3–5 h); the day after a 12-hour day shift: −10 %. These
+cuts belong to the whole-body group with sleep and the nervous system (no double cut), block the green-day boost,
+and no key session is moved or caught up onto a duty day.

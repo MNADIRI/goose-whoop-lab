@@ -780,6 +780,7 @@ fn workout_text(i: &Inputs) -> Option<String> {
     Some(match t["level"].as_str() {
         Some("easy") if t["changed"].is_string() => format!("Séance adaptée : {}.", summary),
         Some("modulated") if t["changed"].is_string() => format!("Séance ajustée : {}.", summary),
+        Some("boosted") => format!("Séance renforcée : {}.", summary),
         _ => format!("{} : {}.", main["title"].as_str().unwrap_or("Séance"), summary),
     })
 }

@@ -910,12 +910,16 @@ fn sleep_score(n: &Value, prev: &[&Value], need_min: f64) -> Value {
     comps.push(("architecture", 0.15, arch.map(|x| x.2), json!({"deep_pct": arch.map(|x| round(x.0, 1)), "rem_pct": arch.map(|x| round(x.1, 1))})));
     let wsum: f64 = comps.iter().filter(|c| c.2.is_some()).map(|c| c.1).sum();
     let score = (wsum > 0.0 && comps[0].2.is_some()).then(|| comps.iter().filter_map(|c| c.2.map(|v| v * c.1)).sum::<f64>() / wsum);
+    // the same score without its duration part: the recovery score has its own duration component
+    let qsum: f64 = comps[1..].iter().filter(|c| c.2.is_some()).map(|c| c.1).sum();
+    let quality = (qsum > 0.0).then(|| comps[1..].iter().filter_map(|c| c.2.map(|v| v * c.1)).sum::<f64>() / qsum);
     let mut components = serde_json::Map::new();
     for (name, w, v, detail) in comps {
         components.insert(name.into(), json!({"weight": w, "score": v.map(|x| x.round()), "detail": detail}));
     }
     json!({
         "score": score.map(|v| v.round()),
+        "quality_score": quality.map(|v| v.round()),
         "need_min": need_min,
         "components": components,
         "method": "RU-SATED dimensions: duration vs need 40 %, continuity (efficiency, latency, WASO; NSF/Ohayon 2017) 30 %, regularity (mid-sleep shift) 15 %, architecture (deep/REM share) 15 %",
@@ -1380,7 +1384,8 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
             skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: if n["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND" { None } else { n["asleep_min"].as_f64() },
             need_min: 480.0, trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: hrr,
             morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
-            sleep_score: n["sleep_score"]["score"].as_f64(),
+            // quality without duration (continuity, regularity, architecture): duration is its own component
+            sleep_score: n["sleep_score"]["quality_score"].as_f64(),
             energy: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.0),
             legs: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.1),
         }

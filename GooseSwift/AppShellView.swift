@@ -98,6 +98,7 @@ struct AppShellView: View {
       healthStore.refreshPacketInputsIfNeeded()
       model.labResults.refresh()
       TrainingHistoryImport.run { model.labResults.refresh(force: true) }
+      TrainingDutiesImport.run { model.labResults.refresh(force: true) }
     }
     .onReceive(model.ble.$lastHistoricalSyncCompletedAt.compactMap { $0 }) { _ in
       healthStore.refreshPacketInputsAfterCapture()

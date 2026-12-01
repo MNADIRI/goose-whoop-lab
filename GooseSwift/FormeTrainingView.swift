@@ -77,6 +77,8 @@ struct TrainingDay: Identifiable {
   let actual: J
   let trimp: Double?
   let movedFrom: String?
+  /// on-call duty of the day: kind, label, hours
+  let duty: J
 
   init(_ j: J) {
     id = j["date"].s ?? UUID().uuidString
@@ -88,7 +90,11 @@ struct TrainingDay: Identifiable {
     actual = j["actual"]
     trimp = j["trimp"].d
     movedFrom = j["moved_from"].s
+    duty = j["duty"]
   }
+
+  /// at work all day: no session possible
+  var blockedByDuty: Bool { ["weekend_day", "astreinte"].contains(duty["kind"].s ?? "") }
 
   var main: TrainingSession? { sessions.first { $0.run } ?? sessions.first }
   var done: Bool { status == "done" || status == "extra" }
@@ -147,6 +153,7 @@ enum TF {
     case "go": return "Feu vert"
     case "kept": return "Maintenue"
     case "modulated": return "Ajustée"
+    case "boosted": return "Renforcée"
     case "easy": return "Endurance"
     case "rest": return "Repos"
     default: return "Au programme"
@@ -191,6 +198,102 @@ enum TrainingHistoryImport {
     TrainingBridge.call("training.settings", ["changes": ["history": obj]]) {
       try? FileManager.default.removeItem(at: url)
       done()
+    }
+  }
+}
+
+/// On-call rota dropped in Documents as duties.json ([{date, kind}]): stored in the plan settings
+/// (replacing the previous list), then the file is removed.
+@MainActor
+enum TrainingDutiesImport {
+  static func run(done: @escaping @MainActor () -> Void) {
+    guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    let url = dir.appendingPathComponent("duties.json")
+    guard let data = try? Data(contentsOf: url), let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+    TrainingBridge.call("training.settings", ["changes": ["duties": list]]) {
+      try? FileManager.default.removeItem(at: url)
+      done()
+    }
+  }
+}
+
+/// The on-call rota: upcoming duties, swipe to delete, add a day (a night adds its recovery day).
+struct DutiesEditor: View {
+  static let kinds: [(id: String, label: String)] = [
+    ("weekend_day", "Garde de jour de week-end · 8 h–20 h"),
+    ("astreinte", "Astreinte · 8 h–21 h"),
+    ("night", "Garde de nuit · 17 h – 8 h"),
+    ("recovery", "Récupération après la nuit"),
+    ("half_recovery", "Demi-récupération · reprise à 14 h"),
+    ("weekend_recovery", "Récupération de week-end"),
+  ]
+  static var todayKey: String { key(Date()) }
+  static func key(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.calendar = Calendar(identifier: .gregorian)
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd"
+    return f.string(from: d)
+  }
+
+  @State private var items: [(date: String, kind: String)]
+  @State private var newDate = Date()
+  @State private var newKind = "weekend_day"
+  @State private var showPast = false
+
+  init(initial: [J]) {
+    _items = State(initialValue: initial.compactMap { j in j["date"].s.flatMap { d in j["kind"].s.map { (d, $0) } } }.sorted { $0.date < $1.date })
+  }
+
+  var body: some View {
+    let today = Self.todayKey
+    let shown = items.filter { showPast || $0.date >= today }
+    Form {
+      Section {
+        ForEach(shown, id: \.date) { it in
+          VStack(alignment: .leading, spacing: 2) {
+            Text(labDate(it.date).map { cap1(FF.day($0, "EEEE d MMMM yyyy")) } ?? it.date).font(.body)
+            Text(Self.kinds.first { $0.id == it.kind }?.label ?? it.kind).font(.footnote).foregroundStyle(.secondary)
+          }
+        }
+        .onDelete { idx in
+          let dates = idx.map { shown[$0].date }
+          items.removeAll { dates.contains($0.date) }
+          save()
+        }
+        if items.contains(where: { $0.date < today }) {
+          Toggle("Afficher les gardes passées", isOn: $showPast)
+        }
+      } header: {
+        Text(shown.isEmpty ? "Aucune garde à venir" : "À venir")
+      }
+      Section("Ajouter") {
+        DatePicker("Date", selection: $newDate, displayedComponents: .date)
+        Picker("Type", selection: $newKind) {
+          ForEach(Self.kinds, id: \.id) { Text($0.label).tag($0.id) }
+        }
+        Button("Ajouter") {
+          let d = Self.key(newDate)
+          items.removeAll { $0.date == d }
+          items.append((d, newKind))
+          // a night shift is followed by its recovery day
+          if newKind == "night", let next = Calendar.current.date(byAdding: .day, value: 1, to: newDate) {
+            let n = Self.key(next)
+            if !items.contains(where: { $0.date == n }) { items.append((n, "recovery")) }
+          }
+          items.sort { $0.date < $1.date }
+          save()
+        }
+      }
+    }
+    .navigationTitle("Gardes")
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func save() {
+    let list = items.map { ["date": $0.date, "kind": $0.kind] }
+    TrainingBridge.call("training.settings", ["changes": ["duties": list]]) {
+      GooseAppModel.current.labResults.refresh(force: true)
     }
   }
 }
@@ -353,8 +456,9 @@ struct FormeSportView: View {
     VStack(spacing: 5) {
       Text(String(d.label.prefix(1))).font(Forme.sans(11, .bold, relativeTo: .caption2)).opacity(0.8)
       Text(FF.day(d.date, "d")).font(Forme.sans(16, .semibold, relativeTo: .headline)).monospacedDigit()
-      Image(systemName: d.main?.icon ?? "bed.double").font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(selected ? Forme.canvas : ((d.main?.key ?? false) ? Forme.strain : Forme.muted))
+      Image(systemName: d.blockedByDuty ? "cross.case.fill" : (d.duty["kind"].s == "night" ? "moon.stars.fill" : (d.main?.icon ?? "bed.double")))
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(selected ? Forme.canvas : (d.duty.exists ? Forme.calmInk : ((d.main?.key ?? false) ? Forme.strain : Forme.muted)))
       Circle().fill(selected && d.done ? Forme.canvas : statusColor(d.status)).frame(width: 6, height: 6)
     }
     .foregroundStyle(selected ? Forme.canvas : Forme.ink)
@@ -380,12 +484,17 @@ struct FormeSportView: View {
       TrainingCheckinCard(dateKey: d.id) { labResults.refresh(force: true) }.padding(.top, 16)
     }
     let real = d.sessions.filter { $0.kind != "rest" }
+    if d.duty.exists, !d.blockedByDuty {
+      Label("\(d.duty["label"].s ?? "Garde") · \(d.duty["hours"].s ?? "")", systemImage: d.duty["kind"].s == "night" ? "moon.stars.fill" : "cross.case")
+        .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.calmInk)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 16)
+    }
     if real.isEmpty {
       restCard(d, isToday: isToday).padding(.top, 16)
     } else {
       ForEach(Array(real.enumerated()), id: \.element.id) { i, s in
         SessionCard(session: s, lthr: plan.lthr, hero: i == 0, family: i == 0 ? family(plan, d, isToday) : nil,
-                    pill: i == 0 ? pill(plan, d, isToday) : nil, note: i == 0 ? d.movedFrom.map { "Reportée de \($0)" } : nil)
+                    pill: i == 0 ? pill(plan, d, isToday) : nil, note: i == 0 ? d.movedFrom.map { "Déplacée de \($0)" } : nil)
           .padding(.top, i == 0 ? 16 : 12)
       }
     }
@@ -414,9 +523,10 @@ struct FormeSportView: View {
       HStack {
         Text(isToday ? "Aujourd'hui" : cap1(FF.day(d.date, "EEEE d"))).font(Forme.sans(17, .regular, relativeTo: .headline))
         Spacer()
-        VeilPill(text: d.done ? "Activité faite" : "Repos", ink: Forme.Family.sleep.pillInk)
+        VeilPill(text: d.done ? "Activité faite" : (d.blockedByDuty ? "Garde" : "Repos"), ink: Forme.Family.sleep.pillInk)
       }
-      Text("Repos").font(Forme.sans(30, .semibold, relativeTo: .largeTitle)).tracking(-0.6).padding(.top, 14)
+      Text(d.blockedByDuty ? (d.duty["label"].s ?? "Garde") : "Repos").font(Forme.sans(30, .semibold, relativeTo: .largeTitle)).tracking(-0.6).padding(.top, 14)
+        .fixedSize(horizontal: false, vertical: true)
       Text(d.sessions.first.map { $0.summary.isEmpty ? "Récupération : marche, mobilité, sommeil." : $0.summary } ?? "Récupération : marche, mobilité, sommeil.")
         .font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.hex(0x1c2426)).padding(.top, 4)
         .fixedSize(horizontal: false, vertical: true)
@@ -525,6 +635,15 @@ struct FormeSportView: View {
       }
       if !future {
         Track(fraction: (sm["done_run_min"].d ?? 0) / max(sm["planned_run_min"].d ?? 1, 1), fill: Forme.strain)
+      }
+      if let why = week["deload_reason"].s {
+        Label("Semaine allégée plus tôt que prévu : \(why).", systemImage: "arrow.down.right")
+          .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.calmInk)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if let note = week["volume_note"].s {
+        Label(note, systemImage: "equal")
+          .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.muted)
+          .fixedSize(horizontal: false, vertical: true)
       }
       if sm["intensity"].exists {
         let i = sm["intensity"]
@@ -1134,6 +1253,15 @@ struct TrainingSettingsSheet: View {
         }
         Section("Objectif · \(settings["race_name"].s ?? "")") {
           Stepper("Temps visé : \(targetMin / 60) h \(String(format: "%02d", targetMin % 60))", value: $targetMin, in: 60...200)
+        }
+        Section {
+          NavigationLink {
+            DutiesEditor(initial: settings["duties"].arr)
+          } label: {
+            LabeledContent("Gardes et astreintes", value: "\(settings["duties"].arr.filter { ($0["date"].s ?? "") >= DutiesEditor.todayKey }.count) à venir")
+          }
+        } footer: {
+          Text("Pas de séance pendant les gardes de week-end et les astreintes : les séances sont déplacées sur les jours libres. Le lendemain d'une nuit, la séance suit le sommeil obtenu pendant la garde.")
         }
         Section {
           Toggle("Annonces vocales", isOn: $voiceOn)

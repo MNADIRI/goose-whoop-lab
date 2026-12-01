@@ -517,7 +517,7 @@ pub struct DaySeries {
     pub trimp: f64,
     pub hrr60: Option<f64>,
     pub morning_ln_rmssd: Option<f64>,
-    /// composite sleep score of the night (0-100)
+    /// sleep quality of the night without its duration part (continuity, regularity, architecture; 0-100)
     pub sleep_score: Option<f64>,
     /// morning check-in, 1 (bad) .. 5 (great): general energy and how fresh the legs feel
     pub energy: Option<f64>,
@@ -642,7 +642,9 @@ pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Val
     let resp = z(today.resp, &col(|d| d.resp), 0.4).map(|v| -v.max(0.0));
     let skin = z(today.skin, &col(|d| d.skin), 0.2).map(|v| -(v - 0.5).max(0.0));
     let perf = today.asleep_min.map(|a| ((a / today.need_min).min(1.1) - 0.90) / 0.10);
-    let quality = today.sleep_score.map(|s| (s - 75.0) / 12.0);
+    // sleep quality without its duration part (continuity, regularity, architecture), against the
+    // athlete's own nights: duration already has its component
+    let quality = z(today.sleep_score, &col(|d| d.sleep_score), 5.0).or(today.sleep_score.map(|s| (s - 75.0) / 12.0));
     let last7 = &days[n.saturating_sub(7)..];
     let debt_h: f64 = last7.iter().filter_map(|d| d.asleep_min.map(|a| (d.need_min - a).max(0.0))).sum::<f64>() / 60.0;
     let debt = last7.iter().filter(|d| d.asleep_min.is_some()).count().ge(&3).then(|| -(debt_h / 3.0 - 0.5));

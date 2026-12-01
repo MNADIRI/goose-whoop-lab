@@ -82,8 +82,19 @@ pub struct PlanSettings {
     pub start_vdot: Option<f64>,
     /// threshold heart rate deduced from the sessions (best sustained 20 min), kept for the session zones
     pub auto_lthr: Option<f64>,
+    /// on-call duties (hospital rota): days without training, nights, recovery days
+    pub duties: Vec<Duty>,
     /// bumped on every change: a stored week built with older settings is rebuilt
     pub rev: u32,
+}
+
+/// One day of the on-call rota. Kinds: "weekend_day" (weekend day shift 8-20 h), "astreinte" (on call
+/// 8-21 h), "night" (night shift 17 h - 8 h the next day), "recovery" (day after a night), "half_recovery"
+/// (morning off, back at 14 h), "weekend_recovery" (day off before or after weekend shifts).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Duty {
+    pub date: String,
+    pub kind: String,
 }
 
 impl Default for PlanSettings {
@@ -106,6 +117,7 @@ impl Default for PlanSettings {
             ambitious: true,
             start_vdot: None,
             auto_lthr: None,
+            duties: Vec::new(),
             rev: 0,
         }
     }
@@ -584,11 +596,230 @@ fn strength_days(s: &PlanSettings) -> Vec<u32> {
 }
 
 /// Sessions of one week (index 0 = Monday). Deterministic from the context.
+// ------------------------------------------------------------------ on-call duties
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Slot {
+    /// at work all day: no session
+    Blocked,
+    /// night shift in the evening: a short easy run in the morning at most
+    EasyOnly,
+    /// day after a night: decided in the morning from the sleep obtained during the shift
+    Recovery,
+    /// morning only: no long run
+    NoLong,
+    Full,
+}
+
+fn duty_info(kind: &str) -> (&'static str, &'static str, Slot) {
+    match kind {
+        "weekend_day" => ("Garde de jour de week-end", "8 h–20 h", Slot::Blocked),
+        "astreinte" => ("Astreinte", "8 h–21 h", Slot::Blocked),
+        "night" => ("Garde de nuit", "17 h – 8 h", Slot::EasyOnly),
+        "recovery" => ("Récupération après la nuit", "selon le sommeil de garde", Slot::Recovery),
+        "half_recovery" => ("Demi-récupération", "reprise à 14 h", Slot::NoLong),
+        "weekend_recovery" => ("Récupération de week-end", "jour libre", Slot::Full),
+        _ => ("Garde", "", Slot::Blocked),
+    }
+}
+
+fn duty_map(s: &PlanSettings) -> std::collections::BTreeMap<i64, String> {
+    s.duties.iter().filter_map(|d| Some((dn_of_key(&d.date)?, d.kind.clone()))).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Class { Long, Key, Easy, Strength }
+
+fn class_of(x: &Value) -> Option<Class> {
+    if x["kind"] == "rest" { return None }
+    if x["kind"] == "long" { return Some(Class::Long) }
+    if x["run"] == true { return Some(if x["key"] == true { Class::Key } else { Class::Easy }) }
+    Some(Class::Strength)
+}
+
+/// Moves the week's sessions off the duty days so the week stays doable: a blocked day gives its
+/// sessions away, a night-shift day keeps a short easy run, the day after a night keeps a recovery run
+/// (decided in the morning), a morning-only day keeps all but the long run. Long run first, then key
+/// sessions, easy runs and strength go to the free days still to come, keeping 48 h between key
+/// sessions when possible and preferring free days of the rota; what finds no slot is dropped and
+/// said. Days before `first_free` are never touched. Returns the notes.
+fn place_around_duties(days: &mut [Value], mon: i64, duties: &std::collections::BTreeMap<i64, String>, first_free: i64, p: &Paces) -> Vec<String> {
+    let slot = |d: usize| duties.get(&(mon + d as i64)).map_or(Slot::Full, |k| duty_info(k).2);
+    let free = |d: usize| mon + d as i64 >= first_free;
+    let mut notes = Vec::new();
+    let mut displaced: Vec<(Value, usize)> = Vec::new();
+    for d in 0..7 {
+        let Some(kind) = duties.get(&(mon + d as i64)) else { continue };
+        let (label, hours, sl) = duty_info(kind);
+        days[d]["duty"] = json!({"kind": kind, "label": label, "hours": hours});
+        if !free(d) { continue }
+        let sessions = days[d]["sessions"].as_array().cloned().unwrap_or_default();
+        let mut keep: Vec<Value> = Vec::new();
+        for x in sessions {
+            let c = class_of(&x);
+            let stays = match (sl, c) {
+                _ if x["kind"] == "race" => true,
+                (_, None) => false,
+                (Slot::Full, _) => true,
+                (Slot::NoLong, Some(c)) => c != Class::Long,
+                (Slot::EasyOnly, Some(c)) => matches!(c, Class::Easy | Class::Strength),
+                (Slot::Recovery, Some(_)) | (Slot::Blocked, Some(_)) => false,
+            };
+            if stays {
+                if sl == Slot::EasyOnly && c == Some(Class::Easy) && x["minutes"].as_f64().unwrap_or(0.0) > 45.0 {
+                    keep.push(serde_json::to_value(easy(p, 45.0, "Footing du matin")).unwrap_or(x));
+                } else {
+                    keep.push(x);
+                }
+            } else if c.is_some() {
+                displaced.push((x, d));
+            }
+        }
+        match sl {
+            Slot::Recovery => {
+                let mut x = serde_json::to_value(recovery_run(p, 25.0)).unwrap_or(Value::Null);
+                x["title"] = json!("Récupération (selon le sommeil de garde)");
+                keep.insert(0, x);
+            }
+            Slot::Blocked => {
+                keep.push(serde_json::to_value(Session { title: label.into(), summary: format!("{label} ({hours}) : pas de séance aujourd'hui."), ..rest("") }).unwrap_or(Value::Null));
+            }
+            _ if keep.is_empty() => keep.push(serde_json::to_value(rest("Repos ou marche")).unwrap_or(Value::Null)),
+            _ => {}
+        }
+        days[d]["sessions"] = json!(keep);
+    }
+    let allowed = |d: usize, c: Class| match (slot(d), c) {
+        (Slot::Full, _) => true,
+        (Slot::NoLong, c) => c != Class::Long,
+        (Slot::EasyOnly, c) => matches!(c, Class::Easy | Class::Strength),
+        _ => false,
+    };
+    let hard = |c: Class| matches!(c, Class::Long | Class::Key);
+    let has = |days: &[Value], d: usize, f: &dyn Fn(Class) -> bool| days[d]["sessions"].as_array().is_some_and(|a| a.iter().any(|x| class_of(x).is_some_and(f)));
+    let any_moved = !displaced.is_empty();
+    // 1. Hard sessions (long run, key sessions): the displaced ones and those still to come are placed
+    //    together, by trying every combination of days: fewest hard days in a row, then the smallest
+    //    moves, the long run preferably on a weekend or a free day of the rota.
+    let mut items: Vec<(Value, usize)> = displaced.iter().filter(|(x, _)| class_of(x).is_some_and(hard)).cloned().collect();
+    let mut queue: std::collections::VecDeque<(Value, usize)> = displaced.into_iter().filter(|(x, _)| !class_of(x).is_some_and(hard)).collect();
+    if any_moved {
+        for d in (0..7).filter(|&d| free(d)) {
+            let list = days[d]["sessions"].as_array().cloned().unwrap_or_default();
+            // the race itself never moves
+            let movable = |x: &Value| class_of(x).is_some_and(hard) && x["kind"] != "race";
+            items.extend(list.iter().filter(|x| movable(x)).map(|x| (x.clone(), d)));
+            days[d]["sessions"] = json!(list.into_iter().filter(|x| !movable(x)).collect::<Vec<_>>());
+        }
+    }
+    items.sort_by(|a, b| class_of(&a.0).partial_cmp(&class_of(&b.0)).unwrap_or(std::cmp::Ordering::Equal));
+    let fixed_hard: Vec<usize> = (0..7).filter(|&d| (!free(d) || any_moved) && has(days, d, &hard)).collect();
+    let domains: Vec<Vec<Option<usize>>> = items.iter().map(|(x, _)| {
+        let c = class_of(x).unwrap_or(Class::Key);
+        let mut v: Vec<Option<usize>> = (0..7).filter(|&d| free(d) && allowed(d, c)).map(Some).collect();
+        v.push(None);
+        v
+    }).collect();
+    let cost = |assign: &[Option<usize>]| -> i64 {
+        let mut used: Vec<usize> = fixed_hard.clone();
+        let mut c = 0;
+        for (k, a) in assign.iter().enumerate() {
+            let (x, orig) = &items[k];
+            let cls = class_of(x).unwrap_or(Class::Key);
+            match a {
+                None => c += if cls == Class::Long { 1500 } else { 1000 },
+                Some(d) => {
+                    if used.contains(d) { return i64::MAX }
+                    c += (*d as i64 - *orig as i64).abs();
+                    if cls == Class::Long && (*d >= 5 || duties.get(&(mon + *d as i64)).is_some_and(|k| k == "weekend_recovery")) { c -= 3 }
+                    used.push(*d);
+                }
+            }
+        }
+        used.sort();
+        c + 100 * used.windows(2).filter(|w| w[1] - w[0] == 1).count() as i64
+    };
+    let mut best: Option<(i64, Vec<Option<usize>>)> = None;
+    let mut cur: Vec<Option<usize>> = Vec::new();
+    fn search(k: usize, domains: &[Vec<Option<usize>>], cur: &mut Vec<Option<usize>>, cost: &dyn Fn(&[Option<usize>]) -> i64, best: &mut Option<(i64, Vec<Option<usize>>)>) {
+        if k == domains.len() {
+            let c = cost(cur);
+            if best.as_ref().is_none_or(|b| c < b.0) { *best = Some((c, cur.clone())) }
+            return;
+        }
+        for d in &domains[k] {
+            if d.is_some() && cur.contains(d) { continue }
+            cur.push(*d);
+            search(k + 1, domains, cur, cost, best);
+            cur.pop();
+        }
+    }
+    search(0, &domains, &mut cur, &cost, &mut best);
+    let assign = best.map(|b| b.1).unwrap_or_default();
+    for (k, (x, orig)) in items.into_iter().enumerate() {
+        let title = x["title"].as_str().unwrap_or("Séance").to_string();
+        let why = duties.get(&(mon + orig as i64)).map(|k| duty_info(k).0.to_lowercase());
+        match assign.get(k).copied().flatten() {
+            Some(t) => {
+                let mut moved = x.clone();
+                if t != orig {
+                    moved["title"] = json!(format!("{title} (déplacée de {})", WD_LONG[orig]));
+                    days[t]["moved_from"] = json!(WD_LONG[orig]);
+                    notes.push(match &why {
+                        Some(w) => format!("{title} : {} → {} ({w}).", WD_LONG[orig], WD_LONG[t]),
+                        None => format!("{title} : {} → {} (48 h entre les séances dures).", WD_LONG[orig], WD_LONG[t]),
+                    });
+                }
+                let mut list: Vec<Value> = days[t]["sessions"].as_array().cloned().unwrap_or_default();
+                // a hard session takes the place of the day's easy run; its strength goes elsewhere
+                for y in list.iter().filter(|y| matches!(class_of(y), Some(Class::Easy) | Some(Class::Strength))) { queue.push_back((y.clone(), t)) }
+                list.retain(|y| class_of(y).is_some_and(hard));
+                list.insert(0, moved);
+                days[t]["sessions"] = json!(list);
+            }
+            None => notes.push(format!("{title} de {} : pas de créneau libre cette semaine avec les gardes, séance retirée.", WD_LONG[orig])),
+        }
+    }
+    // 2. Easy runs and strength: on the free days left, nearest first; dropped when the week is full.
+    let mut guard = 0;
+    while let Some((x, from)) = queue.pop_front() {
+        guard += 1;
+        if guard > 40 { break }
+        let c = class_of(&x).unwrap_or(Class::Easy);
+        let fits = |d: usize| match c {
+            Class::Easy => !has(days, d, &|c| c != Class::Strength),
+            _ => !has(days, d, &|c| c == Class::Strength || c == Class::Long),
+        };
+        let best = (0..7).filter(|&d| d != from && free(d) && allowed(d, c) && fits(d)).min_by_key(|&d| (d as i64 - from as i64).abs());
+        let title = x["title"].as_str().unwrap_or("Séance").to_string();
+        match best {
+            Some(t) => {
+                let mut list: Vec<Value> = days[t]["sessions"].as_array().cloned().unwrap_or_default();
+                list.retain(|y| y["kind"] != "rest");
+                if c == Class::Easy { list.insert(0, x.clone()) } else { list.push(x.clone()) }
+                days[t]["sessions"] = json!(list);
+            }
+            None => notes.push(format!("{title} de {} : semaine trop chargée avec les gardes, séance retirée.", WD_LONG[from])),
+        }
+    }
+    for d in (0..7).filter(|&d| free(d)) {
+        if days[d]["sessions"].as_array().is_some_and(|a| a.is_empty()) {
+            days[d]["sessions"] = json!([serde_json::to_value(rest("Repos ou marche")).unwrap_or(Value::Null)]);
+        }
+    }
+    notes
+}
+
 fn build_week(s: &PlanSettings, c: &WeekCtx, p: &Paces) -> Vec<Vec<Session>> {
     let mut days: Vec<Vec<Session>> = vec![Vec::new(); 7];
     let runs = run_days(s);
     let long_day = s.long_run_weekday;
-    let quality: Vec<u32> = runs.iter().copied().filter(|d| *d != long_day).take(2).collect();
+    // two key days at least 48 h apart and, when possible, not next to the long run (hard / easy)
+    let others: Vec<u32> = runs.iter().copied().filter(|d| *d != long_day).collect();
+    let near_long = |d: u32| (d as i64 - long_day as i64).abs() == 1 || (d == 1 && long_day == 7) || (d == 7 && long_day == 1);
+    let pairs: Vec<(u32, u32)> = others.iter().flat_map(|a| others.iter().filter(move |b| *b > a).map(move |b| (*a, *b))).filter(|(a, b)| b - a >= 2).collect();
+    let quality: Vec<u32> = pairs.iter().find(|(a, b)| !near_long(*a) && !near_long(*b)).or(pairs.first())
+        .map(|(a, b)| vec![*a, *b]).unwrap_or_else(|| others.iter().copied().take(2).collect());
     let easy_days: Vec<u32> = runs.iter().copied().filter(|d| *d != long_day && !quality.contains(d)).collect();
     let t = c.target_min;
     let cap_long = match (c.phase, c.ambitious) { ("base", false) => 80.0, ("base", true) => 90.0, ("build", false) => 100.0, ("build", true) => 115.0, ("specific", false) => 110.0, ("specific", true) => 120.0, _ => 60.0 };
@@ -1132,6 +1363,17 @@ pub struct ReadinessInputs {
     pub rpe_yesterday: Option<(f64, bool)>,
     /// yesterday's run: heart rate minus the usual heart rate at the same speed (bpm)
     pub hr_response_yesterday: Option<f64>,
+    /// verdict of yesterday's key session ("held", "too_fast", "too_slow", "partial")
+    pub yesterday_key_verdict: Option<String>,
+    /// this week is a recovery week (planned every 4th week, or triggered by the last week's state)
+    pub recovery_week: bool,
+    /// taper or race week: no extra work
+    pub taper: bool,
+    /// a night shift began 1 (today is the recovery day) or 2 days ago, and the sleep obtained during
+    /// it (minutes, the night record of the recovery day)
+    pub night_duty: Option<(i64, Option<f64>)>,
+    /// yesterday was a long day at work (weekend day shift, on-call day)
+    pub day_duty_yesterday: Option<String>,
 }
 
 /// Six dimensions, each from its own literature:
@@ -1145,8 +1387,12 @@ pub struct ReadinessInputs {
 ///   (muscle damage and glycogen: Cheung 2003, Burke 2011), long tennis yesterday (eccentric work)
 /// - load: acute:chronic ratio (Gabbett 2016; read with Impellizzeri 2020 caveats), monotony
 ///   (Foster 1998), Banister balance
-/// - energy: subjective energy (Saw 2016); an easy run rated >= 7/10 the day before, i.e. perceived
-///   effort out of proportion to the heart rate (session RPE, Foster 2001; Saw 2016)
+/// - energy: subjective energy of the morning (Saw 2016)
+/// - response: how the body answered yesterday's session, from three independent channels that would
+///   otherwise each flag another dimension for one and the same session: execution (key session too
+///   slow), perception (easy run rated >= 7/10 for a low heart rate, Foster 2001; any session >= 9/10)
+///   and heart (>= 5 bpm above the usual heart rate at the same speed, Buchheit 2014). Amber with one
+///   channel, red when two agree.
 pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     let mut health = Dimension::new("health", "Santé");
     match r.early_warning.as_str() {
@@ -1163,9 +1409,6 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     }
     if let Some(z) = r.rhr_z {
         if z >= 2.0 { auto.flag(2, "pouls au repos très élevé") } else if z >= 1.0 { auto.flag(1, "pouls au repos élevé") }
-    }
-    if let Some(d) = r.hr_response_yesterday.filter(|d| *d >= 5.0) {
-        auto.flag(1, format!("pouls d'hier {d:+.0} bpm au-dessus de ton habituel à la même allure"));
     }
     if r.hrv_cv_pct.is_some_and(|cv| cv >= 12.0) && r.hrv7_z.is_some_and(|z| z < 0.0) {
         auto.flag(1, "VFC instable et en baisse (début de surmenage possible)");
@@ -1203,26 +1446,37 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     }
     if r.monotony.is_some_and(|m| m > 2.0) { load.flag(1, "semaine monotone (peu de vrais jours faciles)") }
     if r.tsb_ratio.is_some_and(|t| t < -0.3) { load.flag(1, "fatigue accumulée (forme de Banister négative)") }
-    if let Some((inside, slow)) = r.yesterday_key {
-        if slow && inside < 50.0 { load.flag(1, format!("séance clé d'hier tenue à {inside:.0} % seulement")) }
-    }
     let mut energy = Dimension::new("energy", "Énergie");
     match r.energy {
         Some(e) if e <= 1.0 => energy.flag(2, "énergie au plus bas"),
         Some(e) if e <= 2.0 => energy.flag(1, "peu d'énergie"),
         _ => {}
     }
-    if let Some((rpe, easy_felt_hard)) = r.rpe_yesterday {
-        if easy_felt_hard { energy.flag(1, format!("footing d'hier ressenti dur ({rpe:.0}/10) pour un pouls bas")) }
-        else if rpe >= 9.0 { muscle.flag(1, format!("séance d'hier ressentie à {rpe:.0}/10")) }
+    let mut response = Dimension::new("response", "Dernière séance");
+    let mut channels = 0;
+    if let Some((inside, true)) = r.yesterday_key.filter(|k| k.0 < 50.0) {
+        response.flag(1, format!("séance clé d'hier tenue à {inside:.0} % seulement"));
+        channels += 1;
     }
+    match r.rpe_yesterday {
+        Some((rpe, true)) => { response.flag(1, format!("footing d'hier ressenti dur ({rpe:.0}/10) pour un pouls bas")); channels += 1 }
+        Some((rpe, false)) if rpe >= 9.0 => { response.flag(1, format!("séance d'hier ressentie à {rpe:.0}/10")); channels += 1 }
+        _ => {}
+    }
+    if let Some(d) = r.hr_response_yesterday.filter(|d| *d >= 5.0) {
+        response.flag(1, format!("pouls d'hier {d:+.0} bpm au-dessus de ton habituel à la même allure"));
+        channels += 1;
+    }
+    if channels >= 2 { response.flag(2, "signaux concordants de fatigue après la séance d'hier") }
     health.observed = health.status > 0 || (r.rhr_z.is_some() && r.hrv_z.is_some());
     auto.observed = r.hrv_z.is_some() || r.hrv7_z.is_some() || r.rhr_z.is_some() || auto.status > 0;
     sleep.observed = r.asleep_min.is_some() || sleep.status > 0;
     muscle.observed = r.legs.is_some() || muscle.status > 0;
     load.observed = r.acwr.is_some() || r.tsb_ratio.is_some() || load.status > 0;
     energy.observed = r.energy.is_some() || energy.status > 0;
-    vec![health, auto, sleep, muscle, load, energy]
+    // no session yesterday is no adverse evidence: this dimension never holds back a green day
+    response.observed = true;
+    vec![health, auto, sleep, muscle, load, energy, response]
 }
 
 fn intensity_class(kind: &str) -> &'static str {
@@ -1264,15 +1518,82 @@ pub struct Adapted {
     pub reschedule: Option<Value>,
 }
 
+/// One reduction asked by one dimension. Group 0: whole-body physiology (health, nervous system,
+/// sleep: a short night lowers the HRV, an infection raises the resting HR); group 1: mechanical
+/// strain (legs, training load, yesterday's response: the same sessions feed all three); group 2:
+/// subjective energy.
+struct Cut {
+    group: u8,
+    factor: f64,
+    label: &'static str,
+    why: String,
+    action: &'static str,
+}
+
+impl Cut {
+    fn new(group: u8, factor: f64, label: &'static str, why: String, action: &'static str) -> Self {
+        Cut { group, factor, label, why, action }
+    }
+}
+
+/// Reductions of correlated dimensions do not stack: within a group the strongest one applies, the
+/// groups multiply. In a recovery week the volume is already 30 % lower: amber cuts count half.
+fn combine_cuts(cuts: &[Cut], recovery_week: bool) -> (f64, Vec<String>) {
+    let mut f = 1.0;
+    let mut notes = Vec::new();
+    for g in 0..3u8 {
+        let mut in_group: Vec<&Cut> = cuts.iter().filter(|c| c.group == g).collect();
+        if in_group.is_empty() { continue }
+        in_group.sort_by(|a, b| a.factor.total_cmp(&b.factor));
+        let main = in_group[0];
+        let factor = if recovery_week && main.factor >= 0.7 { 1.0 - (1.0 - main.factor) / 2.0 } else { main.factor };
+        f *= factor;
+        let action = if (factor - main.factor).abs() > 1e-9 { format!("{} % en moins (semaine déjà allégée)", ((1.0 - factor) * 100.0).round()) } else { main.action.to_string() };
+        notes.push(format!("{} : {} → {action}.", main.label, main.why));
+        for c in &in_group[1..] {
+            notes.push(format!("{} : {} → déjà couvert (même cause, pas de baisse supplémentaire).", c.label, c.why));
+        }
+    }
+    (f, notes)
+}
+
 fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInputs) -> Adapted {
     let st = |id: &str| dims.iter().find(|d| d.id == id).map_or(0, |d| d.status);
     let why = |id: &str| dims.iter().find(|d| d.id == id).map(|d| d.reasons.join(", ")).unwrap_or_default();
     let as_value = |x: Session| serde_json::to_value(x).unwrap_or(Value::Null);
-    let (health, auto, sleep, muscle, load, energy) = (st("health"), st("autonomic"), st("sleep"), st("muscular"), st("load"), st("energy"));
+    let (health, auto, sleep, muscle, load, energy, response) = (st("health"), st("autonomic"), st("sleep"), st("muscular"), st("load"), st("energy"), st("response"));
     let mut changes: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     let mut reschedule = None;
     let mut level = "go";
+    let hm = |m: f64| format!("{} h {:02}", (m / 60.0) as i64, (m % 60.0) as i64);
+    // the day after a night shift: decided from the sleep obtained during the shift (Fullagar 2015:
+    // sleep loss lowers endurance performance; shift workers recover over 24-48 h)
+    if let Some((1, slept)) = r.night_duty {
+        let (sess, lvl, msg) = match slept {
+            Some(m) if m < 180.0 => (rest("Repos : sieste de 20 min, hydratation, coucher tôt."), "rest",
+                format!("Garde de nuit : {} de sommeil pendant la garde → repos aujourd'hui.", hm(m))),
+            Some(m) if m < 300.0 => (recovery_run(p, 20.0), "easy",
+                format!("Garde de nuit : {} de sommeil pendant la garde → 20 min très faciles au plus, facultatif.", hm(m))),
+            Some(m) => (recovery_run(p, 30.0), "easy",
+                format!("Garde de nuit : {} de sommeil pendant la garde → footing facile de 30 min si l'envie est là.", hm(m))),
+            None => (recovery_run(p, 20.0), "easy", "Garde de nuit : sommeil de la garde inconnu → 20 min très faciles au plus, facultatif.".to_string()),
+        };
+        let mut out: Vec<Value> = vec![as_value(sess)];
+        out.extend(planned.iter().filter(|x| x["run"] != true && x["kind"] != "rest" && x["kind"] != "strength").cloned());
+        return Adapted { sessions: out, level: lvl, changes: vec![msg], boost: None, reschedule: None };
+    }
+    // a shift the day before (or a night two days before) weighs on today's key session; it belongs to
+    // the whole-body group, with sleep: no double cut with the sleep dimension
+    let duty_cut = || -> Option<Cut> {
+        match (r.night_duty, &r.day_duty_yesterday) {
+            (Some((2, Some(m))), _) if m < 180.0 => Some(Cut::new(0, 0.8, "Garde de nuit", format!("{} de sommeil pendant la garde d'avant-hier", hm(m)), "20 % de volume en moins")),
+            (Some((2, Some(m))), _) if m < 300.0 => Some(Cut::new(0, 0.9, "Garde de nuit", format!("{} de sommeil pendant la garde d'avant-hier", hm(m)), "10 % de volume en moins")),
+            (Some((2, None)), _) => Some(Cut::new(0, 0.9, "Garde de nuit", "avant-hier, sommeil inconnu".to_string(), "10 % de volume en moins")),
+            (_, Some(label)) => Some(Cut::new(0, 0.9, "Garde", format!("{} hier", label.to_lowercase()), "10 % de volume en moins")),
+            _ => None,
+        }
+    };
     if health == 2 {
         let moved = planned.iter().find(|x| x["key"] == true).cloned();
         return Adapted {
@@ -1303,15 +1624,17 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                     changes.push(format!("Santé : {} → footing très lent de 30 min au plus, seulement si les symptômes sont au-dessus du cou.", why("health")));
                     reschedule = Some(sess.clone());
                     level = "easy";
-                } else if auto == 2 || sleep == 2 || muscle == 2 || energy == 2 {
-                    let cause = [("autonomic", auto), ("sleep", sleep), ("muscular", muscle), ("energy", energy)].iter().filter(|c| c.1 == 2).map(|c| why(c.0)).collect::<Vec<_>>().join(", ");
+                } else if auto == 2 || sleep == 2 || muscle == 2 || energy == 2 || response == 2 {
+                    let cause = [("autonomic", auto), ("sleep", sleep), ("muscular", muscle), ("energy", energy), ("response", response)].iter().filter(|c| c.1 == 2).map(|c| why(c.0)).collect::<Vec<_>>().join(", ");
                     out.push(as_value(easy(p, (mins * 0.7).clamp(25.0, 45.0), "Footing facile")));
                     changes.push(format!("Séance intense remplacée par de l'endurance ({cause}). L'intensité sur un organisme non récupéré n'apporte pas d'adaptation et augmente le risque de blessure (Kiviniemi 2007)."));
                     reschedule = Some(sess.clone());
                     level = "easy";
                 } else {
-                    let mut f = 1.0;
                     let mut x = sess.clone();
+                    let mut cuts: Vec<Cut> = Vec::new();
+                    // one intensity notch covers the whole physiological group (sleep included)
+                    let mut notch = false;
                     if auto == 1 {
                         // HRV below its band: lower the intensity one notch rather than only the volume
                         if kind == "intervals" {
@@ -1320,42 +1643,66 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                             x = as_value(threshold(p, reps.max(2), (len * 1.5).round()));
                             x["title"] = json!("Seuil (au lieu du fractionné)");
                             changes.push(format!("Système nerveux : {} → fractionné VO₂max remplacé par du seuil (intensité un cran plus bas, Javaloyes 2019).", why("autonomic")));
+                            notch = true;
                         } else {
-                            f *= 0.8;
-                            changes.push(format!("Système nerveux : {} → 20 % de volume intense en moins, reste en bas de fourchette.", why("autonomic")));
+                            cuts.push(Cut::new(0, 0.8, "Système nerveux", why("autonomic"), "20 % de volume intense en moins, reste en bas de fourchette"));
                         }
                     }
-                    if sleep == 1 { f *= 0.85; changes.push(format!("Sommeil : {} → 15 % de volume en moins, échauffement allongé.", why("sleep"))) }
+                    if sleep == 1 {
+                        if notch { changes.push(format!("Sommeil : {} → déjà couvert par la baisse d'intensité (même cause).", why("sleep"))) }
+                        else { cuts.push(Cut::new(0, 0.85, "Sommeil", why("sleep"), "15 % de volume en moins, échauffement allongé")) }
+                    }
                     if muscle == 1 {
                         if kind == "hills" {
                             x = as_value(strides(p, mins, 6));
                             changes.push(format!("Muscles : {} → côtes remplacées par des lignes droites sur le plat (moins d'excentrique).", why("muscular")));
                         } else {
-                            f *= 0.85;
-                            changes.push(format!("Muscles : {} → 15 % de répétitions en moins.", why("muscular")));
+                            cuts.push(Cut::new(1, 0.85, "Muscles", why("muscular"), "15 % de répétitions en moins"));
                         }
                     }
-                    if energy == 1 { f *= 0.9; changes.push("Énergie basse → 10 % de volume en moins.".into()) }
-                    match load { 2 => { f *= 0.7; changes.push(format!("Charge : {} → 30 % de volume en moins (pic de charge).", why("load"))) } 1 => { f *= 0.85; changes.push(format!("Charge : {} → 15 % de volume en moins.", why("load"))) } _ => {} }
-                    if f < 0.999 {
-                        let title = x["title"].as_str().unwrap_or("Séance").to_string();
-                        x = scale(&x, f);
-                        if !title.contains("au lieu") { x["title"] = json!(format!("{title} (ajustée)")) }
+                    match load {
+                        2 => cuts.push(Cut::new(1, 0.7, "Charge", why("load"), "30 % de volume en moins (pic de charge)")),
+                        1 => cuts.push(Cut::new(1, 0.85, "Charge", why("load"), "15 % de volume en moins")),
+                        _ => {}
                     }
-                    if !changes.is_empty() { level = "modulated" }
-                    out.push(x);
+                    if response == 1 { cuts.push(Cut::new(1, 0.9, "Dernière séance", why("response"), "10 % de volume en moins")) }
+                    if energy == 1 { cuts.push(Cut::new(2, 0.9, "Énergie", why("energy"), "10 % de volume en moins")) }
+                    cuts.extend(duty_cut());
+                    let (f, notes) = combine_cuts(&cuts, r.recovery_week);
+                    changes.extend(notes);
+                    if f < 0.6 {
+                        // too many cuts: a diluted key session brings little; endurance today, the key
+                        // session moves to a fresher day
+                        out.push(as_value(easy(p, (mins * 0.7).clamp(25.0, 45.0), "Footing facile")));
+                        changes.push("Trop de signaux de fatigue en même temps : endurance aujourd'hui, la séance clé est reportée.".into());
+                        reschedule = Some(sess.clone());
+                        level = "easy";
+                    } else {
+                        if f < 0.999 {
+                            let title = x["title"].as_str().unwrap_or("Séance").to_string();
+                            x = scale(&x, f);
+                            if !title.contains("au lieu") { x["title"] = json!(format!("{title} (ajustée)")) }
+                        }
+                        if !changes.is_empty() { level = "modulated" }
+                        out.push(x);
+                    }
                 }
             }
             "long" => {
-                let mut f: f64 = 1.0;
-                if health == 1 { f = f.min(0.5); changes.push(format!("Santé : {} → sortie courte et très lente.", why("health"))) }
-                if auto == 2 || muscle == 2 { f = f.min(0.6); changes.push(format!("Sortie longue raccourcie de 40 % ({}).", if auto == 2 { why("autonomic") } else { why("muscular") })) }
-                else {
-                    if auto == 1 { f *= 0.85; changes.push(format!("Système nerveux : {} → sortie longue raccourcie de 15 %, allure facile stricte.", why("autonomic"))) }
-                    if muscle == 1 { f *= 0.9; changes.push(format!("Muscles : {} → 10 % plus courte.", why("muscular"))) }
-                }
-                if sleep == 2 { f *= 0.75; changes.push(format!("Sommeil : {} → 25 % plus courte.", why("sleep"))) }
-                if load == 2 { f *= 0.75; changes.push(format!("Charge : {} → 25 % plus courte.", why("load"))) }
+                let mut cuts: Vec<Cut> = Vec::new();
+                if health == 1 { cuts.push(Cut::new(0, 0.5, "Santé", why("health"), "sortie courte et très lente")) }
+                match auto { 2 => cuts.push(Cut::new(0, 0.6, "Système nerveux", why("autonomic"), "40 % plus courte")),
+                             1 => cuts.push(Cut::new(0, 0.85, "Système nerveux", why("autonomic"), "15 % plus courte, allure facile stricte")), _ => {} }
+                if sleep == 2 { cuts.push(Cut::new(0, 0.75, "Sommeil", why("sleep"), "25 % plus courte")) }
+                match muscle { 2 => cuts.push(Cut::new(1, 0.6, "Muscles", why("muscular"), "40 % plus courte")),
+                               1 => cuts.push(Cut::new(1, 0.9, "Muscles", why("muscular"), "10 % plus courte")), _ => {} }
+                if load == 2 { cuts.push(Cut::new(1, 0.75, "Charge", why("load"), "25 % plus courte")) }
+                match response { 2 => cuts.push(Cut::new(1, 0.8, "Dernière séance", why("response"), "20 % plus courte")),
+                                 1 => cuts.push(Cut::new(1, 0.9, "Dernière séance", why("response"), "10 % plus courte")), _ => {} }
+                if energy == 2 { cuts.push(Cut::new(2, 0.8, "Énergie", why("energy"), "20 % plus courte")) }
+                cuts.extend(duty_cut());
+                let (f, notes) = combine_cuts(&cuts, r.recovery_week && health == 0);
+                changes.extend(notes);
                 if f < 0.999 {
                     let mut x = as_value(easy(p, mins * f, "Sortie longue (raccourcie)"));
                     x["kind"] = json!("long");
@@ -1377,10 +1724,34 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
             }
         }
     }
-    // green on every dimension with a rising HRV: room for a little more (Javaloyes 2019)
-    let boost = (dims.iter().all(|d| d.observed && d.status == 0) && r.hrv7_z.is_some_and(|z| z >= 0.5) && r.tsb_ratio.is_some_and(|t| t >= 0.0)
-        && planned.iter().any(|x| intensity_class(x["kind"].as_str().unwrap_or("")) == "high"))
-        .then(|| "Tout est au vert et ta VFC monte : une répétition de plus est possible si les sensations suivent.".to_string());
+    // Green day with positive physiological evidence: one more repetition (or 10 % more time) on the
+    // key session, as HRV-guided training does on good days (Kiviniemi 2007, Javaloyes 2019). Never
+    // in a recovery or taper week, never on a load spike; the key session held yesterday adds
+    // confidence but is not enough alone (adherence is not readiness).
+    let mut positives: Vec<String> = Vec::new();
+    if r.hrv7_z.is_some_and(|z| z >= 0.5) { positives.push("VFC sur 7 nuits au-dessus de ta zone".into()) }
+    if let Some(d) = r.hr_response_yesterday.filter(|d| *d <= -3.0) { positives.push(format!("pouls d'hier {d:.0} bpm sous ton habituel à la même allure")) }
+    if r.tsb_ratio.is_some_and(|t| t >= 0.1) { positives.push("fraîcheur (forme de Banister positive)".into()) }
+    let physiological = !positives.is_empty();
+    if matches!(r.yesterday_key_verdict.as_deref(), Some("held") | Some("too_fast")) { positives.push("séance clé d'hier tenue".into()) }
+    let mut boost = None;
+    let green = dims.iter().all(|d| d.observed && d.status == 0);
+    if level == "go" && green && physiological && duty_cut().is_none() && !r.recovery_week && !r.taper && r.acwr.is_none_or(|a| a <= 1.3) {
+        if let Some(i) = out.iter().position(|x| intensity_class(x["kind"].as_str().unwrap_or("")) == "high") {
+            let x = &out[i];
+            let reps = x["steps"].as_array().and_then(|a| a.iter().filter_map(|s| s["reps"].as_u64()).max()).unwrap_or(1);
+            let (f, what) = if reps >= 2 { ((reps + 1) as f64 / reps as f64, format!("une répétition de plus ({} au lieu de {reps})", reps + 1)) }
+                else { (1.1, "10 % de temps en plus sur le bloc principal".to_string()) };
+            let title = x["title"].as_str().unwrap_or("Séance").to_string();
+            let mut y = scale(x, f);
+            y["title"] = json!(format!("{title} (renforcée)"));
+            out[i] = y;
+            let text = format!("Feu vert renforcé ({}) : {what}.", positives.join(", "));
+            changes.push(text.clone());
+            boost = Some(text);
+            level = "boosted";
+        }
+    }
     Adapted { sessions: out, level, changes, boost, reschedule }
 }
 
@@ -1549,7 +1920,9 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     // the heart rate / speed relation of the last 6 weeks: speed at threshold heart rate
     let rel_runs: Vec<&Value> = actuals.range(today - 42..=today).flat_map(|(_, a)| a.runs.iter()).collect();
     if let (Some((v, conf, n)), Some(last)) = (hr_speed_level(&rel_runs, lthr, rest_hr), actuals.range(today - 42..=today).filter(|(_, a)| !a.runs.is_empty()).map(|(d, _)| *d).last()) {
-        if n >= 2 { obs.push(LevelObs { dn: last, value: v, weight: 1.5 * conf, kind: "relation", note: format!("relation allure–FC sur {n} sorties") }) }
+        // built from the same runs as the per-run observations above: half weight, so that one run
+        // does not move the level twice
+        if n >= 2 { obs.push(LevelObs { dn: last, value: v, weight: 0.75 * conf, kind: "relation", note: format!("relation allure–FC sur {n} sorties") }) }
     }
     // a race (or a time trial) entered by the user: the strongest evidence
     if let (Some(r), Some(dn)) = (s.result.as_ref(), s.result.as_ref().and_then(|r| dn_of_key(&r.date))) {
@@ -1646,6 +2019,9 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         match phase_of(w_out) { "base" => w_idx.max(0), "build" => 15 - w_out, "specific" => 7 - w_out, _ => 0 }
     };
     let weekly_run = |mon: i64| -> f64 { actuals.range(mon..mon + 7).map(|(_, a)| a.run_min).sum() };
+    // on-call rota; sessions are only moved onto days still to come (today included unless done)
+    let duties = duty_map(&s);
+    let first_free = if actuals.get(&today).is_some_and(|a| a.run_min > 0.0 || a.strength) { today + 1 } else { today };
     let recent = mean(&[weekly_run(week0 - 21), weekly_run(week0 - 14), weekly_run(week0 - 7)]).unwrap_or(0.0);
     let base_min = 30.0 * s.runs_per_week as f64 + 10.0;
     let start_min = if recent > 0.0 { base_min.max(recent) } else {
@@ -1662,8 +2038,9 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         if recovery { t *= 0.7 }
         (t.round(), recovery)
     };
-    let week_json = |mon: i64, w_out: i64, w_idx: i64, target_override: Option<f64>| -> Value {
-        let (t, recovery) = target_of(w_idx, w_out);
+    let week_json = |mon: i64, w_out: i64, w_idx: i64, target_override: Option<f64>, recovery_override: Option<bool>| -> Value {
+        let (t, planned_recovery) = target_of(w_idx, w_out);
+        let recovery = recovery_override.unwrap_or(planned_recovery);
         let target = target_override.unwrap_or(t);
         let ph_ = phase_of(w_out);
         let k = k_in_phase(w_out, w_idx);
@@ -1681,25 +2058,60 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         }
         let pw = paces_for(w_idx as f64);
         let days = build_week(&sw, &ctx, &pw);
+        let mut days_json: Vec<Value> = days.iter().enumerate().map(|(d, list)| json!({"date": key_of(mon + d as i64), "weekday": d + 1, "label": WD[d], "sessions": list})).collect();
+        let duty_notes = place_around_duties(&mut days_json, mon, &duties, first_free, &pw);
         json!({
             "start": key_of(mon), "phase": ctx.phase, "phase_name": phase_name(ctx.phase), "weeks_out": ctx.weeks_out, "index": w_idx,
             "recovery_week": recovery, "target_min": target, "rev": s.rev, "version": PLAN_VERSION, "vdot": train_vdot(w_idx as f64).map(|v| round(v, 1)),
-            "runs": sw.runs_per_week, "test_week": ctx.test_week,
-            "days": days.iter().enumerate().map(|(d, list)| json!({"date": key_of(mon + d as i64), "weekday": d + 1, "label": WD[d], "sessions": list})).collect::<Vec<_>>(),
+            "runs": sw.runs_per_week, "test_week": ctx.test_week, "duty_notes": duty_notes,
+            "days": days_json,
         })
     };
+    let trimps = recent_load(i.days, today);
+    let n = trimps.len();
+    let bn = crate::health_indices::banister(&trimps);
+    let tsb_ratio = (n >= crate::health_indices::BANISTER_CALIBRATION_DAYS).then(|| bn.last().map(|b| b.2 / b.0.max(1.0))).flatten();
     let wk_key = key_of(week0);
-    let mut week = match stored_week(i.conn, &wk_key)? {
+    let stored = stored_week(i.conn, &wk_key)?;
+    let mut week = match stored {
         Some(w) if w["rev"].as_u64() == Some(s.rev as u64) && w["version"] == PLAN_VERSION && w["vdot"] == json!(train_vdot(week_index as f64).map(|v| round(v, 1))) => w,
+        // the level moved during the week: new paces, same volume and same kind of week (the weekly
+        // decision is taken once, on the first day, so the week does not flip-flop)
+        Some(w) if w["rev"].as_u64() == Some(s.rev as u64) && w["version"] == PLAN_VERSION => {
+            let mut nw = week_json(week0, weeks_out, week_index, w["target_min"].as_f64(), w["recovery_week"].as_bool());
+            nw["deload_reason"] = w["deload_reason"].clone();
+            nw["volume_note"] = w["volume_note"].clone();
+            store_week(i.conn, &wk_key, &nw, i.now)?;
+            nw
+        }
         _ => {
+            // Week to week: growth only on what was really done, and an early recovery week when
+            // the last days show accumulated fatigue (autoregulated periodisation).
             let last_planned: Option<f64> = stored_week(i.conn, &key_of(week0 - 7))?.and_then(|w| w["target_min"].as_f64());
             let last_done = weekly_run(week0 - 7);
-            let (t, _) = target_of(week_index, weeks_out);
-            let target = match last_planned {
-                Some(lp) if last_done < 0.7 * lp => t.min((last_done * 1.15).max(start_min)),
-                _ => t,
+            let (t, planned_recovery) = target_of(week_index, weeks_out);
+            let compliance = last_planned.filter(|lp| *lp > 0.0).map(|lp| last_done / lp);
+            let (mut target, mut note) = match (last_planned, compliance) {
+                (Some(_), Some(c)) if c < 0.7 => (t.min((last_done * 1.15).max(start_min)), Some(format!("Semaine dernière faite à {:.0} % : le volume repart de ce qui a été couru.", c * 100.0))),
+                (Some(lp), Some(c)) if c < 0.9 => (t.min(lp), Some(format!("Semaine dernière faite à {:.0} % : volume maintenu, pas de hausse.", c * 100.0))),
+                _ => (t, None),
             };
-            let w = week_json(week0, weeks_out, week_index, Some(target.round()));
+            let rec7: Vec<f64> = (1..=7).filter_map(|k| by_key(&key_of(today - k)).and_then(|d| d["indices"]["recovery"]["score"].as_f64())).collect();
+            let rec7_mean = (rec7.len() >= 4).then(|| mean(&rec7)).flatten();
+            let today_rec = by_key(&today_key).map(|d| d["indices"]["recovery"].clone()).unwrap_or(Value::Null);
+            let hrv7 = today_rec["components"]["hrv_7d"]["z"].as_f64();
+            let deload_reason = if planned_recovery || !matches!(phase_of(weeks_out), "base" | "build" | "specific") { None }
+                else if rec7_mean.is_some_and(|m| m < 45.0) { Some(format!("récupération moyenne de {:.0} sur 7 jours", rec7_mean.unwrap_or(0.0))) }
+                else if tsb_ratio.is_some_and(|t| t < -0.3) { Some("fatigue accumulée (forme de Banister nettement négative)".to_string()) }
+                else if hrv7.is_some_and(|z| z <= -1.0) { Some("VFC sur 7 nuits nettement sous ta zone".to_string()) }
+                else { None };
+            if deload_reason.is_some() {
+                target = (target.min(last_planned.unwrap_or(target)) * 0.7).max(start_min * 0.6);
+                note = None;
+            }
+            let mut w = week_json(week0, weeks_out, week_index, Some(target.round()), deload_reason.is_some().then_some(true));
+            w["deload_reason"] = json!(deload_reason);
+            w["volume_note"] = json!(note);
             store_week(i.conn, &wk_key, &w, i.now)?;
             w
         }
@@ -1716,10 +2128,12 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     attach_executions(&mut week, &mut executions);
     let td0 = (today - week0) as usize;
     let yday = if td0 > 0 { week["days"][td0 - 1].clone() } else { prev["days"][6].clone() };
-    let yesterday_key = yday["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["key"] == true && x["run"] == true)).then(|| {
+    let yesterday_exec = yday["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["key"] == true && x["run"] == true)).then(|| {
         yday["actual"]["runs"].as_array().and_then(|r| r.iter().find_map(|x| x["execution"].as_object().cloned()))
-    }).flatten().map(|e| (e["in_pct"].as_f64().unwrap_or(100.0), e["verdict"] == "too_slow"));
-    let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None);
+    }).flatten();
+    let yesterday_key = yesterday_exec.as_ref().map(|e| (e["in_pct"].as_f64().unwrap_or(100.0), e["verdict"] == "too_slow"));
+    let yesterday_key_verdict = yesterday_exec.as_ref().and_then(|e| e["verdict"].as_str()).map(String::from);
+    let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None, None);
     annotate_week(&mut next, week0 + 7, today, start_dn, &actuals, i.days);
 
     // ---- readiness inputs
@@ -1727,8 +2141,6 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let rec = today_day.map(|d| d["indices"]["recovery"].clone()).unwrap_or(Value::Null);
     let checkins = load_checkins(i.conn)?;
     let ck = checkins.get(&today_key).copied();
-    let trimps = recent_load(i.days, today);
-    let n = trimps.len();
     let acwr = (n >= 21).then(|| {
         let a: f64 = trimps[n - 7..].iter().sum();
         let c = mean(&trimps[n.saturating_sub(28)..]).unwrap_or(0.0) * 7.0;
@@ -1739,8 +2151,6 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let sd = crate::dsp::std_sample(w).unwrap_or(0.0);
         (sd > 1e-6).then(|| mean(w).unwrap_or(0.0) / sd)
     }).flatten();
-    let bn = crate::health_indices::banister(&trimps);
-    let tsb_ratio = (n >= crate::health_indices::BANISTER_CALIBRATION_DAYS).then(|| bn.last().map(|b| b.2 / b.0.max(1.0))).flatten();
     let yday = actuals.get(&(today - 1)).cloned().unwrap_or_default();
     let d2 = actuals.get(&(today - 2)).cloned().unwrap_or_default();
     let hard = |a: &Actual| a.high_min >= 8.0 || a.run_min >= 75.0;
@@ -1767,6 +2177,14 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         rpe_yesterday: yday.rpe.iter().map(|x| x.0).reduce(f64::max)
             .map(|max| (max, yday.rpe.iter().any(|(r, _, low)| *r >= 7.0 && low.is_some_and(|l| l >= 0.7)))),
         hr_response_yesterday: yday.runs.iter().filter_map(|r| hr_resp.get(r["id"].as_str()?)?["delta_bpm"].as_f64()).reduce(f64::max),
+        yesterday_key_verdict,
+        recovery_week: week["recovery_week"].as_bool().unwrap_or(false),
+        taper: matches!(phase, "taper" | "race"),
+        night_duty: duties.range(today - 2..today).filter(|(_, k)| *k == "night").map(|(d, _)| *d).last().map(|n| {
+            let slept = by_key(&key_of(n + 1)).filter(|d| d["night"]["sleep_duration_status"] != "INCOMPLETE_LOWER_BOUND").and_then(|d| d["night"]["asleep_min"].as_f64());
+            (today - n, slept)
+        }),
+        day_duty_yesterday: duties.get(&(today - 1)).filter(|k| matches!(k.as_str(), "weekend_day" | "astreinte")).map(|k| duty_info(k).0.to_string()),
     };
     let dims = assess(&ri);
 
@@ -1780,7 +2198,9 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     if let Some(k) = ad.reschedule.clone() {
         let days = week["days"].as_array().cloned().unwrap_or_default();
         let mut eased_note: Option<String> = None;
-        let free = |d: usize| !is_key(&days[d]) && !is_key(&days[d - 1]);
+        // never onto a duty day where a key session cannot be done (shift, night, day after a night)
+        let open_day = |d: usize| duties.get(&(week0 + d as i64)).is_none_or(|k| matches!(duty_info(k).2, Slot::Full | Slot::NoLong));
+        let free = |d: usize| !is_key(&days[d]) && !is_key(&days[d - 1]) && open_day(d);
         let is_long = |d: usize| days[d]["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["kind"] == "long"));
         // a free day >= 48 h later; else the day before the long run, which then becomes easy (hard / easy)
         moved_to = (td + 2..7).find(|&d| free(d) && (d + 1 >= 7 || !is_key(&days[d + 1])))
@@ -1815,7 +2235,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         (day["status"] == "missed" || day["status"] == "replaced").then(|| day["sessions"].as_array().and_then(|a| a.iter().find(|x| x["key"] == true && x["run"] == true && x["kind"] != "long")).cloned().map(|x| (d, x))).flatten()
     });
     if let (Some((d, sess)), true) = (&missed, ad.level == "go" && dims.iter().all(|x| x.observed && x.status == 0)) {
-        let easy_today = !planned_today.iter().any(|x| x["key"] == true);
+        let easy_today = !planned_today.iter().any(|x| x["key"] == true)
+            && duties.get(&today).is_none_or(|k| matches!(duty_info(k).2, Slot::Full | Slot::NoLong));
         let tomorrow_key = td + 1 < 7 && is_key(&week["days"][td + 1]);
         let yesterday_hard = ri.hard_run_yesterday;
         if easy_today && !tomorrow_key && !yesterday_hard {
@@ -1833,11 +2254,18 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     }
     // "go" only when every dimension is green; an unchanged day with something to watch is "kept"
     let level = if done_today { "done" } else if ad.level == "go" && dims.iter().any(|d| !d.observed || d.status > 0) { "kept" } else { ad.level };
+    let duty_today = duties.get(&today).map(|k| duty_info(k));
     let reason = match level {
+        _ if !done_today && duty_today.is_some_and(|d| d.2 == Slot::Blocked) => {
+            let (label, hours, _) = duty_today.unwrap_or(("Garde", "", Slot::Blocked));
+            format!("{label} ({hours}) : pas de séance aujourd'hui.")
+        }
+        _ if !done_today && duty_today.is_some_and(|d| d.2 == Slot::EasyOnly) => "Garde de nuit ce soir : footing facile le matin seulement.".to_string(),
         "done" => "Séance faite. Récupère : sommeil, protéines, glucides.".to_string(),
         "rest" => "Repos aujourd'hui.".to_string(),
         "easy" => "Aujourd'hui, endurance seulement.".to_string(),
         "modulated" => "Séance ajustée à ton état du jour.".to_string(),
+        "boosted" => "Feu vert renforcé : ton état du jour permet un peu plus.".to_string(),
         _ => {
             let watch: Vec<&str> = dims.iter().filter(|d| d.status > 0).map(|d| d.label).collect();
             if planned_today.iter().all(|x| x["kind"] == "rest") { "Jour de repos au programme.".to_string() }
@@ -2089,7 +2517,7 @@ mod tests {
                 ln_rmssd: n["hrv_night"]["ln_rmssd"].as_f64(), rhr: n["resting_hr_bpm"].as_f64(), resp: n["respiration"]["rpm"].as_f64(),
                 skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: n["asleep_min"].as_f64(), need_min: 480.0,
                 trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: None, morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
-                sleep_score: n["sleep_score"]["score"].as_f64(), energy: ck.and_then(|c| c.0), legs: ck.and_then(|c| c.1),
+                sleep_score: n["sleep_score"]["quality_score"].as_f64(), energy: ck.and_then(|c| c.0), legs: ck.and_then(|c| c.1),
             }
         }).collect();
         let mut out = days.clone();
@@ -2443,9 +2871,9 @@ mod tests {
         let e = execution(&late, &planned).unwrap();
         assert_eq!(e["shift_s"], 60.0, "{e}");
         assert_eq!(e["verdict"], "held", "{e}");
-        // a slow key session yesterday is a load signal today
+        // a slow key session yesterday is a response signal today
         let r = ReadinessInputs { early_warning: "none".into(), yesterday_key: Some((20.0, true)), ..Default::default() };
-        assert_eq!(assess(&r).iter().find(|d| d.id == "load").unwrap().status, 1);
+        assert_eq!(assess(&r).iter().find(|d| d.id == "response").unwrap().status, 1);
     }
 
     #[test]
@@ -2475,14 +2903,20 @@ mod tests {
         assert_eq!(d.iter().find(|x| x.id == "sleep").unwrap().status, 2);
         let both = ReadinessInputs { hrv_z: Some(-1.4), hrv7_z: Some(-1.2), rhr_z: Some(1.9), ..base.clone() };
         assert_eq!(assess(&both).iter().find(|x| x.id == "autonomic").unwrap().status, 2);
-        // yesterday's run 6 bpm above the usual heart rate at that speed
+        // yesterday's session is judged once, in its own dimension, whatever the channel
+        let st = |r: &ReadinessInputs, id: &str| assess(r).iter().find(|d| d.id == id).unwrap().status;
         let hot = ReadinessInputs { hr_response_yesterday: Some(6.0), ..base.clone() };
-        assert_eq!(assess(&hot).iter().find(|x| x.id == "autonomic").unwrap().status, 1);
-        // an easy run that felt hard yesterday lowers energy; a hard rating on a hard day does not
-        let felt = |rpe, easy| assess(&ReadinessInputs { rpe_yesterday: Some((rpe, easy)), ..base.clone() });
-        assert_eq!(felt(8.0, true).iter().find(|d| d.id == "energy").unwrap().status, 1);
-        assert_eq!(felt(8.0, false).iter().find(|d| d.id == "energy").unwrap().status, 0);
-        assert_eq!(felt(9.0, false).iter().find(|d| d.id == "muscular").unwrap().status, 1);
+        assert_eq!(st(&hot, "response"), 1);
+        assert_eq!(st(&hot, "autonomic"), 0);
+        let felt = |rpe, easy| ReadinessInputs { rpe_yesterday: Some((rpe, easy)), ..base.clone() };
+        assert_eq!(st(&felt(8.0, true), "response"), 1);
+        assert_eq!(st(&felt(8.0, true), "energy"), 0);
+        assert_eq!(st(&felt(8.0, false), "response"), 0);
+        assert_eq!(st(&felt(9.0, false), "response"), 1);
+        assert_eq!(st(&felt(9.0, false), "muscular"), 0);
+        // two channels agree (heart and perception): red
+        let both = ReadinessInputs { hr_response_yesterday: Some(6.0), rpe_yesterday: Some((8.0, true)), ..base.clone() };
+        assert_eq!(st(&both, "response"), 2);
         assert_eq!(assess(&ratio_only).iter().find(|d| d.id == "load").unwrap().status, 0);
         // heavy legs: intensity replaced by endurance, key session to move later
         let r = ReadinessInputs { legs: Some(1.0), ..base.clone() };
@@ -2494,6 +2928,146 @@ mod tests {
         let a = adapt_day(&[key], &assess(&r), &p, &r);
         assert_eq!(a.level, "rest");
         assert_eq!(a.sessions[0]["kind"], "rest");
+    }
+
+    #[test]
+    fn correlated_signals_do_not_stack_and_green_days_add_work() {
+        let p = paces(Some(45.0), 170.0, 190.0, Some(300.0), 225.0);
+        let key = serde_json::to_value(goal_reps(&p, 10)).unwrap();
+        let reps = |a: &Adapted| a.sessions[0]["steps"][1]["reps"].as_u64().unwrap();
+        let base = ReadinessInputs { early_warning: "none".into(), ..Default::default() };
+        // nervous system amber alone: -20 %
+        let auto = ReadinessInputs { hrv_z: Some(-1.2), ..base.clone() };
+        assert_eq!(reps(&adapt_day(&[key.clone()], &assess(&auto), &p, &auto)), 8);
+        // + a short night (same physiology): still -20 %, not -32 %
+        let both = ReadinessInputs { asleep_min: Some(400.0), ..auto.clone() };
+        let a = adapt_day(&[key.clone()], &assess(&both), &p, &both);
+        assert_eq!(reps(&a), 8);
+        assert!(a.changes.iter().any(|c| c.contains("déjà couvert")), "{:?}", a.changes);
+        // heavy legs (another group) do add up
+        let legs = ReadinessInputs { legs: Some(2.0), ..both.clone() };
+        assert_eq!(reps(&adapt_day(&[key.clone()], &assess(&legs), &p, &legs)), 7);
+        // in a recovery week the amber cut counts half
+        let soft = ReadinessInputs { recovery_week: true, ..auto.clone() };
+        assert_eq!(reps(&adapt_day(&[key.clone()], &assess(&soft), &p, &soft)), 9);
+        // every dimension observed and green, HRV rising: one more repetition, applied
+        let green = ReadinessInputs { hrv_z: Some(0.3), hrv7_z: Some(0.6), rhr_z: Some(-0.2), asleep_min: Some(470.0), legs: Some(4.0),
+            energy: Some(4.0), acwr: Some(1.0), tsb_ratio: Some(0.0), ..base.clone() };
+        let a = adapt_day(&[key.clone()], &assess(&green), &p, &green);
+        assert_eq!(a.level, "boosted");
+        assert_eq!(reps(&a), 11);
+        assert!(a.boost.as_deref().is_some_and(|b| b.contains("VFC")), "{:?}", a.boost);
+        // not in a recovery week, not on a load spike, not on adherence alone
+        let r = ReadinessInputs { recovery_week: true, ..green.clone() };
+        assert_eq!(adapt_day(&[key.clone()], &assess(&r), &p, &r).level, "go");
+        let r = ReadinessInputs { acwr: Some(1.4), ..green.clone() };
+        assert_ne!(adapt_day(&[key.clone()], &assess(&r), &p, &r).level, "boosted");
+        let r = ReadinessInputs { hrv7_z: Some(0.2), yesterday_key_verdict: Some("held".into()), ..green.clone() };
+        assert_eq!(adapt_day(&[key.clone()], &assess(&r), &p, &r).level, "go");
+    }
+
+    #[test]
+    fn a_tired_week_becomes_a_recovery_week_and_stays_one() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Monday 7 Dec 2026, base phase, week 0 of the plan (not a planned recovery week)
+        let now = dn_of_key("2026-12-07").unwrap() * DAY + 8 * 3600;
+        let days = days_from("2026-11-17", 20, 38.0, json!({}), "none");
+        let v = plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap();
+        assert_eq!(v["week"]["recovery_week"], true, "{}", v["week"]);
+        assert!(v["week"]["deload_reason"].as_str().is_some_and(|r| r.contains("récupération moyenne")));
+        // the decision is kept for the week (no flip-flop)
+        let fresh = days_from("2026-11-17", 20, 80.0, json!({}), "none");
+        let v2 = plan(&PlanInputs { conn: &conn, days: &fresh, now: now + DAY, off: 0, age: 30.0 }).unwrap();
+        assert_eq!(v2["week"]["recovery_week"], true);
+        // a rested week is a normal one
+        let conn = Connection::open_in_memory().unwrap();
+        let v = plan(&PlanInputs { conn: &conn, days: &fresh, now, off: 0, age: 30.0 }).unwrap();
+        assert_eq!(v["week"]["recovery_week"], false);
+        assert!(v["week"]["deload_reason"].is_null());
+    }
+
+    fn with_duties(conn: &Connection, duties: &[(&str, &str)]) {
+        ensure_tables(conn).unwrap();
+        let st = PlanSettings { start_date: Some("2026-12-07".into()), duties: duties.iter().map(|(d, k)| Duty { date: d.to_string(), kind: k.to_string() }).collect(), ..Default::default() };
+        conn.execute("INSERT OR REPLACE INTO training_state (key, value) VALUES ('settings', ?1)", [serde_json::to_string(&st).unwrap()]).unwrap();
+    }
+
+    fn kinds(day: &Value) -> Vec<String> {
+        day["sessions"].as_array().unwrap().iter().map(|x| x["kind"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn weekend_shifts_move_the_long_run_to_the_free_friday() {
+        let conn = Connection::open_in_memory().unwrap();
+        with_duties(&conn, &[("2027-02-05", "weekend_recovery"), ("2027-02-06", "weekend_day"), ("2027-02-07", "weekend_day")]);
+        let now = dn_of_key("2027-02-01").unwrap() * DAY + 8 * 3600;
+        let days = days_from("2027-01-12", 20, 65.0, json!({}), "none");
+        let v = plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap();
+        let wk = v["week"]["days"].as_array().unwrap();
+        // no session on the two shift days
+        for d in [5, 6] {
+            assert_eq!(kinds(&wk[d]), vec!["rest"], "{}", wk[d]);
+            assert_eq!(wk[d]["duty"]["kind"], "weekend_day");
+        }
+        // the long run is on the free Friday, said moved from Sunday
+        assert!(kinds(&wk[4]).contains(&"long".to_string()), "{}", wk[4]);
+        assert_eq!(wk[4]["moved_from"], "dimanche");
+        // still two key sessions (or the long run) in the week, never two hard days in a row
+        let hard = |d: &Value| d["sessions"].as_array().unwrap().iter().any(|x| x["key"] == true || x["kind"] == "long");
+        assert!(wk.windows(2).all(|w| !(hard(&w[0]) && hard(&w[1]))), "{:?}", wk.iter().map(kinds).collect::<Vec<_>>());
+        assert!(!v["week"]["duty_notes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn on_call_and_night_shift_keep_only_what_fits() {
+        let conn = Connection::open_in_memory().unwrap();
+        with_duties(&conn, &[("2027-01-25", "astreinte"), ("2027-01-26", "night"), ("2027-01-27", "recovery")]);
+        let now = dn_of_key("2027-01-25").unwrap() * DAY + 6 * 3600;
+        let days = days_from("2027-01-05", 20, 65.0, json!({}), "none");
+        let v = plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap();
+        let wk = v["week"]["days"].as_array().unwrap();
+        assert_eq!(kinds(&wk[0]), vec!["rest"]);
+        assert_eq!(v["today"]["reason"], "Astreinte (8 h–21 h) : pas de séance aujourd'hui.");
+        // night shift: no key session, at most a short easy run in the morning
+        assert!(wk[1]["sessions"].as_array().unwrap().iter().all(|x| x["key"] != true && x["minutes"].as_f64().unwrap_or(0.0) <= 45.0), "{}", wk[1]);
+        // the day after the night: a recovery run decided in the morning
+        assert!(wk[2]["sessions"][0]["title"].as_str().unwrap().contains("sommeil de garde"), "{}", wk[2]);
+        assert!(wk[2]["sessions"].as_array().unwrap().iter().all(|x| x["key"] != true));
+    }
+
+    #[test]
+    fn race_week_with_a_night_shift_keeps_the_race_on_sunday() {
+        let conn = Connection::open_in_memory().unwrap();
+        with_duties(&conn, &[("2027-05-24", "astreinte"), ("2027-05-25", "night"), ("2027-05-26", "recovery")]);
+        let now = dn_of_key("2027-05-24").unwrap() * DAY + 6 * 3600;
+        let days = days_from("2027-05-04", 20, 65.0, json!({}), "none");
+        let v = plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap();
+        let wk = v["week"]["days"].as_array().unwrap();
+        assert_eq!(wk[6]["sessions"][0]["kind"], "race", "{}", wk[6]);
+        assert!(wk[1]["sessions"].as_array().unwrap().iter().all(|x| x["key"] != true), "{}", wk[1]);
+        // a free day of the rota is a plain rest day when nothing is planned, never "no session"
+        assert!(wk[2]["sessions"].as_array().unwrap().iter().all(|x| x["key"] != true));
+    }
+
+    #[test]
+    fn the_day_after_a_night_follows_the_sleep_of_the_shift() {
+        let p = paces(Some(45.0), 170.0, 190.0, Some(300.0), 225.0);
+        let key = serde_json::to_value(goal_reps(&p, 10)).unwrap();
+        let rec = serde_json::to_value(recovery_run(&p, 25.0)).unwrap();
+        let base = ReadinessInputs { early_warning: "none".into(), ..Default::default() };
+        let day = |slept: f64| { let r = ReadinessInputs { night_duty: Some((1, Some(slept))), ..base.clone() }; adapt_day(&[rec.clone()], &assess(&r), &p, &r) };
+        assert_eq!(day(150.0).level, "rest");
+        assert_eq!(day(240.0).sessions[0]["minutes"], 20.0);
+        assert_eq!(day(400.0).sessions[0]["minutes"], 30.0);
+        // two days after, a short sleep on duty trims the key session; with a low HRV (same cause) no stacking
+        let reps = |r: &ReadinessInputs| adapt_day(&[key.clone()], &assess(r), &p, r).sessions[0]["steps"][1]["reps"].as_u64().unwrap();
+        let after = ReadinessInputs { night_duty: Some((2, Some(150.0))), ..base.clone() };
+        assert_eq!(reps(&after), 8);
+        let after_low_hrv = ReadinessInputs { hrv_z: Some(-1.2), ..after.clone() };
+        assert_eq!(reps(&after_low_hrv), 8);
+        // a 12-hour day shift yesterday: -10 %
+        let shift = ReadinessInputs { day_duty_yesterday: Some("Garde de jour de week-end".into()), ..base.clone() };
+        assert_eq!(reps(&shift), 9);
     }
 
     #[test]
