@@ -2343,6 +2343,37 @@ mod tests {
     use super::*;
     use std::f64::consts::PI;
 
+    #[test]
+    fn prescription_survives_retry_and_rpe_keeps_zero_distinct_from_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sport.db").to_string_lossy().to_string();
+        let t = now_s();
+        let session = json!({"title":"Footing", "steps":[{"minutes":20, "reps":1}]});
+        let mut args = ManualArgs { database_path: db.clone(), now_unix: Some(t), age: None,
+            action: "start".into(), sport: Some("course".into()), prescription: Some(session.clone()) };
+        let id = manual(&args).unwrap()["session_id"].as_str().unwrap().to_string();
+        args.now_unix = Some(t + 20);
+        args.prescription = Some(json!({"title":"Autre"}));
+        assert_eq!(manual(&args).unwrap()["session_id"], id);
+        let conn = Connection::open(&db).unwrap();
+        let st = state_get(&conn, "engine").unwrap().unwrap();
+        assert_eq!(st["planned_start"], t);
+        assert_eq!(st["prescription"], session);
+        let mut feedback = AnnotateArgs { database_path: db.clone(), target: "session".into(),
+            id: id.clone(), field: "rpe".into(), value: Some("0".into()) };
+        assert!(annotate(&feedback).is_err());
+        conn.execute("UPDATE sport_sessions SET status='ended', end_ts=?1 WHERE id=?2", params![t + 1200, id]).unwrap();
+        let read = || list(&ListArgs { database_path: db.clone(), days: Some(1) }).unwrap()["sessions"][0]["rpe"].clone();
+        assert!(read().is_null());
+        annotate(&feedback).unwrap();
+        assert_eq!(read(), 0);
+        feedback.value = Some("11".into());
+        assert!(annotate(&feedback).is_err());
+        feedback.value = None;
+        annotate(&feedback).unwrap();
+        assert!(read().is_null());
+    }
+
     fn imu_from(f: impl Fn(f64) -> ([f64; 3], [f64; 3]), secs: f64) -> Imu {
         let mut imu = Imu::default();
         let n = (secs * IMU_FS) as usize;
