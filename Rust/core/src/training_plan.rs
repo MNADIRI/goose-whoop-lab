@@ -1264,6 +1264,24 @@ fn annotate_week(week: &mut Value, mon: i64, today: i64, start_dn: i64, actuals:
     });
 }
 
+/// Keep consecutive observed calendar days ending yesterday. Missing days cannot
+/// be interpreted as rest, and compressing them changes the Banister time constants.
+fn recent_load(days: &[Value], today: i64) -> Vec<f64> {
+    let by_date: std::collections::BTreeMap<_, _> = days.iter().filter_map(|d| {
+        let date = dn_of_key(d["date"].as_str()?)?;
+        let load = d["day"]["edwards_trimp"].as_f64()?;
+        (load.is_finite() && load >= 0.0).then_some((date, load))
+    }).collect();
+    let mut loads = Vec::new();
+    let mut day = today - 1;
+    while let Some(&v) = by_date.get(&day) {
+        loads.push(v);
+        day -= 1;
+    }
+    loads.reverse();
+    loads
+}
+
 pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     ensure_tables(i.conn)?;
     let s = load_settings(i.conn)?;
@@ -1530,7 +1548,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let rec = today_day.map(|d| d["indices"]["recovery"].clone()).unwrap_or(Value::Null);
     let checkins = load_checkins(i.conn)?;
     let ck = checkins.get(&today_key).copied();
-    let trimps: Vec<f64> = i.days.iter().filter(|d| d["date"].as_str().is_some_and(|k| k < today_key.as_str())).map(|d| d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0)).collect();
+    let trimps = recent_load(i.days, today);
     let n = trimps.len();
     let acwr = (n >= 21).then(|| {
         let a: f64 = trimps[n - 7..].iter().sum();
@@ -1650,7 +1668,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     };
 
     let load = json!({
-        "recommended": [(mean(&trimps[n.saturating_sub(28)..]).unwrap_or(0.0) * 7.0 * 0.8).round(), (mean(&trimps[n.saturating_sub(28)..]).unwrap_or(0.0) * 7.0 * 1.3).round()],
+        "recommended": (n >= 21).then(|| [(mean(&trimps[n.saturating_sub(28)..]).unwrap_or(0.0) * 7.0 * 0.8).round(), (mean(&trimps[n.saturating_sub(28)..]).unwrap_or(0.0) * 7.0 * 1.3).round()]),
+        "consecutive_load_days": n,
         "acwr": acwr.map(|v| round(v, 2)), "monotony": monotony.map(|v| round(v, 2)),
         "fitness_trend": if bn.len() >= 15 { let (a, b) = (bn[bn.len() - 15].0, bn[bn.len() - 1].0); let d = 100.0 * (b / a.max(1e-9) - 1.0); if d >= 5.0 { "up" } else if d <= -5.0 { "down" } else { "stable" } } else { "pending" },
     });
@@ -1797,6 +1816,14 @@ mod tests {
         assert!((race_time(50.0, 21097.5) - (92.0 * 60.0 + 24.0)).abs() < 60.0);
         // threshold pace at VDOT 50 ~ 4:15/km
         assert!((pace_at(50.0, 0.88) - 255.0).abs() < 8.0);
+    }
+
+    #[test]
+    fn load_history_preserves_real_zero_and_stops_at_missing_dates() {
+        let row = |d, v| json!({"date": key_of(d), "day": {"edwards_trimp": v}});
+        let days = [row(3, Some(40)), row(5, None), row(6, Some(0)), row(7, Some(60))];
+        assert_eq!(recent_load(&days, 8), vec![0.0, 60.0]);
+        assert!(recent_load(&days, 5).is_empty());
     }
 
     #[test]
