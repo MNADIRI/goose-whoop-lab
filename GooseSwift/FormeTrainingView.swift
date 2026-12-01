@@ -227,6 +227,8 @@ struct DutiesEditor: View {
     ("half_recovery", "Demi-récupération · reprise à 14 h"),
     ("weekend_recovery", "Récupération de week-end"),
   ]
+  /// days at work; the other kinds are recovery days
+  static let workKinds: Set<String> = ["weekend_day", "astreinte", "night"]
   static var todayKey: String { key(Date()) }
   static func key(_ d: Date) -> String {
     let f = DateFormatter()
@@ -1258,7 +1260,9 @@ struct TrainingSettingsSheet: View {
           NavigationLink {
             DutiesEditor(initial: settings["duties"].arr)
           } label: {
-            LabeledContent("Gardes et astreintes", value: "\(settings["duties"].arr.filter { ($0["date"].s ?? "") >= DutiesEditor.todayKey }.count) à venir")
+            // days at work only (weekend day shifts, on-call days, nights), not the recovery days
+            let worked = settings["duties"].arr.filter { ($0["date"].s ?? "") >= DutiesEditor.todayKey && DutiesEditor.workKinds.contains($0["kind"].s ?? "") }.count
+            LabeledContent("Gardes et astreintes", value: worked == 0 ? "aucune à venir" : "\(worked) à venir")
           }
         } footer: {
           Text("Pas de séance pendant les gardes de week-end et les astreintes : les séances sont déplacées sur les jours libres. Le lendemain d'une nuit, la séance suit le sommeil obtenu pendant la garde.")
