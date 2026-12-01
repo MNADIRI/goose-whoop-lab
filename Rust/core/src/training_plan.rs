@@ -1046,7 +1046,10 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     if muscle.reasons.iter().filter(|x| !x.contains("avant-hier")).count() >= 3 { muscle.flag(2, "fatigue musculaire cumulée") }
     let mut load = Dimension::new("load", "Charge");
     if let Some(a) = r.acwr {
-        if a > 1.5 { load.flag(2, format!("charge 7 j = {:.1} × ta moyenne", a)) } else if a > 1.3 { load.flag(1, format!("charge 7 j = {:.1} × ta moyenne", a)) }
+        if a > 1.3 {
+            let corroborated = muscle.status > 0 || r.energy.is_some_and(|e| e <= 2.0) || auto.status > 0 || sleep.status > 0;
+            load.flag(if corroborated { 1 } else { 0 }, format!("charge récente à {:.1} × la moyenne", a));
+        }
     }
     if r.monotony.is_some_and(|m| m > 2.0) { load.flag(1, "semaine monotone (peu de vrais jours faciles)") }
     if r.tsb_ratio.is_some_and(|t| t < -0.3) { load.flag(1, "fatigue accumulée (forme de Banister négative)") }
@@ -2022,6 +2025,8 @@ mod tests {
         let a = adapt_day(&[key.clone()], &assess(&r), &p, &r);
         let reps = a.sessions[0]["steps"][1]["reps"].as_u64().unwrap();
         assert!((2..6).contains(&reps), "{reps}");
+        let ratio_only = ReadinessInputs { acwr: Some(1.8), ..base.clone() };
+        assert_eq!(assess(&ratio_only).iter().find(|d| d.id == "load").unwrap().status, 0);
         // heavy legs: intensity replaced by endurance, key session to move later
         let r = ReadinessInputs { legs: Some(1.0), ..base.clone() };
         let a = adapt_day(&[key.clone()], &assess(&r), &p, &r);
