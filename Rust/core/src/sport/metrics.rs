@@ -84,7 +84,7 @@ fn load_strap(conn: &Connection, from: i64, to: i64) -> GooseResult<Strap> {
         let (ts, hr, rr) = row;
         if let Some(h) = hr.filter(|h| *h > 25.0) { s.hr.insert(ts, h); }
         for v in rr.unwrap_or_default().split(',').filter_map(|x| x.trim().parse::<f64>().ok()) {
-            if (280.0..2000.0).contains(&v) { s.rr.push((ts, v)); }
+            s.rr.push((ts, v));
         }
     }
     Ok(s)
@@ -97,6 +97,19 @@ fn friel_zone(hr: f64, lthr: f64) -> usize {
 
 fn mean_hr(s: &Strap, a: i64, b: i64) -> Option<f64> {
     mean(&s.hr.range(a..=b).map(|(_, v)| *v).collect::<Vec<_>>())
+}
+
+fn recovery_hrv(rr: &[(i64, f64)], end: i64) -> Value {
+    use crate::hrv_qc::{self, Beat};
+    let mut runs: Vec<Vec<Beat>> = Vec::new();
+    for &(ts, rr_ms) in rr.iter().filter(|(ts, _)| (end + 60..=end + 180).contains(ts)) {
+        let contiguous = runs.last().and_then(|r| r.last())
+            .is_some_and(|last| ts == last.ts || ts == last.ts + 1);
+        if !contiguous { runs.push(Vec::new()); }
+        runs.last_mut().unwrap().push(Beat { ts, rr_ms });
+    }
+    let (segments, qc) = hrv_qc::clean(&runs);
+    hrv_qc::time_domain(&segments, &qc)
 }
 
 /// Respiratory rate from R-R sinus arrhythmia on 64 s windows (4 Hz resampling, peak 6-45 /min,
@@ -152,7 +165,7 @@ fn respiration(s: &Strap) -> (Option<f64>, usize) {
 }
 
 pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> GooseResult<Value> {
-    let strap = load_strap(conn, start - 120, end + 180)?;
+    let mut strap = load_strap(conn, start - 120, end + 180)?;
     let gps = load_gps(conn, start as f64 - 30.0, end as f64 + 30.0).unwrap_or_default();
     let dur = (end - start).max(1) as f64;
     let vmax = if ctx.running { 8.0 } else { 30.0 };
@@ -331,11 +344,8 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     let around = |ts: i64| mean(&strap.hr.range(ts - 5..=ts + 5).map(|(_, v)| *v).collect::<Vec<_>>());
     let hr_end = mean(&strap.hr.range(end - 10..=end).map(|(_, v)| *v).collect::<Vec<_>>());
     let (h60, h120) = (around(end + 60), around(end + 120));
-    let rec_rr: Vec<f64> = strap.rr.iter().filter(|(ts, _)| *ts >= end + 60 && *ts <= end + 180).map(|x| x.1).collect();
-    let rmssd = (rec_rr.len() >= 60).then(|| {
-        let diffs: Vec<f64> = rec_rr.windows(2).filter(|w| (w[1] - w[0]).abs() < 0.2 * w[0]).map(|w| (w[1] - w[0]).powi(2)).collect();
-        (diffs.len() >= 40).then(|| round((diffs.iter().sum::<f64>() / diffs.len() as f64).sqrt(), 1))
-    }).flatten();
+    let recovery = recovery_hrv(&strap.rr, end);
+    strap.rr.retain(|(ts, rr)| (start..=end).contains(ts) && (280.0..2000.0).contains(rr));
     let (resp, resp_n) = respiration(&strap);
     let skin_in: Vec<(i64, f64)> = strap.skin.iter().copied().filter(|(ts, _)| *ts >= start && *ts <= end).collect();
 
@@ -394,7 +404,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
         "physio": {
             "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
             "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
-            "rmssd_recovery": rmssd, "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
+            "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
             "skin_start": skin_in.first().map(|x| round(x.1, 1)), "skin_max": skin_in.iter().map(|x| x.1).reduce(f64::max).map(|v| round(v, 1)),
             "skin_delta": match (skin_in.first(), skin_in.last()) { (Some(a), Some(b)) => Some(round(b.1 - a.1, 1)), _ => None },
         },
@@ -437,6 +447,14 @@ mod tests {
         assert!(m["hr"]["zones_min"][1].as_f64().unwrap() > 11.0);
         assert!(m["physio"]["ef"].as_f64().unwrap() > 1.2);
         assert!(m["best"]["1 km"].as_f64().unwrap() > 290.0);
+    }
+
+    #[test]
+    fn sparse_post_effort_rr_cannot_create_successive_beats() {
+        let rr: Vec<_> = (60..=180).step_by(2).flat_map(|t| [(t, 700.0), (t, 750.0)]).collect();
+        let m = recovery_hrv(&rr, 0);
+        assert!(m["rmssd_ms"].is_null());
+        assert_eq!(m["qc"]["n_successive_diffs"], 0);
     }
 
     #[test]
