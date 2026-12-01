@@ -78,3 +78,25 @@ Les offsets, types, unités et statuts par champ sont dans `Rust/core/src/whoop5
 - *RMSSD Is More Sensitive to Artifacts Than Frequency-Domain Parameters*. Influence des battements anormaux sur la mesure chez l’athlète. [Texte intégral](https://pmc.ncbi.nlm.nih.gov/articles/PMC9157524/)
 - INTERLIVE, protocole de validation des dispositifs de FC au poignet. [Texte intégral](https://pmc.ncbi.nlm.nih.gov/articles/PMC8273688/)
 - AASM, évaluation des technologies de sommeil grand public et comparaison à une référence appropriée. [PubMed](https://pubmed.ncbi.nlm.nih.gov/34314344/)
+
+## Revue et intégration (Claude, 1er décembre 2026)
+
+Les 16 commits sont intégrés sur `whoop-lab/personal-build`. Retenu tel quel : VFC post-effort sur battements
+contigus et contrôlés, couverture GPS mesurée dans la séance, prescription liée au démarrage, observations de niveau
+indépendantes de l'exécution, dimensions « non observées », ACWR sans effet seul, SpO₂ décodée hors vote santé,
+couverture des bilans hebdomadaires, garde-fous de l'entraînement du modèle personnel. Ajusté :
+
+- **Fenêtres d'exécution.** Le bin d'allure couvre −15 à +30 s autour de son horodatage (lissage de la carte) :
+  la marge de bord est maintenant propre à chaque série. Les répétitions sont recalées sur l'allure enregistrée
+  (décalage −2 à +5 min qui sépare le mieux travail et récupération, le plus petit à 2 s/km près), ce qui traite le
+  départ tardif de la première répétition signalé plus haut. Test de régression : départ 60 s en retard.
+- **Course détectée sans bouton.** Sans prescription liée, la plus longue course du jour est comparée à la course
+  prévue ce jour-là, alignée sur son propre départ (`linked: false`, sous-titre adapté dans la fiche).
+- **Charge.** Une journée isolée sans données (bracelet en charge) est remplie par la médiane des jours observés au
+  lieu d'effacer ACWR, monotonie et Banister pendant 21 jours ; deux jours manquants de suite ou un « hier »
+  manquant (synchro en attente) arrêtent toujours la série.
+- **Effort ressenti dans le plan.** La note de séance alimente le lendemain : footing à ≥ 70 % sous la zone 3 noté
+  ≥ 7/10 → énergie à surveiller ; séance notée ≥ 9/10 → muscles à surveiller. Charge perçue du jour : `actual.srpe`.
+- **Interface.** Guidage en séance et note d'effort mis à la charte (cartes, typographie Manrope, couleurs) ;
+  « IMU demandée » remplacé par « Mouvements 100 Hz » : `imu_minutes` compte les échantillons réellement reçus ;
+  libellé santé « plusieurs signes inhabituels en même temps ».

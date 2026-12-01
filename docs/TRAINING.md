@@ -56,12 +56,20 @@ is on screen the tab bar's ▶︎ turns into a pulsing green "Démarrer" that st
 
 | Dimension | Amber | Red | Literature |
 |---|---|---|---|
-| Health | 2 signals off ("watch") | illness signals ("alert") | Mishra 2020; Eichner 1993 "neck check" |
+| Health | 2 signals off ("watch") | illness signals ("alert"); the decoded optical SpO₂ is kept out of the vote until validated | Mishra 2020; Eichner 1993 "neck check" |
 | Nervous system | 7-night ln RMSSD ≤ −0.5 SD (outside the SWC band), tonight ≤ −1 SD, RHR ≥ +1 SD, CV ≥ 12 % with a falling mean | 7-night ≤ −1.5 SD, tonight ≤ −2 SD, RHR ≥ +2 SD, recovery < 34 | Plews 2012/2013, Kiviniemi 2007 |
 | Sleep | < 7 h, 7-night debt ≥ 5 h | < 6 h | Fullagar 2015, Milewski 2014 |
 | Muscles & tendons | legs 2/5, strength yesterday, hard run yesterday, ≥ 60 min tennis yesterday | legs 1/5, 3 causes together | Cheung 2003, Burke 2011 |
-| Load | ACWR > 1.3, monotony > 2, TSB/CTL < −0.3 | ACWR > 1.5 | Gabbett 2016 (Impellizzeri 2020), Foster 1998, Banister |
-| Energy | 2/5 | 1/5 | Saw 2016 |
+| Load | ACWR > 1.3 only with another sign of fatigue (muscles, sleep, nervous system, energy ≤ 2), monotony > 2, TSB/CTL < −0.3 | — | Gabbett 2016 read with Impellizzeri 2020, Foster 1998, Banister |
+| Energy | 2/5; easy run yesterday (≥ 70 % below zone 3) rated ≥ 7/10 | 1/5 | Saw 2016; session RPE, Foster 2001 |
+
+A dimension without data is "not observed", never green: the day stays "kept" (not "go"), and the boost and the
+catch-up of a missed key session need every dimension observed and green. A session rated ≥ 9/10 yesterday is a
+muscular amber.
+
+The daily load series (ACWR, monotony, Banister) keeps the calendar: a day counts only with ≥ 12 h of wear, one
+isolated missing day is filled with the median of the observed days, two missing days in a row (or a missing
+yesterday) end the series. The recommended weekly load appears after 21 consecutive days.
 
 Rules by session type (each change is written out with its cause):
 - **Health red** → rest, the key session is moved. **Health amber** → ≤ 30 min very easy, key session moved.
@@ -121,7 +129,7 @@ The plan is built backwards from the target time instead of from a cautious proj
   6 goal-pace repetitions.
 - The morning adaptation (six dimensions) is unchanged: ambition never overrides a red signal.
 
-## 5. Dynamic level (`plan-5`): no field test
+## 5. Dynamic level (`plan-6`): no field test
 
 The level is no longer set by a 30-min test. `level_model` keeps it as a state updated by every piece of evidence,
 like a one-dimensional Kalman filter (gain 0.35 × weight, bounded 0.05–0.7), with detraining between observations
@@ -132,10 +140,27 @@ like a one-dimensional Kalman filter (gain 0.35 × weight, bounded 0.05–0.7), 
   through ≥ 3 bins over ≥ 12 bpm): speed at the threshold heart rate → VDOT = VO2(v_T) / 0.88, weight 1.5 (0.75 when
   extrapolated > 15 bpm above the highest bin);
 - **a race** entered by the user (or a 30-min time trial, optional), weight 3;
-- **execution of the key sessions** of the last two weeks: held +0.15, faster than the target +0.4, slower −0.3
-  (sum bounded ±1.5).
+- execution (held, too fast, too slow) no longer moves the level: the run already counts through its own pace and
+  heart rate, and adherence to a target is not a fitness measure (`plan-6`). A run whose GPS covers < 90 % of the
+  session, or whose heart rate covers < 80 % of the GPS points, gives no level.
 Start: the level before the last break on the date of the last run (history), so the model applies the detraining to
 today itself. Provisional until 3 observations. The threshold heart rate rises to the best 20-min mean heart rate of
 the last 8 weeks (bounded by 0.93 × HRmax, never below 85 % of the reserve) and is stored (`auto_lthr`) so the session
 zones use it. The plan never schedules a test; the trace (curve + the last sessions that moved the level) is shown in
 Sport › Progression.
+
+## 6. Execution of a run (`plan-6`)
+
+Starting today's session from Sport stores the adapted prescription and its start time with the recording
+(`sport_prescriptions`); the live screen follows the blocks (label, target, recovery between repetitions) and warns
+after 30 s of fresh heart rate above the ceiling of a block ≥ 3 min. A run detected automatically is compared with
+the day's planned run (its longest run only, aligned on the run start).
+
+The verdict uses only the work intervals of the main block (`work_min` of each step): a 15-s bin counts when its whole
+span (pace: −15 s to +30 s; heart rate: 0 to +15 s) sits inside a work interval, and ≥ 70 % of the planned work time
+must be recorded. For repetitions the plan is first aligned on the recorded pace: shift of −2 to +5 min (15-s steps)
+that best separates recovery from work, the smallest shift within 2 s/km of the best, only with a contrast ≥ 10 s/km.
+Held ≥ 70 % inside the band (pace ± 5 s, heart rate ± 3 bpm), too fast / too slow ≥ 30 % outside.
+
+**Effort ressenti** (session RPE, CR-10): rated 0–10 on any finished session; perceived load = rating × minutes, shown
+on the session and summed per day (`actual.srpe`). It feeds the next morning (energy, muscles).

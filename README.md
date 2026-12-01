@@ -27,7 +27,7 @@ de sécurité en cas de signes de maladie ou de nuit courte.
 
 **Plan d'entraînement dynamique** — objectif chiffré (20 km de Bruxelles), trajectoire de niveau et jalons, périodisation
 à rebours du jour J. Le niveau (VDOT) se met à jour à **chaque séance** : relation allure–pouls, niveau de la séance,
-cibles tenues ou non, compétitions, désentraînement — sans test. Chaque matin, 6 dimensions (santé, système nerveux,
+compétitions, désentraînement — sans test. Chaque matin, 6 dimensions (santé, système nerveux,
 sommeil, muscles, charge, énergie) ajustent la séance : intensité baissée d'un cran, volume réduit, séance clé reportée,
 repos.
 
@@ -35,7 +35,7 @@ repos.
 « Démarrer » sur la séance du jour). Enregistrement : trace GPS complète du téléphone, FC et R-R, cadence, pas,
 température, capteurs de mouvement 100 Hz du bracelet. Calculs : tours, allure ajustée à la pente, dénivelé, cadence et
 foulée, zones, efficacité cardiaque, découplage, récupération cardiaque, respiration, séries et répétitions,
-comparaison à la séance prévue.
+comparaison à la séance prévue (blocs suivis en direct), effort ressenti noté de 0 à 10.
 
 **Widget** — écran verrouillé et écran d'accueil : récupération le matin, journée avec la séance prévue, préparation du
 sommeil le soir, réveil la nuit.

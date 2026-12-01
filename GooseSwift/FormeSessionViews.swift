@@ -28,15 +28,28 @@ struct FormeSessionView: View {
             }
             if s.rpe != nil { Button("Effacer") { sport.annotate("session", s.id, "rpe") } }
           } label: {
-            VStack(alignment: .leading) {
-              Text(s.rpe.map { "Effort ressenti · \($0)/10" } ?? "Évaluer l’effort de la séance")
-              if let rpe = s.rpe {
-                let minutes = max(0, end.timeIntervalSince(s.start) / 60)
-                Text("\(FF.num(Double(rpe) * minutes)) UA · ressenti × \(FF.num(minutes)) min")
-              } else { Text("0 repos · 5 difficile · 10 maximal") }
+            FrostCard(radius: 28, padding: 16, spacing: 4) {
+              HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(s.rpe.map { "Effort ressenti · \($0)/10" } ?? "Noter l’effort ressenti")
+                    .font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+                  Group {
+                    if let rpe = s.rpe {
+                      let minutes = max(0, end.timeIntervalSince(s.start) / 60)
+                      Text("Charge perçue \(FF.num(Double(rpe) * minutes)) · note × \(FF.num(minutes)) min")
+                    } else {
+                      Text("0 repos · 5 difficile · 10 maximal · ajuste le plan du lendemain")
+                    }
+                  }
+                  .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Forme.muted)
+              }
             }
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
           }
+          .padding(.top, 12)
+          .accessibilityHint("Choisir une note de 0 à 10")
         }
         if kind == .course {
           runSections(s, m)
@@ -199,7 +212,7 @@ struct FormeSessionView: View {
       RunRouteCard(route: m["route"].arr).padding(.top, 12)
     }
     if let e = execution(s) {
-      SectionTitle(title: "Par rapport au plan", subtitle: "Bloc principal de la séance démarrée depuis le plan")
+      SectionTitle(title: "Par rapport au plan", subtitle: e["linked"].b == true ? "Bloc principal de la séance démarrée depuis le plan" : "Bloc principal de la course prévue ce jour-là")
       ExecutionCard(e: e).padding(.top, 12)
     }
     if m["series"]["t"].arr.count >= 3 {
@@ -241,7 +254,7 @@ struct FormeSessionView: View {
       HStack(spacing: 8) {
         MiniStat(label: "Moyen", value: FF.num(s.hrMean), unit: "bpm")
         MiniStat(label: "Max", value: FF.num(s.hrMax), unit: "bpm")
-        MiniStat(label: "IMU demandée", value: FF.num(s.imuMinutes), unit: "min")
+        MiniStat(label: "Mouvements 100 Hz", value: FF.num(s.imuMinutes), unit: "min")
       }
     }
     .padding(.top, 12)
@@ -391,7 +404,7 @@ struct FormeSessionView: View {
       ("Modèle", "Version qui a classé la séance", s.modelVersion ?? "—"),
       ("Confiance", "Probabilité du type retenu", s.confidence.map { "\(Int(($0 * 100).rounded())) %" } ?? "—"),
       ("Origine", "Détection automatique ou départ manuel", s.source.contains("manual") ? "Manuelle" : "Automatique"),
-      ("IMU demandée", "Accéléromètre et gyroscope enregistrés", s.imuMinutes.map { "\(FF.num($0, 1)) min" } ?? "—"),
+      ("Mouvements 100 Hz", "Minutes d'accéléromètre et gyroscope reçues", s.imuMinutes.map { "\(FF.num($0, 1)) min" } ?? "—"),
       ("Pouls de repos · max", "Référence des zones", "\(FF.num(s.restHR)) · \(FF.num(s.maxHR)) bpm"),
       ("Séries détectées", "Mouvements répétitifs nommés", "\(s.sets ?? 0)"),
     ]
@@ -490,7 +503,7 @@ struct FormeStartSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Démarrer une activité").font(Forme.sans(24, .regular, relativeTo: .title2)).foregroundStyle(Forme.ink)
-      Text("Le bracelet enregistre le pouls. Les mouvements sont échantillonnés à 100 Hz quand le flux IMU est actif.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+      Text("Pouls et mouvements du bracelet, GPS du téléphone pour la course.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
         .fixedSize(horizontal: false, vertical: true)
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
         ForEach(SportKind.allCases) { k in
@@ -594,7 +607,7 @@ struct FormeLiveSessionView: View {
         Text(running ? (sport.current["label_type"] == nil ? "\(kind.title) probable" : (kind == .course ? "Course à pied" : kind.title)) : "Séance terminée")
           .font(Forme.sans(20, .regular, relativeTo: .title3)).foregroundStyle(Forme.ink)
         Spacer()
-        FormePill(text: sport.capturing ? "IMU demandée" : "Historique 1 Hz", ink: Forme.strainInk, bg: Forme.strainBg)
+        FormePill(text: sport.capturing ? "Mouvements 100 Hz" : "Historique 1 Hz", ink: Forme.strainInk, bg: Forme.strainBg)
       }
       .padding(.top, 28)
       TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -633,15 +646,22 @@ struct FormeLiveSessionView: View {
       }
       TimelineView(.periodic(from: .now, by: 1)) { ctx in
         if let phase = block(at: ctx.date) {
-          VStack(alignment: .leading, spacing: 4) {
-            Text(phase.label).font(Forme.sans(16, .semibold))
-            if let target = phase.target { Text(target) }
-            if phase.key == previousTarget, phase.ceiling != nil, freshHR(ctx.date) != nil,
-               let since = aboveTargetSince, let last = previousSample, last.timeIntervalSince(since) >= 30 {
-              Text("Pouls au-dessus de la cible depuis 30 s. Relâche l’allure si l’effort te paraît élevé.")
+          let above = phase.key == previousTarget && phase.ceiling != nil && freshHR(ctx.date) != nil
+            && (aboveTargetSince.flatMap { since in previousSample.map { $0.timeIntervalSince(since) >= 30 } } ?? false)
+          FrostCard(radius: 28, padding: 16, spacing: 4) {
+            Text(phase.label).font(Forme.sans(16, .semibold, relativeTo: .callout)).foregroundStyle(Forme.ink)
+              .fixedSize(horizontal: false, vertical: true)
+            if let target = phase.target {
+              Text("Cible " + target).font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+            }
+            if above {
+              Label("Pouls au-dessus de la cible depuis 30 s : relâche un peu si l’effort te paraît élevé.", systemImage: "heart.fill")
+                .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.strainInk)
+                .fixedSize(horizontal: false, vertical: true)
             }
           }
-          .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 12)
+          .padding(.top, 12)
+          .accessibilityElement(children: .combine)
         }
       }
       .onChange(of: ble.liveHeartRateUpdatedAt) { _, at in observeHeartRate(at) }

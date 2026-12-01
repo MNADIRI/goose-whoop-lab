@@ -11,7 +11,7 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
   @Published private(set) var currentPaceSecondsPerKilometer: TimeInterval?
   @Published private(set) var elevationMeters: CLLocationDistance = 0
   @Published private(set) var elevationGainMeters: CLLocationDistance = 0
-  @Published private(set) var gpsStatus = "GPS idle"
+  @Published private(set) var gpsStatus = "GPS en veille"
 
   private let manager = CLLocationManager()
   private static let maximumPublishedRoutePoints = 360
@@ -55,18 +55,18 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
     if reset {
       resetRoute()
     }
-    gpsStatus = "Starting GPS"
+    gpsStatus = "Démarrage du GPS"
 
     switch manager.authorizationStatus {
     case .notDetermined:
       manager.requestAlwaysAuthorization()
     case .authorizedAlways, .authorizedWhenInUse:
       manager.startUpdatingLocation()
-      gpsStatus = "Looking for GPS"
+      gpsStatus = "Recherche du GPS"
     case .denied, .restricted:
-      gpsStatus = "Location permission needed"
+      gpsStatus = "Autorise la localisation"
     @unknown default:
-      gpsStatus = "Location unavailable"
+      gpsStatus = "Localisation indisponible"
     }
     authorizationStatus = manager.authorizationStatus
   }
@@ -80,23 +80,23 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
     case .authorizedAlways, .authorizedWhenInUse:
       wantsUpdates = true
       manager.startUpdatingLocation()
-      gpsStatus = "Looking for GPS"
+      gpsStatus = "Recherche du GPS"
     case .notDetermined:
       wantsUpdates = false
-      gpsStatus = "GPS idle"
+      gpsStatus = "GPS en veille"
     case .denied, .restricted:
       wantsUpdates = false
-      gpsStatus = "Location permission needed"
+      gpsStatus = "Autorise la localisation"
     @unknown default:
       wantsUpdates = false
-      gpsStatus = "Location unavailable"
+      gpsStatus = "Localisation indisponible"
     }
   }
 
   func stop() {
     wantsUpdates = false
     manager.stopUpdatingLocation()
-    gpsStatus = routePointCount == 0 ? "GPS idle" : "GPS paused"
+    gpsStatus = routePointCount == 0 ? "GPS en veille" : "GPS paused"
   }
 
   func resetRoute() {
@@ -136,14 +136,14 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
     switch manager.authorizationStatus {
     case .authorizedAlways, .authorizedWhenInUse:
       manager.startUpdatingLocation()
-      gpsStatus = "Looking for GPS"
+      gpsStatus = "Recherche du GPS"
     case .denied, .restricted:
       manager.stopUpdatingLocation()
-      gpsStatus = "Location permission needed"
+      gpsStatus = "Autorise la localisation"
     case .notDetermined:
-      gpsStatus = "Waiting for permission"
+      gpsStatus = "Autorisation en attente"
     @unknown default:
-      gpsStatus = "Location unavailable"
+      gpsStatus = "Localisation indisponible"
     }
   }
 
@@ -154,7 +154,7 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
   }
 
   func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-    gpsStatus = "GPS error: \(error.localizedDescription)"
+    gpsStatus = "GPS indisponible"
   }
 
   private func append(_ location: CLLocation) {
@@ -186,7 +186,7 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
     if location.verticalAccuracy >= 0 && location.verticalAccuracy <= 80 {
       elevationMeters = location.altitude
     }
-    gpsStatus = "GPS locked +/- \(Int(location.horizontalAccuracy))m"
+    gpsStatus = "GPS ± \(Int(location.horizontalAccuracy)) m"
   }
 
   private func recentPace() -> TimeInterval? {

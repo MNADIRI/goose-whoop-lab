@@ -446,7 +446,7 @@ struct FormeSportView: View {
         let fine = dims.filter { $0.observed && $0.status == 0 }.map { $0.label.lowercased(with: Locale(identifier: "fr_FR")) }
         let missing = dims.filter { !$0.observed && $0.status == 0 }.map { $0.label }.joined(separator: ", ")
         if !missing.isEmpty {
-          Text("Données insuffisantes · " + missing)
+          Text("Pas encore de données · " + missing)
             .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
         }
         if !fine.isEmpty {
@@ -462,7 +462,7 @@ struct FormeSportView: View {
       }
     }
     .buttonStyle(FormePressStyle())
-    .accessibilityLabel("Pourquoi cette séance. " + dims.map { "\($0.label) \($0.observed ? ["sans alerte", "à surveiller", "en alerte"][min($0.status, 2)] : "données insuffisantes")" }.joined(separator: ", "))
+    .accessibilityLabel("Pourquoi cette séance. " + dims.map { "\($0.label) \($0.observed ? ["sans alerte", "à surveiller", "en alerte"][min($0.status, 2)] : "pas encore de données")" }.joined(separator: ", "))
   }
 
   private func dimensionChip(_ d: TrainingDimension) -> some View {

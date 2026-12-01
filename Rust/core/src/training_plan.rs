@@ -684,6 +684,8 @@ struct Actual {
     other_min: f64,
     trimp: f64,
     runs: Vec<Value>,
+    /// session RPE (CR-10) per rated session: rating, minutes, share of the run below LTHR zones 3+
+    rpe: Vec<(f64, f64, Option<f64>)>,
     low_min: f64,
     mid_min: f64,
     high_min: f64,
@@ -720,6 +722,14 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
         let hr: Vec<f64> = sm["hr_series"].as_array().map(|a| a.iter().filter_map(|p| p[1].as_f64()).collect()).unwrap_or_default();
         let a = out.entry(dn).or_default();
         a.trimp += session_trimp(&hr, ph);
+        let rating: Option<f64> = conn.query_row(
+            "SELECT new_value FROM sport_annotations WHERE target='session' AND target_id=?1 AND field='rpe' ORDER BY id DESC LIMIT 1",
+            [&id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten().and_then(|v| v.parse().ok());
+        let low_share = (kind.as_deref() == Some("course")).then(|| sm["metrics"]["hr"]["zones_min"].as_array().filter(|z| z.len() == 5).map(|z| {
+            let zv: Vec<f64> = z.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
+            (zv[0] + zv[1]) / zv.iter().sum::<f64>().max(1.0)
+        })).flatten();
+        if let Some(r) = rating { a.rpe.push((r, minutes, low_share)); }
         match kind.as_deref() {
             Some("course") => {
                 // session metrics (phone GPS + strap) when the engine computed them, else the summary
@@ -796,24 +806,56 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
     let offset: f64 = steps.iter().take_while(|s| !std::ptr::eq(*s, main))
         .map(|s| s["minutes"].as_f64().unwrap_or_default() * s["reps"].as_f64().unwrap_or(1.0)).sum();
     let planned_work = work_minutes * reps;
+    let linked = run["planned_start"].as_f64().is_some();
     let start = run["planned_start"].as_f64().or(run["start"].as_f64())?;
     let times = run["series"]["t"].as_array()?;
-    let samples = |name: &str| -> Vec<f64> {
+    // Each chart bin starts at t. Heart rate averages [t, t+15 s]; pace spans [t-15 s, t+30 s].
+    // A bin counts only when that whole span sits inside a work interval.
+    let samples = |name: &str, shift: f64| -> Vec<f64> {
         let Some(values) = run["series"][name].as_array() else { return vec![] };
+        let (lead, tail): (f64, f64) = if name == "pace" { (0.25, 0.5) } else { (0.0, 0.25) };
         times.iter().zip(values).filter_map(|(t, v)| {
-            let elapsed = (t.as_f64()? - start) / 60.0 - offset;
-            // Each chart value summarizes 15 s. Discard bins straddling a boundary.
-            (elapsed >= 0.0 && elapsed < cycle * reps && elapsed % cycle + 0.25 <= work_minutes)
+            let elapsed = (t.as_f64()? - start - shift) / 60.0 - offset;
+            let phase = elapsed.rem_euclid(cycle);
+            (elapsed >= 0.0 && elapsed < cycle * reps && phase >= lead.min(work_minutes / 4.0) && phase + tail <= work_minutes)
                 .then(|| v.as_f64()).flatten()
         }).collect()
     };
-    let sufficient = |v: &[f64]| v.len() >= 8 && v.len() as f64 * 0.25 >= 0.7 * planned_work;
-    let pace = samples("pace");
+    // Repeated blocks: the athlete rarely starts the first repetition exactly on time. Align the
+    // plan on the recorded pace by the shift (-2 to +5 min) that best separates work from recovery.
+    let shift = if reps >= 2.0 && work_minutes < cycle {
+        // mean pace of recovery minus mean pace of work, each bin classified by its centre
+        let contrast = |shift: f64| -> Option<f64> {
+            let values = run["series"]["pace"].as_array()?;
+            let (mut w, mut r) = (Vec::new(), Vec::new());
+            for (t, v) in times.iter().zip(values) {
+                let (Some(t), Some(v)) = (t.as_f64(), v.as_f64()) else { continue };
+                let elapsed = (t + 7.5 - start - shift) / 60.0 - offset;
+                if !(0.0..cycle * reps).contains(&elapsed) { continue }
+                if elapsed.rem_euclid(cycle) < work_minutes { w.push(v) } else { r.push(v) }
+            }
+            (w.len() >= 4 && r.len() >= 2).then(|| mean(&r).unwrap_or(0.0) - mean(&w).unwrap_or(0.0))
+        };
+        let gaps: Vec<(f64, f64)> = (-8..=20).map(|k| k as f64 * 15.0).filter_map(|sh| contrast(sh).map(|g| (sh, g))).collect();
+        // the smallest shift within 2 s/km of the best contrast, and only with a clear contrast
+        let best = gaps.iter().map(|g| g.1).fold(f64::MIN, f64::max);
+        gaps.iter().filter(|g| best >= 10.0 && g.1 >= best - 2.0).min_by(|x, y| x.0.abs().total_cmp(&y.0.abs())).map_or(0.0, |g| g.0)
+    } else { 0.0 };
+    // work time actually covered by the recording (bins inside a work interval, no margin)
+    let covered = |name: &str| -> f64 {
+        let Some(values) = run["series"][name].as_array() else { return 0.0 };
+        times.iter().zip(values).filter(|(t, v)| v.is_number() && t.as_f64().is_some_and(|t| {
+            let elapsed = (t - start - shift) / 60.0 - offset;
+            elapsed >= 0.0 && elapsed < cycle * reps && elapsed.rem_euclid(cycle) < work_minutes
+        })).count() as f64 * 0.25
+    };
+    let sufficient = |v: &[f64], name: &str| v.len() >= 4 && covered(name) >= 0.7 * planned_work;
+    let pace = samples("pace", shift);
     let (by_pace, lo, hi, work) = match (main["pace_lo"].as_f64(), main["pace_hi"].as_f64()) {
-        (Some(a), Some(b)) if sufficient(&pace) => (true, a - 5.0, b + 5.0, pace),
+        (Some(a), Some(b)) if sufficient(&pace, "pace") => (true, a - 5.0, b + 5.0, pace),
         _ => {
-            let hr = samples("hr");
-            if !sufficient(&hr) || work_minutes < 3.0 { return None; }
+            let hr = samples("hr", shift);
+            if !sufficient(&hr, "hr") || work_minutes < 3.0 { return None; }
             (false, main["hr_lo"].as_f64()? - 3.0, main["hr_hi"].as_f64()? + 3.0, hr)
         }
     };
@@ -825,7 +867,7 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
     } else {
         (work.iter().filter(|v| **v > hi).count() as f64 / n, work.iter().filter(|v| **v < lo).count() as f64 / n)
     };
-    let work_min = n * 0.25;
+    let work_min = covered(if by_pace { "pace" } else { "hr" }).min(planned_work);
     let verdict = if inside >= 0.7 { "held" } else if fast >= 0.3 { "too_fast" } else if slow >= 0.3 { "too_slow" } else { "partial" };
     let fmt = |v: f64| if by_pace { fmt_pace(v) } else { format!("{v:.0}") };
     Some(json!({
@@ -833,6 +875,7 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
         "target": if by_pace { format!("{}–{}/km", fmt(lo + 5.0), fmt(hi - 5.0)) } else { format!("{}–{} bpm", fmt(lo + 3.0), fmt(hi - 3.0)) },
         "in_pct": (100.0 * inside).round(), "fast_pct": (100.0 * fast).round(), "slow_pct": (100.0 * slow).round(),
         "work_min": round(work_min, 1), "planned_work_min": round(planned_work, 1), "verdict": verdict,
+        "linked": linked, "shift_s": shift,
     }))
 }
 
@@ -840,9 +883,19 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
 fn attach_executions(week: &mut Value, out: &mut serde_json::Map<String, Value>) {
     let Some(days) = week["days"].as_array_mut() else { return };
     for day in days.iter_mut() {
+        // A run recorded without the Start button (automatic detection) is compared with the day's
+        // planned run, aligned on its own start: only the longest run, and only when none of the
+        // day's runs carries a prescription.
+        let day_plan = day["planned_sessions"].as_array().or(day["sessions"].as_array())
+            .and_then(|a| a.iter().filter(|x| x["run"] == true).max_by(|a, b| a["minutes"].as_f64().unwrap_or(0.0).total_cmp(&b["minutes"].as_f64().unwrap_or(0.0))))
+            .cloned();
         if let Some(runs) = day["actual"]["runs"].as_array_mut() {
-            for r in runs.iter_mut() {
-                if let Some(e) = execution(r, &r["prescription"]) {
+            let any_linked = runs.iter().any(|r| r["prescription"].is_object());
+            let longest = runs.iter().enumerate().max_by(|a, b| a.1["minutes"].as_f64().unwrap_or(0.0).total_cmp(&b.1["minutes"].as_f64().unwrap_or(0.0))).map(|x| x.0);
+            for (k, r) in runs.iter_mut().enumerate() {
+                let planned = if r["prescription"].is_object() { Some(r["prescription"].clone()) }
+                    else if !any_linked && Some(k) == longest { day_plan.clone() } else { None };
+                if let Some(e) = planned.and_then(|p| execution(r, &p)) {
                     if let Some(id) = r["id"].as_str() { out.insert(id.to_string(), e.clone()); }
                     r["execution"] = e;
                 }
@@ -993,6 +1046,9 @@ pub struct ReadinessInputs {
     pub tsb_ratio: Option<f64>,
     /// yesterday's key session: share inside its target and whether it was too slow (or HR too high)
     pub yesterday_key: Option<(f64, bool)>,
+    /// yesterday's hardest session RPE (0-10) and whether an easy run (>= 70 % below the zone 3
+    /// threshold) felt hard (>= 7): perceived effort out of proportion to the heart rate
+    pub rpe_yesterday: Option<(f64, bool)>,
 }
 
 /// Six dimensions, each from its own literature:
@@ -1005,11 +1061,12 @@ pub struct ReadinessInputs {
 ///   (muscle damage and glycogen: Cheung 2003, Burke 2011), long tennis yesterday (eccentric work)
 /// - load: acute:chronic ratio (Gabbett 2016; read with Impellizzeri 2020 caveats), monotony
 ///   (Foster 1998), Banister balance
-/// - energy: subjective energy (Saw 2016)
+/// - energy: subjective energy (Saw 2016); an easy run rated >= 7/10 the day before, i.e. perceived
+///   effort out of proportion to the heart rate (session RPE, Foster 2001; Saw 2016)
 pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     let mut health = Dimension::new("health", "Santé");
     match r.early_warning.as_str() {
-        "alert" => health.flag(2, format!("écarts physiologiques concomitants ({})", r.warning_signals.join(", "))),
+        "alert" => health.flag(2, format!("plusieurs signes inhabituels en même temps ({})", r.warning_signals.join(", "))),
         "watch" => health.flag(1, format!("deux signaux décalés ({})", r.warning_signals.join(", "))),
         _ => {}
     }
@@ -1064,12 +1121,16 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
         Some(e) if e <= 2.0 => energy.flag(1, "peu d'énergie"),
         _ => {}
     }
+    if let Some((rpe, easy_felt_hard)) = r.rpe_yesterday {
+        if easy_felt_hard { energy.flag(1, format!("footing d'hier ressenti dur ({rpe:.0}/10) pour un pouls bas")) }
+        else if rpe >= 9.0 { muscle.flag(1, format!("séance d'hier ressentie à {rpe:.0}/10")) }
+    }
     health.observed = health.status > 0 || (r.rhr_z.is_some() && r.hrv_z.is_some());
     auto.observed = r.hrv_z.is_some() || r.hrv7_z.is_some() || r.rhr_z.is_some() || auto.status > 0;
     sleep.observed = r.asleep_min.is_some() || sleep.status > 0;
     muscle.observed = r.legs.is_some() || muscle.status > 0;
     load.observed = r.acwr.is_some() || r.tsb_ratio.is_some() || load.status > 0;
-    energy.observed = r.energy.is_some();
+    energy.observed = r.energy.is_some() || energy.status > 0;
     vec![health, auto, sleep, muscle, load, energy]
 }
 
@@ -1287,7 +1348,8 @@ fn annotate_week(week: &mut Value, mon: i64, today: i64, start_dn: i64, actuals:
             day["is_today"] = json!(dn == today);
             day["trimp"] = json!(trimp.map(|v| round(v, 0)));
             day["actual"] = json!({"run_min": round(a.run_min, 0), "run_km": round(a.run_km, 1), "strength": a.strength, "tennis": a.tennis,
-                                   "other_min": round(a.other_min, 0), "runs": a.runs, "trimp": round(a.trimp, 0)});
+                                   "other_min": round(a.other_min, 0), "runs": a.runs, "trimp": round(a.trimp, 0),
+                                   "srpe": (!a.rpe.is_empty()).then(|| a.rpe.iter().map(|(r, m, _)| r * m).sum::<f64>().round())});
         }
     }
     let total_z = zones.0 + zones.1 + zones.2;
@@ -1299,8 +1361,10 @@ fn annotate_week(week: &mut Value, mon: i64, today: i64, start_dn: i64, actuals:
     });
 }
 
-/// Keep consecutive observed calendar days ending yesterday. Missing days cannot
-/// be interpreted as rest, and compressing them changes the Banister time constants.
+/// Daily loads on consecutive calendar days ending yesterday. A missing day is not a rest day, and
+/// compressing the calendar would distort the Banister time constants. A single isolated missing
+/// day (strap charging) is filled with the median of the surrounding observed days; two missing
+/// days in a row end the series, and so does a missing yesterday (possibly not synced yet).
 fn recent_load(days: &[Value], today: i64) -> Vec<f64> {
     let by_date: std::collections::BTreeMap<_, _> = days.iter().filter_map(|d| {
         let date = dn_of_key(d["date"].as_str()?)?;
@@ -1308,14 +1372,22 @@ fn recent_load(days: &[Value], today: i64) -> Vec<f64> {
         let load = d["day"]["edwards_trimp"].as_f64()?;
         (load.is_finite() && load >= 0.0).then_some((date, load))
     }).collect();
-    let mut loads = Vec::new();
+    let mut loads: Vec<Option<f64>> = Vec::new();
     let mut day = today - 1;
-    while let Some(&v) = by_date.get(&day) {
-        loads.push(v);
+    loop {
+        match by_date.get(&day) {
+            Some(&v) => loads.push(Some(v)),
+            None if by_date.contains_key(&(day - 1)) && loads.last().is_some_and(|x| x.is_some()) => loads.push(None),
+            None => break,
+        }
         day -= 1;
     }
     loads.reverse();
-    loads
+    let observed: Vec<f64> = loads.iter().flatten().copied().collect();
+    (0..loads.len()).map(|k| loads[k].unwrap_or_else(|| {
+        let near: Vec<f64> = observed.iter().copied().skip(k.saturating_sub(14)).take(28).collect();
+        median(&near).unwrap_or(0.0)
+    })).collect()
 }
 
 pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
@@ -1593,6 +1665,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         tennis_yesterday_min: yday.tennis_minutes,
         acwr, monotony, tsb_ratio,
         yesterday_key,
+        rpe_yesterday: yday.rpe.iter().map(|x| x.0).reduce(f64::max)
+            .map(|max| (max, yday.rpe.iter().any(|(r, _, low)| *r >= 7.0 && low.is_some_and(|l| l >= 0.7)))),
     };
     let dims = assess(&ri);
 
@@ -1828,8 +1902,12 @@ mod tests {
     fn load_history_preserves_real_zero_and_stops_at_missing_dates() {
         let row = |d, v| json!({"date": key_of(d), "day": {"edwards_trimp": v, "coverage_h": 20}});
         let days = [row(3, Some(40)), row(5, None), row(6, Some(0)), row(7, Some(60))];
+        // days 4 and 5 missing in a row end the series; a real zero stays a zero
         assert_eq!(recent_load(&days, 8), vec![0.0, 60.0]);
         assert!(recent_load(&days, 5).is_empty());
+        let days = [row(1, Some(40)), row(2, Some(60)), row(4, Some(80)), row(5, Some(20))];
+        // a single missing day is filled with the median of the observed days, not with zero
+        assert_eq!(recent_load(&days, 6), vec![40.0, 60.0, 50.0, 80.0, 20.0]);
     }
 
     #[test]
@@ -2004,6 +2082,19 @@ mod tests {
         assert_eq!(slow["verdict"], "too_slow");
         let fast = execution(&mk(band.0 - 25.0), &planned).unwrap();
         assert_eq!(fast["verdict"], "too_fast");
+        // repetitions started 60 s late: the plan is aligned on the recorded pace, then judged
+        let planned = serde_json::to_value(intervals(&p, 5, 3.0)).unwrap();
+        let st = planned["steps"][1].clone();
+        let (cycle, work) = (st["minutes"].as_f64().unwrap() * 60.0, st["work_min"].as_f64().unwrap() * 60.0);
+        let target = 0.5 * (st["pace_lo"].as_f64().unwrap() + st["pace_hi"].as_f64().unwrap());
+        let late = json!({"start": 0, "series": {"t": (0..240).map(|i| i * 15).collect::<Vec<_>>(), "hr": vec![json!(170); 240],
+            "pace": (0..240).map(|i| {
+                let e = (i * 15) as f64 - 18.0 * 60.0 - 60.0;
+                json!(if e >= 0.0 && e < 5.0 * cycle && e.rem_euclid(cycle) < work { target } else { 420.0 })
+            }).collect::<Vec<_>>()}});
+        let e = execution(&late, &planned).unwrap();
+        assert_eq!(e["shift_s"], 60.0, "{e}");
+        assert_eq!(e["verdict"], "held", "{e}");
         // a slow key session yesterday is a load signal today
         let r = ReadinessInputs { early_warning: "none".into(), yesterday_key: Some((20.0, true)), ..Default::default() };
         assert_eq!(assess(&r).iter().find(|d| d.id == "load").unwrap().status, 1);
@@ -2029,6 +2120,11 @@ mod tests {
         let reps = a.sessions[0]["steps"][1]["reps"].as_u64().unwrap();
         assert!((2..6).contains(&reps), "{reps}");
         let ratio_only = ReadinessInputs { acwr: Some(1.8), ..base.clone() };
+        // an easy run that felt hard yesterday lowers energy; a hard rating on a hard day does not
+        let felt = |rpe, easy| assess(&ReadinessInputs { rpe_yesterday: Some((rpe, easy)), ..base.clone() });
+        assert_eq!(felt(8.0, true).iter().find(|d| d.id == "energy").unwrap().status, 1);
+        assert_eq!(felt(8.0, false).iter().find(|d| d.id == "energy").unwrap().status, 0);
+        assert_eq!(felt(9.0, false).iter().find(|d| d.id == "muscular").unwrap().status, 1);
         assert_eq!(assess(&ratio_only).iter().find(|d| d.id == "load").unwrap().status, 0);
         // heavy legs: intensity replaced by endurance, key session to move later
         let r = ReadinessInputs { legs: Some(1.0), ..base.clone() };
