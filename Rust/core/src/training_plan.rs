@@ -1007,7 +1007,7 @@ pub struct ReadinessInputs {
 pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     let mut health = Dimension::new("health", "Santé");
     match r.early_warning.as_str() {
-        "alert" => health.flag(2, format!("signaux de maladie ({})", r.warning_signals.join(", "))),
+        "alert" => health.flag(2, format!("écarts physiologiques concomitants ({})", r.warning_signals.join(", "))),
         "watch" => health.flag(1, format!("deux signaux décalés ({})", r.warning_signals.join(", "))),
         _ => {}
     }

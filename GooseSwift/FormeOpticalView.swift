@@ -30,7 +30,7 @@ struct FormeOpticalView: View {
     let r = day.night["respiration"]
     let ppg = r["ppg"]
     let rest = day.day["respiration_rest"]
-    SectionTitle(title: "Respiration", subtitle: "Deux mesures indépendantes la nuit : variabilité cardiaque et onde de pouls")
+    SectionTitle(title: "Respiration", subtitle: "Deux estimations issues du bracelet · intervalles entre battements et modulation du pouls optique")
     HStack(spacing: 12) {
       MetricTile(label: "Nuit", value: FF.num(r["rpm"].d, 1), unit: "resp/min", note: r["rpm_iqr"].arr.count == 2 ? "écart habituel \(FF.num(r["rpm_iqr"][0].d, 1))–\(FF.num(r["rpm_iqr"][1].d, 1))" : nil)
       MetricTile(label: "Onde de pouls", value: FF.num(ppg["rpm"].d, 1), unit: "resp/min", note: agreement(r["ppg_minus_rsa_rpm"].d), noteColor: (r["ppg_minus_rsa_rpm"].d.map { abs($0) <= 1.5 } ?? false) ? Forme.posInk : Forme.muted)
@@ -131,7 +131,7 @@ struct FormeOpticalView: View {
 
   @ViewBuilder private func perfusion(_ day: FormeDay) -> some View {
     let p = day.night["perfusion"]["ppg"]
-    SectionTitle(title: "Perfusion de la nuit", subtitle: "Part pulsatile du signal optique : la peau du poignet se dilate en dormant, puis se resserre avant le réveil")
+    SectionTitle(title: "Perfusion de la nuit", subtitle: "Part pulsatile du signal au poignet · sensible au contact, au mouvement et au réglage optique")
     FrostCard(radius: 32, padding: 18, spacing: 8) {
       if p["available"].b == true {
         HStack(alignment: .firstTextBaseline) {

@@ -746,7 +746,8 @@ pub fn early_warning(days: &[DaySeries], fatigue_score: Option<f64>) -> Value {
     if let Some((d, zz)) = dev(t.rhr, col(|d| d.rhr), 1.5) { if d >= 3.0 && zz >= 1.5 { signals.push(json!({"signal": "resting_hr_up", "delta_bpm": round(d, 1)})); } }
     if let Some((d, zz)) = dev(t.ln_rmssd, col(|d| d.ln_rmssd), 0.08) { if zz <= -1.5 { signals.push(json!({"signal": "hrv_down", "delta_ln": round(d, 3)})); } }
     if let Some((d, zz)) = dev(t.resp, col(|d| d.resp), 0.4) { if d >= 1.0 && zz >= 1.5 { signals.push(json!({"signal": "respiration_up", "delta_rpm": round(d, 1)})); } }
-    if let Some((d, _)) = dev(t.spo2, col(|d| d.spo2), 0.5) { if d <= -2.0 { signals.push(json!({"signal": "spo2_down", "delta_pct": round(d, 1)})); } }
+    // The R18 byte is decoded but unvalidated. Retain the observation for review.
+    let optical_delta = dev(t.spo2, col(|d| d.spo2), 0.5).map(|(d, _)| round(d, 1));
     let names: Vec<&str> = signals.iter().filter_map(|s| s["signal"].as_str()).collect();
     let temp_rhr = names.contains(&"skin_temp_up") && names.contains(&"resting_hr_up");
     let level = if signals.len() >= 3 || temp_rhr { "alert" } else if signals.len() >= 2 { "watch" } else { "none" };
@@ -758,8 +759,9 @@ pub fn early_warning(days: &[DaySeries], fatigue_score: Option<f64>) -> Value {
     json!({
         "level": level,
         "signals": signals,
+        "experimental_spo2_delta_pct": optical_delta,
         "overreaching_suspected": suppressed && fatigue_score.is_some_and(|f| f >= 65.0),
-        "method": "last night vs previous nights: temp >= +0.5 C, RHR >= +3 bpm, ln RMSSD <= -1.5 SD, resp >= +1 rpm, SpO2 <= -2 %",
+        "method": "last night vs previous nights: temp >= +0.5 C, RHR >= +3 bpm, ln RMSSD <= -1.5 SD, resp >= +1 rpm",
     })
 }
 
