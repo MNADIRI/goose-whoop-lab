@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 pub const ALGORITHM_VERSION: &str = "weekly-1";
 const DAY: i64 = 86_400;
 /// a day counts for calories and steps only when the strap was worn most of it (today: so far)
-const MIN_COVERAGE_H: f64 = 12.0;
+pub(crate) const MIN_COVERAGE_H: f64 = 12.0;
 
 #[derive(Debug, Deserialize)]
 pub struct SummaryArgs {
@@ -148,10 +148,10 @@ fn week(days: &BTreeMap<String, &Value>, sess: &[Session], start: i64, end: i64,
                 }
             }
         }
-        strain.add(day["strain_pct"].as_f64());
+        if worn >= MIN_COVERAGE_H { strain.add(day["strain_pct"].as_f64()); }
         let n = &v["night"];
         if n["available"] == true {
-            sleep.add(n["asleep_min"].as_f64());
+            if n["sleep_duration_status"] != "INCOMPLETE_LOWER_BOUND" { sleep.add(n["asleep_min"].as_f64()); }
             hrv.add(n["hrv_night"]["rmssd_ms"].as_f64());
             rhr.add(n["resting_hr_bpm"].as_f64());
         }

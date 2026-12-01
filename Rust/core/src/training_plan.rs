@@ -1304,6 +1304,7 @@ fn annotate_week(week: &mut Value, mon: i64, today: i64, start_dn: i64, actuals:
 fn recent_load(days: &[Value], today: i64) -> Vec<f64> {
     let by_date: std::collections::BTreeMap<_, _> = days.iter().filter_map(|d| {
         let date = dn_of_key(d["date"].as_str()?)?;
+        if d["day"]["coverage_h"].as_f64()? < crate::weekly::MIN_COVERAGE_H { return None; }
         let load = d["day"]["edwards_trimp"].as_f64()?;
         (load.is_finite() && load >= 0.0).then_some((date, load))
     }).collect();
@@ -1387,7 +1388,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     // Adherence describes execution. Fitness observations require measured performance.
     let level_obs = obs;
     let (vdot, trace) = level_model(prior, &level_obs, today);
-    let run_obs = level_obs.iter().filter(|o| o.kind != "history").count();
+    let run_obs = level_obs.iter().filter(|o| o.kind == "run").count();
     let source: &str = if s.result.is_some() { "course + sorties" } else if run_obs >= 3 { "tes sorties" } else if prior.is_some() { "historique + sorties" } else { "calibration" };
     // provisional while fewer than 3 sessions carry the estimate
     let provisional = run_obs < 3 && s.result.is_none();
@@ -1421,7 +1422,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let p = paces_for(((week0 - plan_monday) / 7) as f64);
     let calibration = json!({
         "done": calibrated && !provisional, "provisional": provisional, "gps_runs": run_obs, "runs_needed": 3, "has_race": s.result.is_some(),
-        "how": "Chaque sortie enregistrée (GPS + pouls) met ton niveau à jour : relation allure–pouls, niveau de la séance, cibles tenues ou non. Il se précise dès 3 sorties.",
+        "how": "Chaque sortie enregistrée (GPS + pouls) met ton niveau à jour : relation allure–pouls et niveau estimé sur la séance. Il se précise dès 3 sorties.",
     });
 
     let ef: Vec<f64> = actuals.values().flat_map(|a| a.runs.iter()).filter_map(|r| {
@@ -1825,7 +1826,7 @@ mod tests {
 
     #[test]
     fn load_history_preserves_real_zero_and_stops_at_missing_dates() {
-        let row = |d, v| json!({"date": key_of(d), "day": {"edwards_trimp": v}});
+        let row = |d, v| json!({"date": key_of(d), "day": {"edwards_trimp": v, "coverage_h": 20}});
         let days = [row(3, Some(40)), row(5, None), row(6, Some(0)), row(7, Some(60))];
         assert_eq!(recent_load(&days, 8), vec![0.0, 60.0]);
         assert!(recent_load(&days, 5).is_empty());
@@ -1864,7 +1865,7 @@ mod tests {
     }
 
     fn days_from(start: &str, n: i64, score: f64, comps: Value, ew: &str) -> Vec<Value> {
-        (0..n).map(|k| json!({"date": key_of(dn_of_key(start).unwrap() + k), "night": {"resting_hr_bpm": 45.0, "asleep_min": 470.0}, "day": {"edwards_trimp": 80.0, "hr_max": 175.0},
+        (0..n).map(|k| json!({"date": key_of(dn_of_key(start).unwrap() + k), "night": {"resting_hr_bpm": 45.0, "asleep_min": 470.0}, "day": {"edwards_trimp": 80.0, "coverage_h": 20, "hr_max": 175.0},
             "indices": {"recovery": {"score": score, "band": "green", "components": comps}, "early_warning": {"level": ew, "signals": []}}})).collect()
     }
 
