@@ -52,7 +52,7 @@ pub fn load_gps(conn: &Connection, from: f64, to: f64) -> GooseResult<Vec<Gps>> 
         let vacc: Option<f64> = r.get(5)?;
         Ok(Gps { ts: r.get(0)?, lat: r.get(1)?, lon: r.get(2)?, alt: r.get::<_, Option<f64>>(3)?.filter(|_| vacc.is_some_and(|v| (0.0..=20.0).contains(&v))), hacc: r.get::<_, Option<f64>>(4)?.unwrap_or(99.0) })
     })?;
-    Ok(rows.filter_map(Result::ok).filter(|p| p.hacc <= 25.0).collect())
+    Ok(rows.filter_map(Result::ok).filter(|p| (0.0..=25.0).contains(&p.hacc)).collect())
 }
 
 struct Strap {
@@ -166,7 +166,7 @@ fn respiration(s: &Strap) -> (Option<f64>, usize) {
 
 pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> GooseResult<Value> {
     let mut strap = load_strap(conn, start - 120, end + 180)?;
-    let gps = load_gps(conn, start as f64 - 30.0, end as f64 + 30.0).unwrap_or_default();
+    let gps = load_gps(conn, start as f64, end as f64).unwrap_or_default();
     let dur = (end - start).max(1) as f64;
     let vmax = if ctx.running { 8.0 } else { 30.0 };
 
@@ -174,6 +174,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     let mut t: Vec<f64> = Vec::new();
     let mut d: Vec<f64> = Vec::new();
     let mut alt: Vec<Option<f64>> = Vec::new();
+    let mut covered_s = 0.0;
     let mut moving_s = 0.0;
     let mut moving_d = 0.0;
     for (i, p) in gps.iter().enumerate() {
@@ -182,7 +183,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
         let dt = p.ts - prev.ts;
         if dt <= 0.0 { continue; }
         let mut step = hav(prev, p);
-        if step / dt > vmax { step = 0.0; }
+        if dt >= 30.0 || step / dt > vmax { step = 0.0; } else { covered_s += dt; }
         if dt < 30.0 && step / dt >= if ctx.running { 0.8 } else { 0.5 } { moving_s += dt; moving_d += step; }
         t.push(p.ts);
         d.push(d.last().unwrap() + step);
@@ -304,7 +305,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     });
     // the GPS often starts after the session (auto detection backdates it): the uncovered part is
     // estimated from the strap's steps x the stride measured while the GPS was on
-    let coverage = if has_gps { ((t.last().unwrap() - t[0]) / dur).min(1.0) } else { 0.0 };
+    let coverage = if has_gps { (covered_s / dur).min(1.0) } else { 0.0 };
     let stride = match (moving_speed, cad_mean) { (Some(v), Some(c)) if c > 100.0 => Some(v / c), _ => None };
     let distance_est = if has_gps && coverage < 0.95 {
         let covered_steps: i64 = strap.steps.windows(2).filter(|w| (w[0].0 as f64) >= t[0] && (w[1].0 as f64) <= *t.last().unwrap()).map(|w| w[1].1 - w[0].1).filter(|v| *v > 0 && *v < 300).sum();
@@ -323,19 +324,20 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     let hr_mov = mean(&mov_hr);
     let ef = match (moving_speed, hr_mov) { (Some(v), Some(h)) if h > 0.0 => Some(v / h), _ => None };
     // decoupling: efficiency of the first vs the second half of the moving time
-    let decoupling = if has_gps && moving_s >= 1200.0 {
+    let decoupling = if has_gps && coverage >= 0.9 && moving_s / dur >= 0.9 && moving_s >= 1200.0 {
         let mid = t[0] + (t.last().unwrap() - t[0]) / 2.0;
         let half = |a: f64, b: f64| -> Option<f64> {
             let ia = t.iter().position(|x| *x >= a)?;
             let ib = t.iter().rposition(|x| *x <= b)?;
             let v = (d[ib] - d[ia]) / (t[ib] - t[ia]).max(1.0) * 60.0;
+            if strap.hr.range(a as i64..=b as i64).count() as f64 / (b - a).max(1.0) < 0.8 { return None; }
             let h = mean_hr(&strap, a as i64, b as i64)?;
             Some(v / h)
         };
         match (half(t[0], mid), half(mid, *t.last().unwrap())) { (Some(e1), Some(e2)) => Some(round(100.0 * (e1 - e2) / e1, 1)), _ => None }
     } else { None };
     let vdot_est = match (gap_speed.or(moving_speed), hr_mov) {
-        (Some(v), Some(h)) if moving_s >= 900.0 => {
+        (Some(v), Some(h)) if coverage >= 0.9 && mov_hr.len() * 5 >= gps.len() * 4 && moving_s >= 900.0 => {
             let frac = (h - ctx.rest) / reserve;
             (0.45..=0.95).contains(&frac).then(|| round(3.5 + (crate::training_plan::vo2_of_speed(v) - 3.5) / frac, 1))
         }
@@ -447,6 +449,11 @@ mod tests {
         assert!(m["hr"]["zones_min"][1].as_f64().unwrap() > 11.0);
         assert!(m["physio"]["ef"].as_f64().unwrap() > 1.2);
         assert!(m["best"]["1 km"].as_f64().unwrap() > 290.0);
+        c.execute("DELETE FROM sport_gps WHERE ts > 1180 AND ts < 1540", []).unwrap();
+        let gap = session_metrics(&c, 1000, 1720, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: true }).unwrap();
+        assert_eq!(gap["gps"]["coverage_pct"], 50.0);
+        assert!(gap["gps"]["distance_m"].as_f64().unwrap() < 1250.0);
+        assert!(gap["physio"]["vdot_est"].is_null());
     }
 
     #[test]

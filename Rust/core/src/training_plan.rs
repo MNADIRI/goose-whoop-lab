@@ -745,6 +745,7 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                 let prescribed = prescription.and_then(|p| serde_json::from_str::<Value>(&p.1).ok());
                 a.runs.push(json!({"prescription": prescribed, "planned_start": started,"id": id, "start": start, "minutes": round(minutes, 0), "moving_min": round(moving, 1), "distance_m": dist,
                                    "hr_mean": m["hr"]["moving_mean"].as_f64().or(sm["hr_mean"].as_f64()),
+                                   "gps_coverage_pct": m["gps"]["coverage_pct"], "gps_available": m["gps"]["available"],
                                    "pace_s_km": m["gps"]["pace_s_km"].as_f64().or(sm["gps"]["pace_s_per_km"].as_f64()), "gap_s_km": m["gps"]["gap_s_km"],
                                    "ef": m["physio"]["ef"], "decoupling_pct": m["physio"]["decoupling_pct"], "vdot_est": m["physio"]["vdot_est"],
                                    "cadence": m["cadence"]["mean_spm"], "elev_gain_m": m["gps"]["elev_gain_m"],
@@ -761,6 +762,7 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
 
 /// VDOT-equivalent of a run from its pace and heart-rate reserve fraction (Swain: %HRR ~ %VO2R).
 fn run_vdot(r: &Value, ph: &Physio) -> Option<f64> {
+    if r["gps_available"] == true { return r["vdot_est"].as_f64(); }
     // grade-adjusted, moving-time estimate from the session metrics first
     if let (Some(v), Some(m)) = (r["vdot_est"].as_f64(), r["moving_min"].as_f64()) {
         if m >= 15.0 { return Some(v) }

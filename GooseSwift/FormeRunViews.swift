@@ -338,7 +338,7 @@ struct PhysioCard: View {
     let p = m["physio"]
     var rows: [(String, String, String)] = []
     if running, let e = p["ef"].d { rows.append(("Efficacité cardiaque", "Mètres par minute pour un battement · monte quand tu progresses", FF.num(e, 2))) }
-    if let d = p["decoupling_pct"].d { rows.append(("Découplage cardiaque", d < 5 ? "Sous 5 % : endurance solide sur cette durée" : "Au-delà de 5 % : le cœur a dérivé, base aérobie à consolider", "\(FF.num(d, 1)) %")) }
+    if let d = p["decoupling_pct"].d { rows.append(("Découplage cardiaque", "Variation du rapport vitesse/pouls entre les deux moitiés · interprétable surtout à effort et terrain réguliers", "\(FF.num(d, 1)) %")) }
     if let v = p["vdot_est"].d { rows.append(("Niveau de la séance", "VDOT équivalent : allure ajustée ÷ part de ta réserve cardiaque", FF.num(v, 1))) }
     if let a = p["hrr60"].d { rows.append(("Récupération cardiaque", "Baisse du pouls 1 min · 2 min après l'arrêt", "−\(FF.num(a)) · −\(FF.num(p["hrr120"].d)) bpm")) }
     if let r = p["rmssd_recovery"].d { rows.append(("VFC de récupération", "RMSSD de la 2e à la 3e minute après l'effort", "\(FF.num(r)) ms")) }
