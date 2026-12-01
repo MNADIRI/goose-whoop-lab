@@ -3,7 +3,7 @@ import SwiftUI
 /// Level 3 · Indicators: health signals vs the last 30 nights, fatigue, VO₂max, circadian rhythm,
 /// training form, the strap and its data, and the technical pages (trends, methods, diagnostics).
 struct FormeIndicatorsView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @EnvironmentObject private var router: AppRouter
   @ObservedObject var labResults: WhoopLabResultsStore
   @ObservedObject private var bodyComp = BodyCompStore.shared
@@ -18,7 +18,7 @@ struct FormeIndicatorsView: View {
         signals(day).padding(.top, 24)
         HStack(spacing: 12) {
           MetricTile(label: "Fatigue", value: FF.num(day.fatigue), unit: "/100", note: day.fatigue.map { $0 < 40 ? "Basse · pas de surentraînement" : ($0 < 65 ? "Modérée" : "Élevée") } ?? day.fatiguePending, noteColor: (day.fatigue ?? 0) < 40 && day.fatigue != nil ? Forme.posInk : Forme.muted)
-          MetricTile(label: "VO₂max", value: day.vo2max.map { "≈ \(FF.num($0))" } ?? "—", unit: "ml/kg/min")
+          MetricTile(label: "VO₂max au repos", value: day.vo2max.map { "≈ \(FF.num($0))" } ?? "—", unit: "ml/kg/min", note: "Estimation (pouls) · niveau de course dans Sport")
         }
         .padding(.top, 12)
         circadian(day)
@@ -205,8 +205,7 @@ struct FormeIndicatorsView: View {
         link("Tendances", "Toutes tes nuits et journées", "chart.xyaxis.line", FormeRoute.trends)
         FormeDivider().padding(.horizontal, 12)
         link("Méthodes et sources", "Comment chaque valeur est calculée", "function", FormeRoute.methods)
-        FormeDivider().padding(.horizontal, 12)
-        Button { router.openMore(nil) } label: { linkLabel("Profil, bracelet et réglages", "Compte, appareil, export, développeur", "gearshape") }.buttonStyle(.plain)
+
       }
       .padding(.top, 12)
     }
@@ -252,6 +251,7 @@ struct FormeTrendsView: View {
     Metric(id: "rhr", title: "Pouls au repos", unit: "bpm", decimals: 0, color: Forme.strain) { $0["night"]["resting_hr_bpm"].d },
     Metric(id: "hrv", title: "Variabilité cardiaque (VFC)", unit: "ms", decimals: 0, color: Forme.green) { $0["night"]["hrv_night"]["rmssd_ms"].d },
     Metric(id: "resp", title: "Respiration", unit: "/min", decimals: 1, color: Forme.calmInk) { $0["night"]["respiration"]["rpm"].d },
+    Metric(id: "perfusion", title: "Perfusion de la nuit", unit: "%", decimals: 1, color: Forme.strainInk) { $0["night"]["perfusion"]["ppg"]["median_pct"].d },
     Metric(id: "skin", title: "Température cutanée", unit: "°C", decimals: 1, color: Forme.strainInk) { $0["night"]["skin_temp_c"].d },
     Metric(id: "recovery", title: "Récupération", unit: "%", decimals: 0, color: Forme.green) { $0["indices"]["recovery"]["score"].d },
     Metric(id: "strain", title: "Effort", unit: "%", decimals: 0, color: Forme.strain) { $0["day"]["strain_pct"].d ?? $0["day"]["strain_0_21"].d.map { $0 / 21 * 100 } },
@@ -323,7 +323,8 @@ struct FormeMethodsView: View {
       ("Température", "Médiane de la peau pendant le sommeil, écart aux nuits précédentes."),
     ]),
     ("Scores", [
-      ("Récupération", "Écarts (z) de tes mesures de la nuit (VFC, pouls au repos…) à ta référence personnelle, pondérés."),
+      ("Récupération", "Écarts (z) à ta référence personnelle, pondérés : VFC de la nuit 22 % et moyenne 7 nuits 13 % (Plews, Kiviniemi), pouls au repos 13 %, durée 12 % et qualité 8 % du sommeil, dette 7 nuits 5 %, charge des 48 h 12 % (Banister), respiration 4 %, température 3 %, récupération cardiaque 3 %, ressenti du matin 15 % (Saw 2016). Courbe logistique, 0 écart = 62. Plafonds : signes de maladie 33, deux signaux décalés 60, moins de 5 h de sommeil 50."),
+      ("Plan d'entraînement", "Niveau VDOT (Daniels) mis à jour après chaque sortie : relation allure–pouls des 6 dernières semaines, niveau de chaque séance (allure ajustée ÷ réserve cardiaque), cibles tenues ou non, courses saisies ; baisse sans entraînement. FC seuil déduite de tes efforts de 20 min. Périodisation à rebours du jour J (fondation, développement, spécifique, affûtage), ~80 % en endurance, +7 %/semaine au plus, 1 semaine allégée sur 4. Chaque matin, 6 dimensions (santé, système nerveux, sommeil, muscles, charge, énergie) décident : intensité baissée d'un cran si la VFC sort de sa zone, volume réduit selon le sommeil, les muscles et la charge, séance clé reportée à 48 h d'une autre si un signal est rouge, repos en cas de maladie."),
       ("Signaux de santé", "Chaque signal comparé à tes 30 dernières nuits ; deux signaux décalés déclenchent une alerte."),
       ("Fatigue et forme", "Modèle de Banister : charge 7 j (fatigue) contre 42 j (forme de fond), amorcées sur ta première semaine. L'équilibre n'est lu qu'après 28 jours."),
     ]),

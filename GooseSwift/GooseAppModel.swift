@@ -4,6 +4,11 @@ import UIKit
 
 @MainActor
 final class GooseAppModel: ObservableObject {
+  /// The app's single model, for views that only use its fixed members (ble, labResults, sport,
+  /// smartWake, recordUIAction…). Observing the model through @EnvironmentObject re-rendered them
+  /// on every change of its 47 published debug counters — about once a second (21 Nov profile:
+  /// the Today screen recomputed and laid out continuously, half of a CPU core).
+  static private(set) var current: GooseAppModel!
   @Published var onboardingComplete = false
   @Published var rustStatus = "Rust bridge not checked"
   @Published var helloSummary = "Client hello not prepared"
@@ -315,8 +320,10 @@ final class GooseAppModel: ObservableObject {
   init(startBLE: Bool = true) {
     ble = GooseBLEClient(startCentral: startBLE)
     smartWake.attach(ble: ble)
-    sport.attach(ble: ble, smartWake: smartWake, export: whoopLabExport)
+    sport.attach(ble: ble, smartWake: smartWake, export: whoopLabExport, tracker: activityLocationTracker)
     healthWidget.attach(labResults: labResults, smartWake: smartWake, sport: sport, ble: ble)
+    labResults.log = { [weak ble] in ble?.record(source: "whoop_lab", title: "analysis", body: $0) }
+    AppSigning.logExpiry(ble)
     WeeklySummaryStore.shared.attach(labResults: labResults)
     NightOpticsController.shared.attach(ble: ble)
     DatabaseMaintenance.shared.attach(ble: ble, sport: sport, smartWake: smartWake)
@@ -335,6 +342,7 @@ final class GooseAppModel: ObservableObject {
       deviceSignalPointInterval: Self.deviceSignalPointInterval,
       maxQueuedSamples: Self.whoopDataSignalPipelineMaxSamples
     )
+    if GooseAppModel.current == nil { GooseAppModel.current = self }
     let heartRateSamplePipeline = self.heartRateSamplePipeline
     heartRateSamplePipeline.onHeartRateTimelineSnapshot = { [weak self] snapshot in
       Task { @MainActor in

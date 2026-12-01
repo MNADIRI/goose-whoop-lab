@@ -100,3 +100,46 @@ The packet-derived inputs refresh (19 bridge requests) logs its time and the mem
 
 The first sync after a launch still writes ~10-15 MB (catch-up work run once per launch); later
 background syncs ~0.2 MB.
+
+## Bluetooth switched off (21 Nov)
+
+iOS reports no disconnect when Bluetooth is turned off: the old peripheral handle stayed set and
+the `poweredOn` handler only reconnected when it was nil. Bluetooth was off 13:25-13:44, nothing
+reconnected until the app was reopened at 17:11 (3 h 45 of history then came in one burst). The
+handler now reconnects whenever the strap is not connected, with a sync once ready.
+
+## Synchro différée : bracelet à plat, app fermée ou expirée (1er déc.)
+
+**Ce qui s'est passé du 29 nov. au 1er déc.** La signature gratuite de l'app a expiré le 29 nov. : iOS a refusé de la
+rouvrir pendant 39 h. Le bracelet a tout gardé :
+- il garde environ **3 semaines** d'historique (131 072 pages, environ 250 pages par heure) ;
+- après la réinstallation, une seule synchro a ramené 146 234 paquets (9 679 pages) en 17 min, en arrière-plan.
+
+Les écrans sont pourtant restés sur le 29 jusqu'à l'ouverture de l'app : l'analyse ne tournait qu'au premier plan.
+
+**Corrections**
+- **Rattrapage visible.** `GET_DATA_RANGE` donne le retard en pages (environ 15 paquets par page). À partir d'une heure
+  de retard, l'en-tête affiche « Rattrapage N % » au lieu de « Synchro… » (`historicalBacklogPackets`).
+- **Écritures groupées.** Pendant un rattrapage, la file d'écriture passe à des lots de 1 024 lignes, attend jusqu'à 2 s
+  qu'ils se remplissent et accepte 8 192 lignes en attente. Le 1er déc., des lots de 128 lignes environ chaque seconde
+  avaient écrit 1,07 Go en 4 min (rapport iOS `diskwrites_resource`).
+- **Analyse en arrière-plan.** Si un rattrapage d'au moins une heure finit app fermée, une tâche de fond
+  (`com.marwannadiri.goose.analysis`, sans limite de CPU) relance l'analyse avant la prochaine ouverture.
+- **Analyse protégée.** Une analyse lancée au premier plan demande un délai d'arrière-plan si on quitte l'app ; un échec
+  se relance seul une minute plus tard.
+- **Message à l'écran.** L'écran Aujourd'hui affiche « Mise à jour de tes données depuis le … » pendant une analyse qui
+  rattrape plus de 2 h.
+- **Journal.** `whoop_lab analysis` (durée, jours, date des dernières données) et `app.signing` (expiration) sont écrits
+  dans le journal.
+
+## Signature de 7 jours (compte Apple gratuit)
+
+- **Avertissement.** L'app lit l'expiration de son profil (`embedded.mobileprovision`). L'écran Aujourd'hui prévient
+  3 jours avant.
+- **Renouvellement depuis le Mac.** `Scripts/renew-ios-app.sh` recompile et réinstalle par-dessus l'app, sans toucher aux
+  données, quand il reste moins de 3 jours et que l'iPhone est joignable. Renouveler avant l'expiration évite de devoir
+  ré-approuver le développeur sur l'iPhone. Le lancer toutes les 3 h avec `Scripts/com.marwannadiri.goose.renew.plist`
+  (launchd).
+- **Limites.** Il faut le Mac allumé, l'iPhone joignable et Xcode connecté à l'identifiant Apple (il s'est déconnecté
+  deux fois). Seul le programme développeur payant (profils d'un an, ou TestFlight avec builds de 90 jours) supprime la
+  contrainte.

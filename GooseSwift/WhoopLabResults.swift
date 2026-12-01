@@ -1,6 +1,8 @@
+import BackgroundTasks
 import Charts
 import Foundation
 import SwiftUI
+import UIKit
 
 // whoop-lab: single source of every physiological value the app shows.
 //
@@ -221,6 +223,16 @@ final class WhoopLabResultsStore: ObservableObject {
   @Published private(set) var status = "Analyse en attente"
   @Published private(set) var isRunning = false
   private var lastRunAt: Date?
+  private var retryScheduled = false
+  private var waiters: [() -> Void] = []
+  /// diagnostic log (set by the app model): duration, days, failures
+  var log: ((String) -> Void)?
+  static let backgroundTaskID = "com.marwannadiri.goose.analysis"
+
+  /// Last second of strap data the shown analysis covers.
+  var dataThrough: Date? { (raw["device"] as? [String: Any])?["last"].flatMap { ($0 as? NSNumber)?.doubleValue }.map(Date.init(timeIntervalSince1970:)) }
+  /// The analysis is catching up hours of new strap data: the screens say so instead of looking frozen.
+  var isCatchingUp: Bool { isRunning && (dataThrough.map { Date().timeIntervalSince($0) > 2 * 3600 } ?? true) }
   private let queue = DispatchQueue(label: "whoop-lab.analysis", qos: .utility)
 
   /// The last analysis, kept on disk so the screens open on it instantly (no "analysis running"
@@ -240,8 +252,9 @@ final class WhoopLabResultsStore: ObservableObject {
     self.status = "Dernière analyse"
   }
 
-  /// `force` bypasses the 20 s spacing (pull-to-refresh, end of a history sync).
-  func refresh(force: Bool = false) {
+  /// `force` bypasses the 20 s spacing (pull-to-refresh, end of a history sync). `done` runs once
+  /// this analysis (or the one already running) has finished.
+  func refresh(force: Bool = false, done: (() -> Void)? = nil) {
     #if targetEnvironment(simulator)
     // simulator only: Documents/forme_preview.json (a real analysis copied in) drives the screens
     if let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
@@ -255,26 +268,90 @@ final class WhoopLabResultsStore: ObservableObject {
       return
     }
     #endif
+    if let done { waiters.append(done) }
     guard !isRunning else { return }
-    if !force, let lastRunAt, Date().timeIntervalSince(lastRunAt) < 20 { return }
+    if !force, let lastRunAt, Date().timeIntervalSince(lastRunAt) < 20 { return finish() }
     isRunning = true
     let args = Self.arguments()
+    let started = Date()
+    // leaving the app mid-analysis (often right after a long catch-up) must not suspend it halfway
+    var bg = UIBackgroundTaskIdentifier.invalid
+    bg = UIApplication.shared.beginBackgroundTask(withName: "whoop-lab.analysis") {
+      UIApplication.shared.endBackgroundTask(bg)
+      bg = .invalid
+    }
     queue.async { [weak self] in
       let outcome = Self.run(args: args)
       Task { @MainActor in
+        defer { if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) } }
         guard let self else { return }
         self.isRunning = false
         self.lastRunAt = Date()
+        let seconds = String(format: "%.1f s", Date().timeIntervalSince(started))
+        defer { self.finish() }
         switch outcome {
         case .success(let (results, raw)):
-          self.results = results
-          self.raw = raw
+          // unchanged analysis (most refreshes): nothing is republished, so the screens built on
+          // it are not rebuilt
+          if !(raw as NSDictionary).isEqual(to: self.raw) {
+            self.results = results
+            self.raw = raw
+          }
           self.status = "Analysé \(Date().formatted(date: .omitted, time: .shortened))"
+          let through = self.dataThrough.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "?"
+          self.log?("analyze ok \(seconds) days=\(results.days.count) through=\(through)")
         case .failure(let error):
           self.status = "Analyse impossible : \(error.localizedDescription)"
+          self.log?("analyze failed \(seconds) \(error)")
+          self.retrySoon()
         }
       }
     }
+  }
+
+  private func finish() {
+    let w = waiters
+    waiters.removeAll()
+    w.forEach { $0() }
+  }
+
+  /// A failed analysis (interrupted, database busy during a catch-up) retries silently a minute later.
+  private func retrySoon() {
+    guard !retryScheduled else { return }
+    retryScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+      guard let self else { return }
+      self.retryScheduled = false
+      if UIApplication.shared.applicationState != .background { self.refresh(force: true) }
+      else { Self.scheduleBackgroundAnalysis() }
+    }
+  }
+
+  // MARK: background analysis after a long catch-up
+
+  /// Registered before the app finishes launching (GooseSwiftApp.init).
+  nonisolated static func registerBackgroundTask() {
+    BGTaskScheduler.shared.register(forTaskWithIdentifier: backgroundTaskID, using: nil) { task in
+      guard let task = task as? BGProcessingTask else { return }
+      Task { @MainActor in
+        var expired = false
+        task.expirationHandler = { expired = true }
+        guard let store = GooseAppModel.current?.labResults else { return task.setTaskCompleted(success: false) }
+        store.log?("background analysis started")
+        store.refresh(force: true) { task.setTaskCompleted(success: !expired) }
+      }
+    }
+  }
+
+  /// Asks iOS to run the analysis soon in the background (no CPU limit there, unlike an app that
+  /// stays awake for Bluetooth): a strap flat or an app that could not run for a day leaves hours of
+  /// history that would otherwise be analysed only when the app is next opened.
+  static func scheduleBackgroundAnalysis() {
+    let request = BGProcessingTaskRequest(identifier: backgroundTaskID)
+    request.requiresExternalPower = false
+    request.requiresNetworkConnectivity = false
+    request.earliestBeginDate = Date().addingTimeInterval(60)
+    try? BGTaskScheduler.shared.submit(request)
   }
 
   private static func arguments() -> [String: Any] {

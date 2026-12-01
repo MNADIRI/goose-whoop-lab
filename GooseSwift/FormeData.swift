@@ -107,7 +107,18 @@ struct FormeDay {
     case .calibrating: return "Calibration"
     }
   }
+  /// What moved the score, in words (recovery v3 drivers). Describes the state only: what to do
+  /// with it is the session banner's job (one decision on the screen, not two).
   var recoverySentence: String {
+    let drivers = indices["recovery"]["drivers"].arr
+    let down = drivers.filter { $0["effect"].s == "down" }.compactMap { $0["label"].s }
+    let up = drivers.filter { $0["effect"].s == "up" }.compactMap { $0["label"].s }
+    if recoveryZone != .calibrating, !drivers.isEmpty {
+      var parts: [String] = []
+      if !down.isEmpty { parts.append("En baisse : \(down.joined(separator: ", ")).") }
+      if !up.isEmpty { parts.append("En soutien : \(up.joined(separator: ", ")).") }
+      return parts.joined(separator: " ")
+    }
     switch recoveryZone {
     case .optimal: return "Tu es bien récupéré. Une bonne journée pour pousser."
     case .moderate: return "Récupération correcte : un effort modéré te conviendra."
@@ -136,7 +147,9 @@ struct FormeDay {
   var spo2Min: Double? { night["spo2"]["min_window_pct"].d }
   var skinDelta: Double? { night["skin_temp_delta_c"].d }
   var skin: Double? { night["skin_temp_c"].d }
-  var perfusionPct: Double? { night["perfusion"]["vs_previous_nights_pct"].d }
+  /// perfusion index of the PPG bursts vs the previous nights (the R18 amplitude follows the heart rate)
+  var perfusionPct: Double? { night["perfusion"]["ppg"]["vs_previous_nights_pct"].d }
+  var perfusionIndex: Double? { night["perfusion"]["ppg"]["median_pct"].d }
   var hrSurgesPerH: Double? { night["respiratory_disturbance"]["hr_surges_per_h"].d }
   var postureChangesPerH: Double? { night["movement"]["posture_changes_per_h"].d }
   var regularity: Double? { root["circadian"]["sleep_regularity_index"].d }

@@ -177,4 +177,27 @@ extension GooseBLEClient {
   static func uint32LEBytes(_ v: UInt32) -> [UInt8] {
     [UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8(v >> 24)]
   }
+
+  // MARK: catch-up after a long gap (strap flat, app closed or unavailable)
+
+  /// About 15 history packets per strap page (146 234 packets for 9 679 pages on 1 Dec).
+  static let packetsPerHistoryPage = 15
+  /// one hour of history: below that a sync is routine
+  static let catchUpThresholdPackets = 3_600
+
+  /// GET_DATA_RANGE words [?, read, newest, acked, tag, end]: pages between the acknowledged one and
+  /// the newest, wrapping at `end`.
+  func noteHistoricalBacklog(_ w: [UInt32]) {
+    guard w.count >= 6, w[5] > 0 else { return }
+    let (newest, acked, end) = (Int(w[2]), Int(w[3]), Int(w[5]))
+    let pages = newest >= acked ? newest - acked : newest + end - acked
+    let packets = pages * Self.packetsPerHistoryPage
+    let catchUp = packets >= Self.catchUpThresholdPackets
+    historicalBacklogPackets = catchUp ? packets : 0
+    CaptureFrameWriteQueue.bulkMode = catchUp
+    if catchUp {
+      record(source: "ble.sync", title: "historical_sync.catch_up", body: "pages=\(pages) packets≈\(packets) hours≈\(packets / 3_700)")
+    }
+  }
 }
+

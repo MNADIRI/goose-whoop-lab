@@ -6,7 +6,7 @@ import SwiftUI
 /// former More tab) open from the profile button; the smart wake from the Sleep screen; sport
 /// sessions are the Effort screen's "Séances" (one list for detected and started activities).
 struct AppShellView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @EnvironmentObject private var router: AppRouter
   @StateObject private var healthStore = HealthDataStore()
   @State private var showStart = false
@@ -30,10 +30,10 @@ struct AppShellView: View {
         .toolbar(.hidden, for: .tabBar)
 
         NavigationStack(path: $router.effortPath) {
-          FormeEffortView(labResults: model.labResults, sport: model.sport, dayKey: nil, isRoot: true)
+          FormeSportView(labResults: model.labResults, sport: model.sport)
             .formeDestinations(healthStore: healthStore)
         }
-        .tag(GooseAppTab.effort)
+        .tag(GooseAppTab.sport)
         .toolbar(.hidden, for: .tabBar)
 
         NavigationStack(path: $router.healthPath) {
@@ -47,8 +47,19 @@ struct AppShellView: View {
       // content fades out under the floating bar
       EdgeVeil(edge: .bottom, extra: 44)
 
-      FormeTabBar(selection: tabSelection, sport: model.sport) {
-        if model.sport.state == "active" || model.sport.state == "ending" { showLive = true } else { showStart = true }
+      FormeTabBar(selection: tabSelection, sport: model.sport, planned: router.selectedTab == .sport ? router.plannedStart : nil) {
+        if model.sport.state == "active" || model.sport.state == "ending" {
+          showLive = true
+        } else if router.selectedTab == .sport, let p = router.plannedStart {
+          // today's session is on screen: start it at once (GPS for a run), straight to the live view
+          model.sport.startManual(p.kind)
+          if p.kind == .course { model.activityLocationTracker.start(reset: true) }
+          UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+          router.plannedStart = nil
+          showLive = true
+        } else {
+          showStart = true
+        }
       }
       .padding(.horizontal, 16)
       .padding(.bottom, 4)
@@ -84,11 +95,15 @@ struct AppShellView: View {
     .onAppear {
       healthStore.refreshPacketInputsIfNeeded()
       model.labResults.refresh()
+      TrainingHistoryImport.run { model.labResults.refresh(force: true) }
     }
     .onReceive(model.ble.$lastHistoricalSyncCompletedAt.compactMap { $0 }) { _ in
       healthStore.refreshPacketInputsAfterCapture()
       if UIApplication.shared.applicationState != .background {
         model.labResults.refresh(force: true)
+      } else if model.ble.historicalPacketCount >= GooseBLEClient.catchUpThresholdPackets {
+        // hours of history arrived while the app was in the background: analyse them before it is opened
+        WhoopLabResultsStore.scheduleBackgroundAnalysis()
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
@@ -115,7 +130,7 @@ struct AppShellView: View {
 enum GooseAppTab: String, CaseIterable, Identifiable {
   case today
   case sleep
-  case effort
+  case sport
   case indicators
 
   var id: String { rawValue }
@@ -124,7 +139,7 @@ enum GooseAppTab: String, CaseIterable, Identifiable {
     switch self {
     case .today: "Aujourd'hui"
     case .sleep: "Sommeil"
-    case .effort: "Effort"
+    case .sport: "Sport"
     case .indicators: "Indicateurs"
     }
   }
@@ -133,7 +148,7 @@ enum GooseAppTab: String, CaseIterable, Identifiable {
     switch self {
     case .today: "house"
     case .sleep: "moon"
-    case .effort: "bolt"
+    case .sport: "figure.run"
     case .indicators: "gauge.with.needle"
     }
   }
@@ -143,7 +158,10 @@ enum GooseAppTab: String, CaseIterable, Identifiable {
 struct FormeTabBar: View {
   @Binding var selection: GooseAppTab
   @ObservedObject var sport: SportController
+  /// set while today's session is on screen: the button becomes "Démarrer" and pulses
+  var planned: PlannedStart?
   let onStart: () -> Void
+  @State private var pulse = false
 
   private var running: Bool { sport.state == "active" || sport.state == "ending" }
 
@@ -182,26 +200,47 @@ struct FormeTabBar: View {
       .animation(.snappy(duration: 0.25), value: selection)
 
       Button(action: onStart) {
-        ZStack {
-          Circle().fill(Forme.strain)
-          if running {
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-              VStack(spacing: 0) {
-                Image(systemName: "waveform.path.ecg").font(.system(size: 15, weight: .bold))
-                Text(elapsed(at: ctx.date)).font(Forme.sans(11, .bold, relativeTo: .caption2)).monospacedDigit()
-              }
-            }
-          } else {
-            Image(systemName: "play.fill").font(.system(size: 21, weight: .bold)).offset(x: 1.5)
+        if let planned, !running {
+          // today's session on screen: a wider green "Démarrer" with a breathing halo
+          HStack(spacing: 8) {
+            Image(systemName: planned.kind == .course ? "figure.run" : "dumbbell.fill").font(.system(size: 17, weight: .bold))
+            Text("Démarrer").font(Forme.sans(15, .bold, relativeTo: .subheadline)).lineLimit(1)
           }
+          .foregroundStyle(.white)
+          .padding(.horizontal, 18)
+          .frame(height: 64)
+          .background(LinearGradient(colors: [Forme.hex(0x1f8a5c), Forme.hex(0x2fb37c)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+          .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+          .background(Capsule().stroke(Forme.hex(0x2fb37c).opacity(pulse ? 0 : 0.55), lineWidth: pulse ? 14 : 2).scaleEffect(pulse ? 1.12 : 1))
+          .shadow(color: Forme.hex(0x1f8a5c, 0.35), radius: 16, x: 0, y: 12)
+          .onAppear {
+            pulse = false
+            withAnimation(.easeOut(duration: 1.6).repeatForever(autoreverses: false)) { pulse = true }
+          }
+          .transition(.scale(scale: 0.8).combined(with: .opacity))
+        } else {
+          ZStack {
+            Circle().fill(Forme.strain)
+            if running {
+              TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                VStack(spacing: 0) {
+                  Image(systemName: "waveform.path.ecg").font(.system(size: 15, weight: .bold))
+                  Text(elapsed(at: ctx.date)).font(Forme.sans(11, .bold, relativeTo: .caption2)).monospacedDigit()
+                }
+              }
+            } else {
+              Image(systemName: "play.fill").font(.system(size: 21, weight: .bold)).offset(x: 1.5)
+            }
+          }
+          .foregroundStyle(.white)
+          .frame(width: 64, height: 64)
+          .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+          .shadow(color: Forme.hex(0xb8262d, 0.30), radius: 16, x: 0, y: 12)
         }
-        .foregroundStyle(.white)
-        .frame(width: 64, height: 64)
-        .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-        .shadow(color: Forme.hex(0xb8262d, 0.30), radius: 16, x: 0, y: 12)
       }
       .buttonStyle(.plain)
-      .accessibilityLabel(running ? "Séance en cours" : "Démarrer une activité")
+      .animation(.snappy(duration: 0.3), value: planned)
+      .accessibilityLabel(running ? "Séance en cours" : (planned.map { "Démarrer \($0.title)" } ?? "Démarrer une activité"))
     }
   }
 
@@ -228,7 +267,7 @@ enum FormeRoute: Hashable {
 }
 
 private struct FormeDestinations: ViewModifier {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @ObservedObject var healthStore: HealthDataStore
 
   func body(content: Content) -> some View {

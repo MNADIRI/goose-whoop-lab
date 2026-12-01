@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 struct HealthView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @ObservedObject var store: HealthDataStore
   @ObservedObject var labResults: WhoopLabResultsStore
 

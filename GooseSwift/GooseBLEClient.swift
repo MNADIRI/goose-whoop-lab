@@ -57,6 +57,9 @@ final class GooseBLEClient: NSObject, ObservableObject {
   @Published var isHistoricalSyncing = false
   @Published var historicalSyncStatus = "idle"
   @Published var historicalPacketCount = 0
+  /// packets this sync is expected to bring (strap pages behind x 15), 0 below one hour of history:
+  /// drives the catch-up progress and the larger write batches
+  @Published var historicalBacklogPackets = 0
   @Published var lastHistoricalSyncCompletedAt: Date?
   @Published var lastHistoricalRangeCommandStatus = "No GET_DATA_RANGE response"
   @Published var alarmCommandStatus = "No alarm command sent"

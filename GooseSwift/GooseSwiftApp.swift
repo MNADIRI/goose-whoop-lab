@@ -17,6 +17,7 @@ struct GooseSwiftApp: App {
     GooseTheme.configureAppearance()
     Forme.registerFonts()
     DatabaseMaintenance.register()
+    WhoopLabResultsStore.registerBackgroundTask()
   }
 
   var body: some Scene {

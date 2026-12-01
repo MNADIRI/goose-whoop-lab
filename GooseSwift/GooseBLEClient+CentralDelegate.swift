@@ -75,7 +75,14 @@ extension GooseBLEClient: CBCentralManagerDelegate {
       if !startupReconnectAttempted {
         startupReconnectAttempted = true
         attemptAutomaticReconnect(reason: "startup")
-      } else if activePeripheral == nil {
+      } else if activePeripheral?.state != .connected {
+        // iOS reports no disconnect when Bluetooth is switched off: the old handle stayed set and
+        // nothing reconnected when it came back (21 Nov 13:25-13:44 off, strap away until the app
+        // was reopened at 17:11, the afternoon synced in bulk). attemptAutomaticReconnect drops a
+        // stale handle itself.
+        autoReconnectInFlight = false
+        reconnectRetryCount = 0
+        pendingAutomaticHistoricalSyncReason = autoHistoricalSyncOnReady ? "bluetooth_on" : nil
         attemptAutomaticReconnect(reason: "bluetooth_on")
       }
     } else {
@@ -86,6 +93,7 @@ extension GooseBLEClient: CBCentralManagerDelegate {
       updateConnectionState("disconnected")
       updateReconnectState("waiting for bluetooth")
       connectedAt = nil
+      clientHelloSentForCurrentConnection = false
       connectWatchdogWorkItem?.cancel()
       reconnectRetryWorkItem?.cancel()
     }

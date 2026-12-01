@@ -215,3 +215,25 @@ the condition for computing our own SpO₂ from the raw signal, and for knowing 
 - **Sampled:** green, ambient and infrared contact.
 - **Empty:** the red / infrared slots, as expected by day, since the strap only uses them for its night SpO₂.
 - **Conclusion:** ENABLE_OPTICAL_DATA + the record flag is the working combination.
+
+## VFC et perfusion tirées du PPG (nuit du 26 au 27 nov., `ppg.rs`)
+
+Deux métriques calculées sur les rafales R26 immobiles du sommeil, sans nouvelle commande au bracelet.
+
+**VFC par l'onde de pouls** (`night.hrv_ppg`) :
+- **Méthode :** points de montée maximale sur la reconstruction à 200 Hz, intervalles successifs à moins de 20 %,
+  rafales gardées si le pouls égale la FC du bracelet et si l'amplitude des battements varie de moins de 30 %.
+- **Correction :** RMSSD par rafale moins le décalage PPG − R-R de la nuit (médiane sur les rafales qui ont aussi des R-R,
+  au moins 4), sinon 6 ms.
+- **Mesure du 27 nov. :** 25 rafales nettes sur 28, appariées aux R-R des mêmes secondes : r = 0,90, écart médian
+  4,5 ms, décalage 6,1 ms. Médiane de la nuit 54,6 ms contre 50,4 ms pour la VFC R-R de la nuit entière.
+- **Usage :** la récupération prend cette VFC quand la nuit n'a pas assez de R-R (`night.hrv_source = "ppg"`).
+
+**Perfusion de la nuit** (`night.perfusion.ppg`) :
+- **Méthode :** (P95 − P5 du pouls filtré 0,5–4 Hz) / niveau optique moyen, par rafale nette du sommeil.
+- **Gain automatique :** l'indice reste continu quand le bracelet change de réglage (2384 → 2640 → 2912, niveau moyen
+  divisé par deux), donc les rafales et les nuits se comparent.
+- **Mesure du 27 nov. :** médiane 2,13 %, 1,84 % la première heure, 2,42 % au milieu de la nuit (+32 %), 1,59 % la
+  dernière heure (−34 %), maximum 3,9 % à 4 h 57.
+- **Amplitude R18 :** l'ancien indice (octets 108–109) suit la FC (r = 0,80 sur 5 min) bien plus que la perfusion des
+  rafales (r = 0,34) ; il reste dans `perfusion.optical_amplitude_median` mais n'est plus affiché.

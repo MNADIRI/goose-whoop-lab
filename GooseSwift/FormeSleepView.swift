@@ -200,7 +200,7 @@ struct FormeSleepView: View {
       MetricTile(label: "Respiration", value: FF.num(day.resp, 1), unit: "/min", note: day.respDelta.map { abs($0) < 1 ? "Dans ta plage" : "\(FF.signed($0, 1)) vs référence" } ?? "Fréquence médiane")
       MetricTile(label: "Température cutanée", value: day.skinDelta.map { FF.signed($0, 1) } ?? FF.num(day.skin, 1), unit: "°C", note: day.skinDelta == nil ? "Au poignet" : "Écart à ta référence")
       MetricTile(label: "SpO₂ (saturation en oxygène)", value: FF.num(day.spo2), unit: "%", note: day.spo2Min.map { "Minimum \(FF.num($0)) %" })
-      MetricTile(label: "Perfusion", value: day.perfusionPct.map { FF.signed($0) } ?? "—", unit: "%", note: "Amplitude du pouls vs nuits")
+      MetricTile(label: "Perfusion", value: day.perfusionPct.map { FF.signed($0) } ?? FF.num(day.perfusionIndex, 1), unit: "%", note: day.perfusionPct == nil ? "Pulsatilité de la peau" : "Pulsatilité vs nuits")
       MetricTile(label: "Accélérations du pouls", value: FF.num(day.hrSurgesPerH, 1), unit: "/h", note: "Par heure de sommeil")
       MetricTile(label: "Mouvements", value: FF.num(day.postureChangesPerH, 1), unit: "/h", note: "Changements de position")
     }

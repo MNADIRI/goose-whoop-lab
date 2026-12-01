@@ -517,6 +517,11 @@ pub struct DaySeries {
     pub trimp: f64,
     pub hrr60: Option<f64>,
     pub morning_ln_rmssd: Option<f64>,
+    /// composite sleep score of the night (0-100)
+    pub sleep_score: Option<f64>,
+    /// morning check-in, 1 (bad) .. 5 (great): general energy and how fresh the legs feel
+    pub energy: Option<f64>,
+    pub legs: Option<f64>,
 }
 
 /// Fatigue index 0-100 (high = fatigued), today = last element.
@@ -598,6 +603,127 @@ pub fn recovery_v2(days: &[DaySeries]) -> Value {
     }
     out["method"] = json!("z-scores vs personal baselines (HRV night + morning, RHR, respiration), sleep performance, HRR, Banister form; logistic, Z=0 -> 58");
     out
+}
+
+/// Integrated recovery ("readiness") 0-100 for today, the score that drives the training plan.
+///
+/// Each signal is a z-score against the person's own history (never population norms):
+///   autonomic   ln RMSSD tonight vs previous <= 30 nights (0.22) and its 7-night rolling mean vs
+///               the same baseline (0.13): day-to-day HRV is noisy, the rolling mean is what HRV-
+///               guided training acts on (Plews 2012/2013, Kiviniemi 2007, Javaloyes 2019);
+///               resting HR, inverted (0.13; Buchheit 2014)
+///   sleep       duration vs need (0.12) and sleep quality score (0.08) (Fullagar 2015, Mah 2011),
+///               7-night sleep debt (0.05; Van Dongen 2003, Belenky 2003)
+///   load        residual load of the last 48 h vs the personal daily mean, blended with the
+///               Banister balance once calibrated (0.12; Banister 1991, Busso 2003)
+///   other       respiration (0.04) and skin temperature (0.03) above baseline, heart-rate
+///               recovery after the latest effort (0.03; Lamberts 2011, Daanen 2012)
+///   subjective  morning energy + legs (0.15 when given; Saw 2016: self-report is at least as
+///               sensitive as objective markers; Hooper & Mackinnon 1995)
+/// Weighted mean of the available z (renormalised), logistic k = 1.6 with z = 0 -> 62.
+/// Caps (safety first): illness signals "alert" -> 33, "watch" -> 60; < 5 h of sleep -> 50;
+/// HRV <= -2 SD together with resting HR >= +1 SD -> 40.
+pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Value {
+    let n = days.len();
+    if n == 0 {
+        return Value::Null;
+    }
+    let today = &days[n - 1];
+    let hist = &days[n.saturating_sub(31)..n - 1];
+    let col = |f: fn(&DaySeries) -> Option<f64>| hist.iter().filter_map(f).collect::<Vec<_>>();
+    let base_hrv = col(|d| d.ln_rmssd);
+    let hrv = z(today.ln_rmssd, &base_hrv, 0.05);
+    // 7-night rolling mean (including tonight) vs the nights before that window
+    let roll: Vec<f64> = days[n.saturating_sub(7)..].iter().filter_map(|d| d.ln_rmssd).collect();
+    let before: Vec<f64> = days[n.saturating_sub(37)..n.saturating_sub(7)].iter().filter_map(|d| d.ln_rmssd).collect();
+    let trend_base = if before.len() >= 5 { before } else { base_hrv.clone() };
+    let hrv7 = if roll.len() >= 3 { z(mean(&roll), &trend_base, 0.05) } else { None };
+    let rhr = z(today.rhr, &col(|d| d.rhr), 1.5).map(|v| -v);
+    let resp = z(today.resp, &col(|d| d.resp), 0.4).map(|v| -v.max(0.0));
+    let skin = z(today.skin, &col(|d| d.skin), 0.2).map(|v| -(v - 0.5).max(0.0));
+    let perf = today.asleep_min.map(|a| ((a / today.need_min).min(1.1) - 0.90) / 0.10);
+    let quality = today.sleep_score.map(|s| (s - 75.0) / 12.0);
+    let last7 = &days[n.saturating_sub(7)..];
+    let debt_h: f64 = last7.iter().filter_map(|d| d.asleep_min.map(|a| (d.need_min - a).max(0.0))).sum::<f64>() / 60.0;
+    let debt = last7.iter().filter(|d| d.asleep_min.is_some()).count().ge(&3).then(|| -(debt_h / 3.0 - 0.5));
+    // load of yesterday + half of the day before (today's own load comes after the morning score)
+    let trimps: Vec<f64> = days[..n - 1].iter().map(|d| d.trimp).collect();
+    let m = trimps.len();
+    let load48 = if m >= 1 { trimps[m - 1] + if m >= 2 { 0.5 * trimps[m - 2] } else { 0.0 } } else { 0.0 };
+    let daily_mean = mean(&trimps[m.saturating_sub(28)..]).unwrap_or(0.0);
+    let residual = (m >= 7 && daily_mean > 5.0).then(|| (-(load48 / (1.5 * daily_mean) - 1.0) / 0.5).clamp(-3.0, 3.0));
+    let b = banister(&days.iter().map(|d| d.trimp).collect::<Vec<_>>());
+    let (ctl, _, tsb) = b[b.len().saturating_sub(2)];
+    let form = (n >= BANISTER_CALIBRATION_DAYS && ctl > 1.0).then(|| (tsb / ctl / 0.3).clamp(-3.0, 3.0));
+    let load = match (residual, form) {
+        (Some(r), Some(f)) => Some(0.6 * r + 0.4 * f),
+        (r, f) => r.or(f),
+    };
+    let last = days.iter().enumerate().rev().take(7).find_map(|(i, d)| d.hrr60.map(|v| (i, v)));
+    let hrr = last.and_then(|(i, v)| z(Some(v), &days[..i].iter().filter_map(|d| d.hrr60).collect::<Vec<_>>(), 3.0));
+    let subjective = match (today.energy, today.legs) {
+        (Some(e), Some(l)) => Some(((e - 3.0) + (l - 3.0)) / 2.0 * 1.2),
+        (Some(x), None) | (None, Some(x)) => Some((x - 3.0) * 1.2),
+        _ => None,
+    };
+    let parts: [(&str, f64, Option<f64>); 11] = [
+        ("hrv_night", 0.22, hrv), ("hrv_7d", 0.13, hrv7), ("resting_hr", 0.13, rhr),
+        ("sleep_duration", 0.12, perf), ("sleep_quality", 0.08, quality), ("sleep_debt", 0.05, debt),
+        ("residual_load", 0.12, load), ("respiration", 0.04, resp), ("skin_temp", 0.03, skin),
+        ("hr_recovery", 0.03, hrr), ("subjective", 0.15, subjective),
+    ];
+    let wsum: f64 = parts.iter().filter(|p| p.2.is_some()).map(|p| p.1).sum();
+    let total: f64 = parts.iter().map(|p| p.1).sum();
+    if hrv.is_none() || wsum < 0.3 {
+        return json!({"score": null, "reason": format!("Référence VFC en cours ({}/3 nuits)", base_hrv.len().min(3)), "method": "recovery-v3"});
+    }
+    let zc: f64 = parts.iter().filter_map(|p| p.2.map(|v| p.1 * v.clamp(-3.0, 3.0))).sum::<f64>() / wsum;
+    let mut score = logistic(zc + 0.3, 1.6);
+    let mut caps: Vec<Value> = Vec::new();
+    let mut cap = |limit: f64, why: &str, score: &mut f64| {
+        if *score > limit {
+            *score = limit;
+            caps.push(json!({"cap": limit, "reason": why}));
+        }
+    };
+    match early_warning_level {
+        Some("alert") => cap(33.0, "signaux de maladie (température, pouls, VFC)", &mut score),
+        Some("watch") => cap(60.0, "deux signaux de santé décalés", &mut score),
+        _ => {}
+    }
+    if today.asleep_min.is_some_and(|a| a < 300.0) {
+        cap(50.0, "moins de 5 h de sommeil", &mut score);
+    }
+    if hrv.is_some_and(|v| v <= -2.0) && rhr.is_some_and(|v| v <= -1.0) {
+        cap(40.0, "VFC effondrée et pouls élevé", &mut score);
+    }
+    let score = score.round();
+    let comp: serde_json::Map<String, Value> = parts.iter().map(|(name, w, v)| {
+        (name.to_string(), json!({"weight": w, "z": v.map(|x| round(x, 2)), "contribution": v.map(|x| round(w / wsum * x.clamp(-3.0, 3.0), 3))}))
+    }).collect();
+    // the three signals that move the score most, as plain words
+    let label = |k: &str| match k {
+        "hrv_night" => "VFC de la nuit", "hrv_7d" => "VFC sur 7 nuits", "resting_hr" => "pouls au repos",
+        "sleep_duration" => "durée de sommeil", "sleep_quality" => "qualité du sommeil", "sleep_debt" => "dette de sommeil",
+        "residual_load" => "charge des 48 dernières heures", "respiration" => "respiration", "skin_temp" => "température",
+        "hr_recovery" => "récupération cardiaque", _ => "ressenti du matin",
+    };
+    let mut ranked: Vec<(&str, f64)> = parts.iter().filter_map(|p| p.2.map(|v| (p.0, p.1 / wsum * v.clamp(-3.0, 3.0)))).collect();
+    ranked.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    let drivers: Vec<Value> = ranked.iter().filter(|r| r.1.abs() >= 0.03).take(3).map(|(k, c)| json!({"id": k, "label": label(k), "effect": if *c > 0.0 { "up" } else { "down" }, "contribution": round(*c, 3)})).collect();
+    json!({
+        "score": score,
+        "composite_z": round(zc, 2),
+        "band": if score >= 67.0 { "green" } else if score >= 34.0 { "yellow" } else { "red" },
+        "components": comp,
+        "drivers": drivers,
+        "caps": caps,
+        "confidence": round(wsum / total, 2),
+        "subjective_given": subjective.is_some(),
+        "sleep_debt_7d_h": round(debt_h, 1),
+        "load_48h": round(load48, 1),
+        "method": "recovery-v3: z vs personal baselines (HRV night + 7-night mean, RHR, sleep, debt, residual load, resp, skin, HRR, check-in); logistic k=1.6, z=0 -> 62; safety caps",
+    })
 }
 
 /// Early warning of illness or overreaching from the last night vs the previous <= 30 nights
@@ -745,4 +871,34 @@ mod tests {
         // Constant load: perfectly balanced.
         assert!(banister(&[50.0; 10]).iter().all(|&(_, _, t)| t.abs() < 1e-9));
     }
+
+    #[test]
+    fn recovery_v3_is_personal_capped_and_uses_the_check_in() {
+        let base = |i: usize| DaySeries { ln_rmssd: Some(3.9 + 0.03 * ((i % 4) as f64)), rhr: Some(45.0 + (i % 3) as f64 * 0.5), resp: Some(15.5), skin: Some(33.5),
+            asleep_min: Some(460.0), need_min: 480.0, trimp: 80.0, sleep_score: Some(80.0), ..Default::default() };
+        let mut days: Vec<DaySeries> = (0..25).map(base).collect();
+        let normal = recovery_v3(&days, Some("none"));
+        let s0 = normal["score"].as_f64().unwrap();
+        assert!((50.0..=75.0).contains(&s0), "{normal}");
+        // good check-in lifts it, heavy legs lower it
+        days.last_mut().unwrap().energy = Some(5.0);
+        days.last_mut().unwrap().legs = Some(5.0);
+        assert!(recovery_v3(&days, None)["score"].as_f64().unwrap() > s0 + 5.0);
+        days.last_mut().unwrap().legs = Some(1.0);
+        days.last_mut().unwrap().energy = Some(1.0);
+        assert!(recovery_v3(&days, None)["score"].as_f64().unwrap() < s0 - 5.0);
+        // illness signals cap the score whatever the HRV says
+        days.last_mut().unwrap().energy = None;
+        days.last_mut().unwrap().legs = None;
+        days.last_mut().unwrap().ln_rmssd = Some(4.3);
+        let r = recovery_v3(&days, Some("alert"));
+        assert_eq!(r["score"], 33.0, "{r}");
+        assert_eq!(r["caps"][0]["cap"], 33.0);
+        // under 5 h of sleep: at most 50
+        days.last_mut().unwrap().asleep_min = Some(280.0);
+        assert!(recovery_v3(&days, None)["score"].as_f64().unwrap() <= 50.0);
+        // no history: no score
+        assert!(recovery_v3(&days[..2], None)["score"].is_null());
+    }
+
 }

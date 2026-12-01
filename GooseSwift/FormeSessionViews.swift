@@ -19,13 +19,26 @@ struct FormeSessionView: View {
       DetailHeader(title: "Séance", chip: session.map { FF.day($0.start, "EEE d").capitalized })
       if let s = session {
         let kind = SportKind.of(s.type)
+        let m = s.metrics
         hero(s, kind).padding(.top, 24)
-        pulse(s, kind)
+        if kind == .course {
+          runSections(s, m)
+        } else {
+          pulse(s, kind)
+        }
         if kind == .musculation { exercises(s) }
         if kind == .tennis { tennis(s) }
         if kind == .sauna { sauna(s) }
-        if kind != .musculation { zones(s) }
-        if kind == .course { running(s) }
+        if m["hr"]["zones_min"].arr.count == 5 {
+          SectionTitle(title: "Zones cardiaques", subtitle: "D'après ta FC seuil (\(FF.num(m["hr"]["lthr"].d)) bpm), comme le plan")
+          ZonesCard(hr: m["hr"]).padding(.top, 12)
+        } else if kind != .musculation {
+          zones(s)
+        }
+        if m["physio"].exists, kind != .sauna {
+          SectionTitle(title: "Physiologie", subtitle: "Ce que la séance dit de ton cœur et de ta récupération")
+          PhysioCard(m: m, running: kind == .course).padding(.top, 12)
+        }
         // a session you started yourself has a known type: no "detection" to confirm
         if !s.source.contains("manual") { detection(s, kind) }
         TechDetails(subtitle: "Modèle, capteurs et comptage", rows: tech(s)).padding(.top, 32)
@@ -91,6 +104,9 @@ struct FormeSessionView: View {
           .accessibilityLabel("Durée \(FF.dur(s.durationMin))")
         Text("\(FF.clock(s.start)) – \(FF.clock(s.end))\(st.map { " · effort \(FF.num($0)) %" } ?? "")")
           .font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.hex(0x1c2426)).padding(.top, 12)
+      } else if kind == .course, let km = runKm(s) {
+        DotNumber(value: FF.num(km, 2), size: 76, unit: "km", unitSize: 26).padding(.top, 20)
+        Text("\(FF.clock(s.start)) – \(FF.clock(s.end)) · \(FF.dur(s.durationMin))").font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.hex(0x1c2426)).padding(.top, 12)
       } else {
         DotNumber(value: st.map { FF.num($0) }, size: 80, unit: st == nil ? nil : "%", unitSize: 26).padding(.top, 20)
         Text("\(FF.clock(s.start)) – \(FF.clock(s.end)) · \(FF.dur(s.durationMin))").font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.hex(0x1c2426)).padding(.top, 12)
@@ -100,9 +116,10 @@ struct FormeSessionView: View {
         HStack(spacing: 8) {
           switch kind {
           case .course:
-            MiniStat(label: "Distance", value: s.gpsDistanceM.map { FF.num($0 / 1000, 1) } ?? "—", unit: "km", labelColor: Forme.onBright2)
-            MiniStat(label: "Allure", value: pace(s.gpsPaceSPerKm), unit: "/km", labelColor: Forme.onBright2)
-            MiniStat(label: "Dénivelé", value: s.gpsGainM.map { "+\(FF.num($0))" } ?? "—", unit: "m", labelColor: Forme.onBright2)
+            let g = s.metrics["gps"]
+            MiniStat(label: "Allure", value: pace(g["pace_s_km"].d ?? s.gpsPaceSPerKm), unit: "/km", labelColor: Forme.onBright2)
+            MiniStat(label: "Pouls moyen", value: FF.num(s.metrics["hr"]["mean"].d ?? s.hrMean), unit: "bpm", labelColor: Forme.onBright2)
+            MiniStat(label: "Effort", value: FF.num(s.metrics["hr"]["effort_pct"].d ?? st), unit: "%", labelColor: Forme.onBright2)
           case .musculation:
             let g = s.exerciseGroups
             let sets = g.reduce(0) { $0 + $1.sets.count }
@@ -134,6 +151,12 @@ struct FormeSessionView: View {
     return t >= 60 ? ("\(t / 60):\(String(format: "%02d", t % 60))", "h") : ("\(t)", "min")
   }
 
+  /// Distance: GPS (plus the estimated start when the GPS came late), else the summary.
+  private func runKm(_ s: SportSession) -> Double? {
+    let g = s.metrics["gps"]
+    return (g["distance_est_m"].d ?? g["distance_m"].d ?? s.gpsDistanceM).map { $0 / 1000 }
+  }
+
   private func pace(_ v: Double?) -> String {
     guard let v, v.isFinite, v > 0 else { return "—" }
     return "\(Int(v) / 60)′\(String(format: "%02d", Int(v) % 60))″"
@@ -143,6 +166,43 @@ struct FormeSessionView: View {
     let sets = s.segments.filter { $0.kind == "set" && $0.labelStatus != "rejected" }.sorted { $0.start < $1.start }
     let r = zip(sets, sets.dropFirst()).map { $1.start.timeIntervalSince($0.end) }.sorted()
     return r.isEmpty ? nil : r[r.count / 2]
+  }
+
+  // MARK: run
+
+  /// How this run followed the planned session (training plan, recent weeks only).
+  private func execution(_ s: SportSession) -> J? {
+    let e = J(GooseAppModel.current.labResults.raw)["training"]["executions"][s.id]
+    return e.exists ? e : nil
+  }
+
+  @ViewBuilder private func runSections(_ s: SportSession, _ m: J) -> some View {
+    if m["route"].arr.count >= 4 {
+      SectionTitle(title: "Parcours", subtitle: "Couleur selon l'allure")
+      RunRouteCard(route: m["route"].arr).padding(.top, 12)
+    }
+    if let e = execution(s) {
+      SectionTitle(title: "Par rapport au plan", subtitle: "Bloc principal de la séance prévue ce jour-là")
+      ExecutionCard(e: e).padding(.top, 12)
+    }
+    if m["series"]["t"].arr.count >= 3 {
+      SectionTitle(title: "Courbes", subtitle: "Allure, pouls, altitude et cadence toutes les 15 s")
+      RunChartCard(series: m["series"]).padding(.top, 12)
+    } else {
+      pulse(s, .course)
+    }
+    if !m["splits"].arr.isEmpty {
+      SectionTitle(title: "Tours", subtitle: "Par kilomètre · le plus rapide en rouge")
+      RunSplitsCard(splits: m["splits"].arr).padding(.top, 12)
+    }
+    if !m["best"].dict.isEmpty {
+      SectionTitle(title: "Meilleurs passages", subtitle: "Dans cette séance")
+      BestEffortsRow(best: m["best"].dict).padding(.top, 12)
+    }
+    if m["gps"]["available"].b == true || m["cadence"]["mean_spm"].exists {
+      SectionTitle(title: "Chiffres", subtitle: "GPS du téléphone et capteurs du bracelet")
+      RunNumbersCard(m: m).padding(.top, 12)
+    }
   }
 
   // MARK: pulse
@@ -191,14 +251,6 @@ struct FormeSessionView: View {
       }
       .padding(.top, 12)
     }
-  }
-
-  @ViewBuilder private func running(_ s: SportSession) -> some View {
-    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-      MetricTile(label: "Cadence", value: FF.num(s.cadence), unit: "pas/min", note: "Médiane de la séance")
-      MetricTile(label: "Durée", value: FF.dur(s.durationMin), note: s.gpsDistanceM == nil ? "Sans GPS" : "GPS du téléphone")
-    }
-    .padding(.top, 12)
   }
 
   @ViewBuilder private func tennis(_ s: SportSession) -> some View {
@@ -412,7 +464,7 @@ struct HRChart: View {
 // MARK: - Start an activity
 
 /// The red button's sheet: one tap starts a sport session (the same engine as automatic detection,
-/// so it lands in Effort › Séances). Running also starts the phone's GPS.
+/// so it lands in Sport). Running also starts the phone's GPS.
 struct FormeStartSheet: View {
   @ObservedObject var sport: SportController
   @ObservedObject var tracker: ActivityLocationTracker
@@ -421,7 +473,7 @@ struct FormeStartSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("Démarrer une activité").font(Forme.sans(24, .regular, relativeTo: .title2)).foregroundStyle(Forme.ink)
-      Text("Enregistrée dans Effort › Séances, capteurs du bracelet à 100 Hz.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+      Text("Enregistrée dans Sport, capteurs du bracelet à 100 Hz.").font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted)
         .fixedSize(horizontal: false, vertical: true)
       LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
         ForEach(SportKind.allCases) { k in

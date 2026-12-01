@@ -27,7 +27,7 @@ use crate::optical::{bursts, Burst};
 use crate::whoop5_records::R26Record;
 use crate::GooseResult;
 
-pub const ALGORITHM_VERSION: &str = "ppg-3";
+pub const ALGORITHM_VERSION: &str = "ppg-4"; // 4: HRV and perfusion index from the still bursts
 pub(crate) const FS: f64 = 25.0;
 const UP: usize = 8;
 const FU: f64 = FS * UP as f64;
@@ -366,6 +366,204 @@ pub fn respiration(windows: &[R26Record], hr_at: &dyn Fn(i64) -> Option<f64>) ->
     })
 }
 
+// ------------------------------------------------------------------ HRV from the PPG
+
+/// PPG minus strap R-R RMSSD (ms) used until a night has `MIN_PAIRED` bursts with both. Measured on
+/// the night of 26-27 Nov 2026 (`real_ppg_hrv_and_perfusion`): the fiducial of a 200 Hz
+/// reconstruction still jitters by a few ms, which adds to the successive differences.
+pub const PPG_RMSSD_BIAS_MS: f64 = 6.0;
+const MIN_PAIRED: usize = 4;
+/// beats whose amplitude varies more than this (coefficient of variation) are not clean pulses
+const MAX_AMP_CV: f64 = 0.30;
+const MIN_IBI: usize = 20;
+
+fn rmssd(runs: &[Vec<f64>]) -> Option<(f64, usize)> {
+    let d: Vec<f64> = runs.iter().flat_map(|r| r.windows(2).map(|w| w[1] - w[0])).collect();
+    (d.len() >= 10).then(|| ((d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt(), d.len()))
+}
+
+/// Splits a series of intervals into runs where each one stays within 20 % of the previous one
+/// (an ectopic beat or a missed fiducial breaks the run instead of adding a huge difference).
+fn successive_runs(iv: &[f64], lo: f64, hi: f64) -> Vec<Vec<f64>> {
+    let mut runs: Vec<Vec<f64>> = vec![Vec::new()];
+    for &v in iv {
+        let ok = (lo..=hi).contains(&v);
+        let cur = runs.last_mut().unwrap();
+        if !ok || cur.last().is_some_and(|l| ((v - l) / l).abs() > 0.2) {
+            runs.push(Vec::new());
+        }
+        if ok {
+            runs.last_mut().unwrap().push(v);
+        }
+    }
+    runs.retain(|r| r.len() >= 2);
+    runs
+}
+
+/// Beat amplitude (foot to peak of the reconstructed pulse) of each fiducial.
+fn beat_amplitudes(bb: &BurstBeats) -> Vec<f64> {
+    let (pre, post) = ((0.3 * FU) as usize, (0.4 * FU) as usize);
+    bb.fid.iter().map(|&i| {
+        let foot = bb.z[i.saturating_sub(pre)..=i].iter().copied().fold(f64::INFINITY, f64::min);
+        let pk = bb.z[i..(i + post).min(bb.z.len())].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        pk - foot
+    }).collect()
+}
+
+/// One clean burst: RMSSD of its pulse intervals (ms), and of the strap R-R of the same seconds.
+#[derive(Debug, Clone)]
+pub struct BurstHrv {
+    pub start: i64,
+    pub ppg_rmssd: f64,
+    pub intervals: usize,
+    pub rr_rmssd: Option<f64>,
+    /// share of the burst seconds that carry strap R-R
+    pub rr_coverage: f64,
+}
+
+pub fn burst_hrv(b: &Burst, hr_at: &dyn Fn(i64) -> Option<f64>, rr_at: &dyn Fn(i64) -> Option<Vec<f64>>) -> Option<BurstHrv> {
+    let bb = burst_beats(b, hr_at)?;
+    let amps = beat_amplitudes(&bb);
+    let m = amps.iter().sum::<f64>() / amps.len() as f64;
+    if m <= 0.0 || std_sample(&amps)? / m > MAX_AMP_CV {
+        return None;
+    }
+    let period_ms = 60_000.0 / bb.hr;
+    let iv: Vec<f64> = bb.fid.windows(2).map(|p| (p[1] - p[0]) as f64 / FU * 1000.0).collect();
+    let runs = successive_runs(&iv, 0.7 * period_ms, 1.3 * period_ms);
+    let kept: usize = runs.iter().map(Vec::len).sum();
+    if kept < MIN_IBI || (kept as f64) < 0.8 * iv.len() as f64 {
+        return None;
+    }
+    let (ppg_rmssd, _) = rmssd(&runs)?;
+    // strap R-R: differences only inside runs of consecutive seconds that carry R-R
+    let mut rr_runs: Vec<Vec<f64>> = Vec::new();
+    let mut with_rr = 0;
+    let mut prev_had = false;
+    for w in &b.windows {
+        match rr_at(w.ts).filter(|v| !v.is_empty()) {
+            Some(v) => {
+                with_rr += 1;
+                if !prev_had {
+                    rr_runs.push(Vec::new());
+                }
+                rr_runs.last_mut().unwrap().extend(v);
+                prev_had = true;
+            }
+            None => prev_had = false,
+        }
+    }
+    let rr_runs: Vec<Vec<f64>> = rr_runs.iter().flat_map(|r| successive_runs(r, 300.0, 2000.0)).collect();
+    Some(BurstHrv {
+        start: bb.start,
+        ppg_rmssd,
+        intervals: kept,
+        rr_rmssd: rmssd(&rr_runs).map(|(v, _)| v),
+        rr_coverage: with_rr as f64 / b.windows.len() as f64,
+    })
+}
+
+/// Night HRV from the pulse intervals of the clean still bursts. Each burst is paired with the strap
+/// R-R of the same seconds; the night's own offset (PPG - R-R) corrects the bursts when at least
+/// `MIN_PAIRED` pairs exist, else `PPG_RMSSD_BIAS_MS`. Bursts with R-R on less than half their
+/// seconds are the ones the PPG fills in.
+pub fn ppg_hrv(windows: &[R26Record], hr_at: &dyn Fn(i64) -> Option<f64>, rr_at: &dyn Fn(i64) -> Option<Vec<f64>>) -> Value {
+    let bs = bursts(windows);
+    let per: Vec<BurstHrv> = bs.iter().filter_map(|b| burst_hrv(b, hr_at, rr_at)).collect();
+    let pairs: Vec<(f64, f64)> = per.iter().filter_map(|h| h.rr_rmssd.filter(|_| h.rr_coverage >= 0.5).map(|r| (h.ppg_rmssd, r))).collect();
+    let diffs: Vec<f64> = pairs.iter().map(|(p, r)| p - r).collect();
+    let (bias, source) = match median(&diffs) {
+        Some(d) if pairs.len() >= MIN_PAIRED => (d, "night"),
+        _ => (PPG_RMSSD_BIAS_MS, "default"),
+    };
+    let corrected = |h: &BurstHrv| (h.ppg_rmssd - bias).max(1.0);
+    let vals: Vec<f64> = per.iter().map(corrected).collect();
+    let (ps, rs): (Vec<f64>, Vec<f64>) = pairs.iter().copied().unzip();
+    let mae: Vec<f64> = pairs.iter().map(|(p, r)| (p - bias - r).abs()).collect();
+    let gaps = per.iter().filter(|h| h.rr_coverage < 0.5).count();
+    let night = (vals.len() >= 6).then(|| median(&vals)).flatten();
+    json!({
+        "available": night.is_some(),
+        "rmssd_ms": night.map(|v| round(v, 1)),
+        "ln_rmssd": night.map(|v| round(v.ln(), 3)),
+        "bursts_clean": per.len(),
+        "bursts_total": bs.len(),
+        "gap_bursts": gaps,
+        "bias_ms": round(bias, 1),
+        "bias_source": source,
+        "paired": {
+            "n": pairs.len(),
+            "r": pearson(&ps, &rs).map(|v| round(v, 3)),
+            "mae_ms": median(&mae).map(|v| round(v, 1)),
+        },
+        // [start, corrected PPG RMSSD, strap R-R RMSSD of the same seconds or null]
+        "series": per.iter().map(|h| json!([h.start, round(corrected(h), 1), h.rr_rmssd.filter(|_| h.rr_coverage >= 0.5).map(|v| round(v, 1))])).collect::<Vec<_>>(),
+        "method": "R26 still bursts (pulse rate = strap HR, amplitude CV < 0.3), 200 Hz fiducials, successive intervals within 20 %, RMSSD per burst minus the PPG - R-R offset, median of the night",
+    })
+}
+
+// ------------------------------------------------------------------ perfusion from the PPG
+
+/// Perfusion index of a clean burst (%): pulsatile range (5-95 % of the 0.5-4 Hz band) over the mean
+/// optical level. On 27 Nov it stayed continuous across the strap's gain changes (2384 -> 2640 ->
+/// 2912, mean level halved), so the ratio is compared across bursts and nights.
+fn burst_pi(bb: &BurstBeats) -> Option<f64> {
+    let dc = bb.raw.iter().sum::<f64>() / bb.raw.len() as f64;
+    if dc <= 1_000.0 {
+        return None; // offset-cancelled or near-dark level: the ratio is meaningless
+    }
+    let x: Vec<f64> = bb.raw.iter().map(|v| v - dc).collect();
+    let y = bandpass(&x, FS, 0.5, 4.0);
+    let edge = FS as usize;
+    if y.len() <= 4 * edge {
+        return None;
+    }
+    let y = &y[edge..y.len() - edge];
+    Some(100.0 * (percentile(y, 95.0) - percentile(y, 5.0)) / dc)
+}
+
+/// Night perfusion curve: one point per clean still burst of the sleep period, the median, the
+/// peak, the first and last hour vs the middle of the night (distal vasodilation in sleep, then
+/// vasoconstriction before waking), and the change vs the previous nights.
+pub fn perfusion(windows: &[R26Record], hr_at: &dyn Fn(i64) -> Option<f64>, onset: i64, wake: i64, previous_medians: &[f64]) -> Value {
+    let pts: Vec<(i64, f64)> = bursts(windows).iter()
+        .filter_map(|b| burst_beats(b, hr_at))
+        .filter_map(|bb| burst_pi(&bb).map(|pi| (bb.start, pi)))
+        .filter(|(t, _)| *t >= onset && *t <= wake)
+        .collect();
+    let vals: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    if vals.len() < 6 {
+        return json!({"available": false, "bursts": vals.len(), "reason": "fewer than 6 clean bursts"});
+    }
+    let med = median(&vals);
+    let sel = |a: i64, b: i64| median(&pts.iter().filter(|(t, _)| *t >= a && *t < b).map(|p| p.1).collect::<Vec<_>>());
+    let len = wake - onset;
+    let first = sel(onset, onset + 3600);
+    let last = sel(wake - 3600, wake + 1);
+    let mid = sel(onset + len / 4, wake - len / 4);
+    let rel = |a: Option<f64>, b: Option<f64>| match (a, b) { (Some(a), Some(b)) if b > 0.0 => Some(round(100.0 * (a / b - 1.0), 1)), _ => None };
+    let peak = pts.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
+    let prev_mean = (previous_medians.len() >= 3).then(|| previous_medians.iter().sum::<f64>() / previous_medians.len() as f64);
+    json!({
+        "available": true,
+        "bursts": vals.len(),
+        "median_pct": med.map(|v| round(v, 2)),
+        "p10_pct": round(percentile(&vals, 10.0), 2),
+        "p90_pct": round(percentile(&vals, 90.0), 2),
+        "peak_pct": peak.map(|p| round(p.1, 2)),
+        "peak_ts": peak.map(|p| p.0),
+        "first_hour_pct": first.map(|v| round(v, 2)),
+        "mid_night_pct": mid.map(|v| round(v, 2)),
+        "last_hour_pct": last.map(|v| round(v, 2)),
+        "rise_to_mid_pct": rel(mid, first),
+        "pre_wake_change_pct": rel(last, mid),
+        "vs_previous_nights_pct": rel(med, prev_mean),
+        "baseline_nights": previous_medians.len(),
+        "series": pts.iter().map(|(t, v)| json!([t, round(*v, 2)])).collect::<Vec<_>>(),
+        "method": "R26 still bursts of the sleep period: (P95 - P5 of the 0.5-4 Hz pulse) / mean optical level, %",
+    })
+}
+
 // ------------------------------------------------------------------ channel audit (R20)
 
 /// One photodiode channel of one R20 time slot (block). LEDs listed in a block fire together and
@@ -651,6 +849,73 @@ mod tests {
         let mut m = synth(40, 60.0, 15.0);
         m[10].motion = Some(0.5);
         assert_eq!(respiration(&m, &|_| Some(60.0))["bursts"], 0);
+    }
+
+    /// bursts of `synth` 20 min apart, `n` of them
+    fn night(n: i64, bpm: f64) -> Vec<R26Record> {
+        let mut w = Vec::new();
+        for k in 0..n {
+            let mut b = synth(40, bpm, 15.0);
+            for r in &mut b { r.ts += k * 1200; }
+            w.extend(b);
+        }
+        w
+    }
+
+    #[test]
+    fn ppg_hrv_of_a_regular_pulse_is_small_and_paired_with_the_strap() {
+        let w = night(8, 60.0);
+        // strap R-R: 1000 ms with a 30 ms alternation -> RMSSD 30 ms on the paired seconds
+        let rr = |t: i64| Some(vec![if t % 2 == 0 { 985.0 } else { 1015.0 }]);
+        let h = ppg_hrv(&w, &|_| Some(60.0), &rr);
+        assert_eq!(h["available"], true, "{h}");
+        assert_eq!(h["bursts_clean"], 8);
+        assert_eq!(h["paired"]["n"], 8);
+        assert_eq!(h["bias_source"], "night");
+        assert_eq!(h["gap_bursts"], 0);
+        // a perfectly regular synthetic pulse: the PPG RMSSD is the fiducial jitter only, and the
+        // night offset brings it to the strap value
+        let v = h["rmssd_ms"].as_f64().unwrap();
+        assert!((v - 30.0).abs() <= 3.0, "{h}");
+        // no strap R-R at all: the default offset, every burst is a gap the PPG fills
+        let none = ppg_hrv(&w, &|_| Some(60.0), &|_| None);
+        assert_eq!(none["bias_source"], "default");
+        assert_eq!(none["gap_bursts"], 8);
+        // too few bursts: no night value
+        assert_eq!(ppg_hrv(&night(4, 60.0), &|_| Some(60.0), &rr)["available"], false);
+    }
+
+    #[test]
+    fn perfusion_index_of_the_synthetic_pulse() {
+        let w = night(8, 60.0);
+        let (t0, t1) = (w[0].ts, w[w.len() - 1].ts);
+        let p = perfusion(&w, &|_| Some(60.0), t0, t1, &[]);
+        assert_eq!(p["available"], true, "{p}");
+        // 3 000 codes of pulse on a 300 000 level: about 1 %
+        let m = p["median_pct"].as_f64().unwrap();
+        assert!((0.7..=1.3).contains(&m), "{p}");
+        assert_eq!(p["vs_previous_nights_pct"], Value::Null);
+        let q = perfusion(&w, &|_| Some(60.0), t0, t1, &[m / 2.0, m / 2.0, m / 2.0]);
+        assert!((q["vs_previous_nights_pct"].as_f64().unwrap() - 100.0).abs() < 1.0, "{q}");
+        // bursts outside the sleep period are not used
+        assert_eq!(perfusion(&w, &|_| Some(60.0), t1 + 1, t1 + 10, &[])["available"], false);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_ppg_hrv_and_perfusion() {
+        // GOOSE_PPG_DB + GOOSE_FROM / GOOSE_TO (sleep onset and wake, unix s)
+        let (Ok(db), Ok(a), Ok(b)) = (std::env::var("GOOSE_PPG_DB"), std::env::var("GOOSE_FROM"), std::env::var("GOOSE_TO")) else { return };
+        let (from, to): (i64, i64) = (a.parse().unwrap(), b.parse().unwrap());
+        let conn = Connection::open(db).unwrap();
+        let hr = hr_map(&conn, from, to).unwrap();
+        let mut st = conn.prepare("SELECT ts, rr_ms FROM whoop5_r18 WHERE ts >= ?1 AND ts < ?2 AND rr_ms IS NOT NULL AND rr_ms != ''").unwrap();
+        let rr: std::collections::HashMap<i64, Vec<f64>> = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+            .filter_map(Result::ok).map(|(t, s)| (t, s.split(',').filter_map(|v| v.trim().parse().ok()).collect())).collect();
+        let w = crate::whoop5_store::load_r26(&conn, from, to).unwrap();
+        let h = ppg_hrv(&w, &|t| hr.get(&t).copied(), &|t| rr.get(&t).cloned());
+        println!("{}", serde_json::to_string_pretty(&h).unwrap());
+        println!("{}", serde_json::to_string_pretty(&perfusion(&w, &|t| hr.get(&t).copied(), from, to, &[])).unwrap());
     }
 
     #[test]

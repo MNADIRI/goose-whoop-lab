@@ -78,6 +78,8 @@ struct SportSession: Identifiable, Hashable {
   let maxHR: Double?
   let hrSeries: [(Date, Double)]
   let segments: [SportSegment]
+  /// summary.metrics (Rust sport/metrics.rs): GPS track, splits, zones, cadence, physiology
+  let metrics: J
   /// sauna (R18 temperatures): skin and outer-sensor peaks, minutes with the skin >= 38 degC
   let skinMaxC: Double?
   let outerMaxC: Double?
@@ -118,6 +120,7 @@ struct SportSession: Identifiable, Hashable {
       return (Date(timeIntervalSince1970: t), v)
     }
     segments = (d["segments"] as? [[String: Any]] ?? []).map(SportSegment.init)
+    metrics = J(s["metrics"])
     let heat = s["heat"] as? [String: Any] ?? [:]
     skinMaxC = heat["skin_max_c"] as? Double
     outerMaxC = heat["outer_max_c"] as? Double
@@ -210,6 +213,10 @@ final class SportController: ObservableObject {
   }
 
   private weak var ble: GooseBLEClient?
+  /// phone GPS: started for a run (manual, or as soon as the engine sees running), its fixes stored
+  /// with the session's other streams at every engine call
+  private weak var tracker: ActivityLocationTracker?
+  private var gpsOwned = false
   private weak var smartWake: SmartWakeController?
   private weak var export: WhoopLabAutoExport?
   private let queue = DispatchQueue(label: "sport.engine", qos: .utility)
@@ -227,8 +234,9 @@ final class SportController: ObservableObject {
   private var syncInterval: TimeInterval = 300
   private var streamsOwned = false
 
-  func attach(ble: GooseBLEClient, smartWake: SmartWakeController, export: WhoopLabAutoExport) {
+  func attach(ble: GooseBLEClient, smartWake: SmartWakeController, export: WhoopLabAutoExport, tracker: ActivityLocationTracker? = nil) {
     self.ble = ble
+    self.tracker = tracker
     self.smartWake = smartWake
     self.export = export
     ble.sportLiveSampleSink = { [weak self] date, hr, rr, _ in self?.collect(date: date, hr: hr, rr: rr) }
@@ -276,7 +284,13 @@ final class SportController: ObservableObject {
     // history that arrived after a gap (strap out of range, phone off, app killed) is replayed by
     // the retrospective detector, not only at launch; it resumes where the last run stopped and
     // never goes past the newest synced second
-    if Date().timeIntervalSince(lastBackfill) >= 20 * 60, state == "idle" {
+    // 21 Nov: after a 4 h gap the backlog came in at 17:13, the launch backfill had already run at
+    // 17:11 and the 20 min spacing then a watch (from 18:04) kept the next one away: the afternoon
+    // session was never replayed. A large backlog (> ~30 min of history) replays at once, and a
+    // watch does not block it (the replay never reaches what the live engine follows and restores
+    // its state; both run on the same serial queue).
+    let backlog = (ble?.historicalPacketCount ?? 0) > 2_000
+    if (backlog || Date().timeIntervalSince(lastBackfill) >= 20 * 60), state == "idle" || state == "watch" {
       backfill()
     }
   }
@@ -313,10 +327,14 @@ final class SportController: ObservableObject {
     let imu = pendingIMU.map { [$0.0, $0.1] as [Any] }
     pendingIMU.removeAll()
     lock.unlock()
-    let args: [String: Any] = ["database_path": HealthDataStore.defaultDatabasePath(), "live": live, "imu": imu, "capturing": capturing, "paused": paused]
+    let gps = tracker?.drainPoints() ?? []
+    let args: [String: Any] = ["database_path": HealthDataStore.defaultDatabasePath(), "live": live, "imu": imu, "gps": gps, "capturing": capturing, "paused": paused]
     queue.async { [weak self] in
       let r = try? GooseRustBridge().request(method: "sport.update", args: args)
-      Task { @MainActor in self?.apply(r, retry: (live, imu)) }
+      Task { @MainActor in
+        if r == nil { self?.tracker?.requeue(gps) }
+        self?.apply(r, retry: (live, imu))
+      }
     }
   }
 
@@ -332,11 +350,21 @@ final class SportController: ObservableObject {
       lock.unlock()
       return
     }
-    state = r["state"] as? String ?? state
-    current = r["current"] as? [String: Any] ?? [:]
-    lagSeconds = r["lag_s"] as? Int
+    // published only when they change: every assignment re-renders the screens observing the
+    // controller (the Today screen), and the lag changes at each 30 s tick
+    let newState = r["state"] as? String ?? state
+    if newState != state { state = newState }
+    let newCurrent = r["current"] as? [String: Any] ?? [:]
+    if !(newCurrent as NSDictionary).isEqual(to: current) { current = newCurrent }
+    let newLag = r["lag_s"] as? Int
+    // the lag and live HR are only shown during a session
+    let shownLag = newState == "idle" ? nil : newLag
+    if shownLag != lagSeconds { lagSeconds = shownLag }
     syncInterval = TimeInterval(r["sync_interval_s"] as? Int ?? 300)
-    liveHR = ble?.liveHeartRateBPM
+    let newHR = ble?.liveHeartRateBPM
+    let shownHR = newState == "idle" ? nil : newHR
+    if shownHR != liveHR { liveHR = shownHR }
+    followGPS(state: newState, signature: r["signature"] as? [String: Any], current: newCurrent)
     let want = r["want_streams"] as? Bool ?? false
     if want && !capturing { setStreams(true) }
     if !want && capturing { setStreams(false) }
@@ -435,8 +463,28 @@ final class SportController: ObservableObject {
     }
   }
 
+  /// GPS for runs the engine finds by itself: on from the first running minute of a watch (or a session
+  /// guessed / labelled as running), off once the engine is idle again. A manual run owns it already.
+  private func followGPS(state: String, signature: [String: Any]?, current: [String: Any]) {
+    guard let tracker else { return }
+    let running = (signature?["run_minutes"] as? Int ?? 0) >= 1 || current["guess"] as? String == "course" || current["label_type"] as? String == "course"
+    if ["watch", "active", "ending"].contains(state), running, !tracker.isActive {
+      tracker.startIfAuthorized(reset: true)
+      gpsOwned = tracker.isActive
+      if gpsOwned { ble?.record(source: "sport", title: "gps.start", body: "auto, state \(state)") }
+    } else if state == "idle", gpsOwned {
+      tracker.stop()
+      gpsOwned = false
+      ble?.record(source: "sport", title: "gps.stop", body: "auto")
+    }
+  }
+
   /// Ends the running session; an outdoor GPS summary (distance, pace, elevation) is attached to it.
   func stopManual(gps: [String: Double]? = nil) {
+    // the last fixes go in before the stop, so the session analysis sees the whole track
+    if let points = tracker?.drainPoints(), !points.isEmpty {
+      call("sport.gps", ["points": points]) { _ in }
+    }
     call("sport.manual", ["action": "stop"]) { [weak self] r in
       if let gps, let id = r["session_id"] as? String,
          let data = try? JSONSerialization.data(withJSONObject: gps), let text = String(data: data, encoding: .utf8) {

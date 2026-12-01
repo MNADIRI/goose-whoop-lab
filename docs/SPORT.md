@@ -147,3 +147,41 @@ installs the newest file at its next export (`sport.install_model`), later predi
   `active` windows.
 - Strength exercise models in the literature (CNN on wrist IMU, ~99 % on known exercise sets) all need per-exercise
   training data — the labelled sets collected here are exactly that.
+
+## Sauna right after a workout (21 Nov)
+
+Weight training 16:20-17:05 then a sauna 17:16-17:28: the sauna's heart rate kept the session
+active until 17:52, the replay (10 min behind the synced history) found it still open and dropped
+it, and the window was skipped afterwards because the sauna, already stored, overlapped it.
+- minutes the R18 temperatures mark as hot never count as active (the session ends with the effort);
+- saunas no longer block a replay window;
+- a large backlog (> ~30 min) replays at once and a watch no longer blocks the replay;
+- `BACKFILL_VERSION` 2 replays the last two days once (the 21 Nov session was recovered:
+  musculation 16:40-17:09, p = 0.96).
+
+## 7. Session metrics (engine sport-4, `sport/metrics.rs`)
+
+What is recorded during a session:
+- **Phone**: every accepted GPS fix (horizontal accuracy ≤ 80 m at capture, ≤ 25 m used) is stored in `sport_gps`
+  (ts, lat, lon, altitude, horizontal / vertical accuracy, speed), drained by the 30 s engine tick (`sport.update` `gps`)
+  and before a manual stop (`sport.gps`). The GPS starts with a manual run, and for detected runs as soon as the engine
+  sees one running minute in a watch (or a session guessed / labelled "course"); it stops when the engine is idle.
+- **Strap**: R18 1 Hz (heart rate, steps, cadence, skin temperature, motion) from the history, live packet 40 (heart rate
+  + R-R) from the watch to the end of the post-buffer, live IMU 100 Hz (sets, strokes).
+
+Computed once per session (`summary.metrics`): GPS distance (plus the uncovered start estimated from steps × the stride
+measured with GPS), elapsed / moving time, pace, grade-adjusted pace (Minetti 2002), max speed over 30 s, elevation
+gain / loss (median of 7, 2 m hysteresis), 1 km splits (pace, GAP, HR, cadence, height change), best efforts (400 m … half),
+route (≤ 400 points with local pace), 15 s series (pace, HR, cadence, altitude), HR mean / max / moving mean, time in the
+5 zones of the threshold HR (Friel; same threshold as the plan), Edwards TRIMP and effort %, cadence and stride length,
+efficiency factor (m/min per bpm), aerobic decoupling (first vs second half, sessions ≥ 20 min), VDOT-equivalent (GAP /
+%HRR, ≥ 15 min), HR recovery at 1 and 2 min, RMSSD 60–180 s after the end, respiration from R-R sinus arrhythmia (64 s
+windows, HR < 140, peak ≥ 25 % of the band power), skin temperature start / max / change.
+
+The plan uses them: distance, moving time and zone minutes per day, VDOT from the run metrics, efficiency trend, and
+an **execution** per run (share of the main block inside its target pace band ± 5 s, or HR band ± 3 bpm before
+calibration; too fast / too slow; work minutes vs planned), shown on the session and fed to the next morning (a key
+session held < 50 % and too slow → amber "Charge"; two key sessions too fast → test earlier).
+
+Session screen (runs): distance hero, route coloured by pace (tap = full screen), plan execution, one chart with a
+metric picker (pace / HR / altitude / cadence), splits, best efforts, numbers, zones, physiology.

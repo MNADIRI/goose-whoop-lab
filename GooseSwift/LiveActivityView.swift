@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 struct LiveActivityView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
 
   var body: some View {
     LiveActivityContentView(

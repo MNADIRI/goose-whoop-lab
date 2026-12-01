@@ -650,12 +650,25 @@ enum FF {
   }
   static func clock(_ ts: Double?) -> String {
     guard let ts else { return "—" }
-    let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.dateFormat = "HH:mm"
-    return f.string(from: Date(timeIntervalSince1970: ts))
+    return formatter("HH:mm").string(from: Date(timeIntervalSince1970: ts))
   }
   static func clock(_ d: Date?) -> String { clock(d?.timeIntervalSince1970) }
   static func day(_ d: Date, _ format: String) -> String {
-    let f = DateFormatter(); f.locale = Locale(identifier: "fr_FR"); f.dateFormat = format
-    return f.string(from: d)
+    formatter(format).string(from: d)
+  }
+
+  /// One French formatter per pattern: creating a DateFormatter for every label (271 call sites,
+  /// several per row, on every render) was ~5 % of the main thread on 21 Nov.
+  private static let formatterLock = NSLock()
+  nonisolated(unsafe) private static var formatters: [String: DateFormatter] = [:]
+  static func formatter(_ format: String) -> DateFormatter {
+    formatterLock.lock()
+    defer { formatterLock.unlock() }
+    if let f = formatters[format] { return f }
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "fr_FR")
+    f.dateFormat = format
+    formatters[format] = f
+    return f
   }
 }

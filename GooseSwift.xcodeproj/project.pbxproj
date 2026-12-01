@@ -93,6 +93,9 @@
 			D10000000000000000000034 /* GooseBLEClient+VitalsAndLogging.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000034 /* GooseBLEClient+VitalsAndLogging.swift */; };
 			D10000000000000000000035 /* GooseBLEClient+Commands.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000035 /* GooseBLEClient+Commands.swift */; };
 			D10000000000000000000036 /* GooseBLEClient+DebugAndSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000036 /* GooseBLEClient+DebugAndSync.swift */; };
+		A51C0000000000000000AA01 /* AppSigning.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA02 /* AppSigning.swift */; };
+		A51C0000000000000000AA03 /* FormeTrainingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA04 /* FormeTrainingView.swift */; };
+		A51C0000000000000000AA05 /* FormeRunViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA06 /* FormeRunViews.swift */; };
 		D10000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift */; };
 			D10000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift */; };
 			D10000000000000000000048 /* GooseBLEClient+HistoricalHandlers.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000048 /* GooseBLEClient+HistoricalHandlers.swift */; };
@@ -252,6 +255,9 @@
 			D20000000000000000000034 /* GooseBLEClient+VitalsAndLogging.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+VitalsAndLogging.swift"; sourceTree = "<group>"; };
 			D20000000000000000000035 /* GooseBLEClient+Commands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+Commands.swift"; sourceTree = "<group>"; };
 			D20000000000000000000036 /* GooseBLEClient+DebugAndSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+DebugAndSync.swift"; sourceTree = "<group>"; };
+		A51C0000000000000000AA02 /* AppSigning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSigning.swift; sourceTree = "<group>"; };
+		A51C0000000000000000AA04 /* FormeTrainingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeTrainingView.swift; sourceTree = "<group>"; };
+		A51C0000000000000000AA06 /* FormeRunViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeRunViews.swift; sourceTree = "<group>"; };
 		D20000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+SyncRecovery.swift"; sourceTree = "<group>"; };
 			D20000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+HistoricalCommands.swift"; sourceTree = "<group>"; };
 			D20000000000000000000048 /* GooseBLEClient+HistoricalHandlers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+HistoricalHandlers.swift"; sourceTree = "<group>"; };
@@ -527,6 +533,9 @@
 				D20000000000000000000034 /* GooseBLEClient+VitalsAndLogging.swift */,
 				D20000000000000000000035 /* GooseBLEClient+Commands.swift */,
 				D20000000000000000000036 /* GooseBLEClient+DebugAndSync.swift */,
+				A51C0000000000000000AA02 /* AppSigning.swift */,
+				A51C0000000000000000AA04 /* FormeTrainingView.swift */,
+				A51C0000000000000000AA06 /* FormeRunViews.swift */,
 				D20000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift */,
 				D20000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift */,
 				D20000000000000000000048 /* GooseBLEClient+HistoricalHandlers.swift */,
@@ -849,6 +858,9 @@
 				D10000000000000000000034 /* GooseBLEClient+VitalsAndLogging.swift in Sources */,
 				D10000000000000000000035 /* GooseBLEClient+Commands.swift in Sources */,
 				D10000000000000000000036 /* GooseBLEClient+DebugAndSync.swift in Sources */,
+				A51C0000000000000000AA01 /* AppSigning.swift in Sources */,
+				A51C0000000000000000AA03 /* FormeTrainingView.swift in Sources */,
+				A51C0000000000000000AA05 /* FormeRunViews.swift in Sources */,
 				D10000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift in Sources */,
 				D10000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift in Sources */,
 				D10000000000000000000048 /* GooseBLEClient+HistoricalHandlers.swift in Sources */,

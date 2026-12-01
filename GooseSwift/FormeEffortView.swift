@@ -3,6 +3,7 @@ import SwiftUI
 /// Level 2 · Effort: day strain, the sessions (one list: detected and started activities, with the
 /// ones to review first), movement, hourly pulse and steps, stress at rest, zones, load, week.
 struct FormeEffortView: View {
+  @EnvironmentObject private var router: AppRouter
   @ObservedObject var labResults: WhoopLabResultsStore
   @ObservedObject var sport: SportController
   let dayKey: String?
@@ -14,7 +15,7 @@ struct FormeEffortView: View {
       DetailHeader(title: "Effort", chip: day.map { $0.isToday ? "Aujourd'hui" : FF.day($0.date, "EEE d").capitalized }, showsBack: !isRoot)
       if let day {
         hero(day).padding(.top, 24)
-        sessions(day)
+        sportLink.padding(.top, 12)
         movement(day)
         hourly(day)
         stress(day)
@@ -22,7 +23,6 @@ struct FormeEffortView: View {
         load(day)
         TechDetails(subtitle: "TRIMP, forme de Banister, monotonie", rows: tech(day)).padding(.top, 32)
       } else {
-        sessionsOnly
         FormeEmpty(status: labResults.status).padding(.top, 12)
       }
     }
@@ -63,53 +63,22 @@ struct FormeEffortView: View {
 
   // MARK: sessions
 
-  private var reviewQueue: [SportSession] { sport.reviewQueue.compactMap { id in sport.sessions.first { $0.id == id } } }
-
-  @ViewBuilder private var sessionsOnly: some View {
-    if !reviewQueue.isEmpty {
-      SectionTitle(title: "À vérifier", subtitle: "Une touche pour confirmer, corriger ou écarter")
-      VStack(spacing: 12) { ForEach(reviewQueue) { s in FormeReviewCard(session: s, sport: sport) } }.padding(.top, 12)
-    }
-  }
-
-  @ViewBuilder private func sessions(_ day: FormeDay) -> some View {
-    let list = daySessions(day)
-    let pending = isRoot ? reviewQueue : reviewQueue.filter { Calendar.current.isDate($0.start, inSameDayAs: day.date) }
-    if !pending.isEmpty {
-      SectionTitle(title: "À vérifier", subtitle: "Une touche pour confirmer, corriger ou écarter")
-      VStack(spacing: 12) { ForEach(pending) { s in FormeReviewCard(session: s, sport: sport) } }.padding(.top, 12)
-    }
-    SectionTitle(title: "Séances", subtitle: "Détectées automatiquement ou lancées par toi · touche pour le détail")
-    let shown = list.filter { s in !pending.contains { $0.id == s.id } }
-    FrostCard(radius: 36, padding: shown.isEmpty ? 20 : 8, spacing: 0) {
-      if shown.isEmpty {
-        Text("Aucune séance ce jour. Lance une activité avec le bouton rouge, ou laisse la détection automatique faire.")
-          .font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.ink2)
-      }
-      ForEach(Array(shown.enumerated()), id: \.element.id) { i, s in
-        if i > 0 { FormeDivider().padding(.horizontal, 12) }
-        NavigationLink(value: FormeRoute.session(s.id)) { FormeSessionRow(session: s) }
-          .buttonStyle(.plain)
-          .contextMenu { Button("Supprimer la séance", systemImage: "trash", role: .destructive) { sport.delete(s.id) } }
-      }
-    }
-    .padding(.top, 12)
-    if isRoot {
-      let pendingIDs = Set(pending.map(\.id))
-      let recent = sport.sessions.filter { s in !Calendar.current.isDateInToday(s.start) && s.status == "ended" && s.labelStatus != "rejected" && !pendingIDs.contains(s.id) }.prefix(8)
-      if !recent.isEmpty {
-        SectionTitle(title: "Séances récentes", subtitle: "Les 60 derniers jours")
-        FrostCard(radius: 36, padding: 8, spacing: 0) {
-          ForEach(Array(recent.enumerated()), id: \.element.id) { i, s in
-            if i > 0 { FormeDivider().padding(.horizontal, 12) }
-            NavigationLink(value: FormeRoute.session(s.id)) { FormeSessionRow(session: s, showsDay: true) }
-              .buttonStyle(.plain)
-              .contextMenu { Button("Supprimer la séance", systemImage: "trash", role: .destructive) { sport.delete(s.id) } }
-          }
+  /// Sessions (detected, started, to review) and the plan live in the Sport tab.
+  private var sportLink: some View {
+    Button { router.openSportToday() } label: {
+      HStack(spacing: 12) {
+        FormeDisc(systemImage: "figure.run", fg: Forme.strainInk, bg: Forme.strainBg, shadow: false)
+        VStack(alignment: .leading, spacing: 1) {
+          Text("Séances et plan d'entraînement").font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+          Text(sport.reviewQueue.isEmpty ? "Dans l'onglet Sport" : "\(sport.reviewQueue.count) séance\(sport.reviewQueue.count > 1 ? "s" : "") à vérifier dans Sport").font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
         }
-        .padding(.top, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Image(systemName: "chevron.right").font(.system(size: 15, weight: .semibold)).foregroundStyle(Forme.ink)
       }
+      .padding(.vertical, 10).padding(.leading, 10).padding(.trailing, 16)
+      .background(FrostCapsule())
     }
+    .buttonStyle(FormePressStyle())
   }
 
   // MARK: movement
@@ -286,7 +255,9 @@ struct FormeSessionRow: View {
           if session.source.contains("manual") { Image(systemName: "hand.tap").font(.system(size: 11, weight: .semibold)).foregroundStyle(Forme.muted).accessibilityLabel("lancée par toi") }
         }
         Text(meta).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).lineLimit(1)
-        if let line = session.strengthLine {
+        if let line = runLine {
+          Text(line).font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.strainInk).lineLimit(1)
+        } else if let line = session.strengthLine {
           Text(line).font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.strainInk).lineLimit(1)
         } else if let hr = session.hrMean {
           Text("Pouls moyen \(FF.num(hr)) · max \(FF.num(session.hrMax))").font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.ink2).lineLimit(1)
@@ -299,6 +270,17 @@ struct FormeSessionRow: View {
     .padding(12)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
+  }
+
+  /// Runs: distance · pace · heart rate, from the session metrics.
+  private var runLine: String? {
+    guard SportKind.of(session.type) == .course else { return nil }
+    let g = session.metrics["gps"]
+    guard let d = g["distance_est_m"].d ?? g["distance_m"].d ?? session.gpsDistanceM else { return nil }
+    var parts = ["\(FF.num(d / 1000, 2)) km"]
+    if let p = g["pace_s_km"].d ?? session.gpsPaceSPerKm { parts.append("\(TF.pace(p))/km") }
+    if let h = session.metrics["hr"]["mean"].d ?? session.hrMean { parts.append("\(FF.num(h)) bpm") }
+    return parts.joined(separator: " · ")
   }
 
   private var meta: String {

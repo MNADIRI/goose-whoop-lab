@@ -1,12 +1,21 @@
 import Foundation
 import SwiftUI
 
+struct PlannedStart: Equatable {
+  let kind: SportKind
+  let title: String
+}
+
 @MainActor
 final class AppRouter: ObservableObject {
   @Published var selectedTab: GooseAppTab = .today
   @Published var todayPath = NavigationPath()
   @Published var sleepPath = NavigationPath()
   @Published var effortPath = NavigationPath()
+  /// Today's planned session while it is on screen in Sport: the ▶︎ button starts it directly.
+  @Published var plannedStart: PlannedStart?
+  /// bumped to bring Sport back to today's session (Today's banner)
+  @Published var sportFocus = 0
   /// Indicators tab: Forme routes and the technical HealthRoute pages.
   @Published var healthPath = NavigationPath()
   @Published var morePath: [MoreRoute] = []
@@ -21,6 +30,14 @@ final class AppRouter: ObservableObject {
     healthPath = p
   }
 
+  /// Sport tab on today's session, from anywhere.
+  func openSportToday() {
+    showProfile = false
+    effortPath = NavigationPath()
+    selectedTab = .sport
+    sportFocus += 1
+  }
+
   func openMore(_ route: MoreRoute?) {
     morePath = route.map { [$0] } ?? []
     showProfile = true
@@ -31,7 +48,7 @@ final class AppRouter: ObservableObject {
     switch tab {
     case .today: todayPath = NavigationPath()
     case .sleep: sleepPath = NavigationPath()
-    case .effort: effortPath = NavigationPath()
+    case .sport: effortPath = NavigationPath()
     case .indicators: healthPath = NavigationPath()
     }
   }

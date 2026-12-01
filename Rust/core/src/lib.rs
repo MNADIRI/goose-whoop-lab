@@ -58,6 +58,7 @@ pub mod interrupt;
 pub mod smart_wake;
 pub mod sport;
 pub mod training;
+pub mod training_plan;
 pub mod weekly;
 pub mod whoop5_records;
 pub mod whoop5_store;

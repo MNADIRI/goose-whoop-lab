@@ -1,0 +1,141 @@
+# Integrated recovery score and training plan
+
+Rust: `Rust/core/src/health_indices.rs` (`recovery_v3`), `Rust/core/src/training_plan.rs` (bridge `training.settings`,
+`training.checkin`; the plan is part of `whoop_lab.analyze` → `training`) · Swift: `GooseSwift/FormeTrainingView.swift`
+(Plan tab), Today → "Ta journée", widget card "Journée" (`daily_context.rs` metric `workout`).
+
+## 1. Recovery v3 (`indices.recovery`; v2 kept as `indices.recovery_v2`)
+
+Every signal is a z-score against the person's own history (previous ≤ 30 nights), never a population norm.
+
+| Signal | Weight | Direction | Literature |
+|---|---|---|---|
+| ln RMSSD tonight | 0.22 | higher = better | Plews 2012/2013, Buchheit 2014 |
+| ln RMSSD 7-night rolling mean vs the nights before | 0.13 | higher = better | Plews 2013, Kiviniemi 2007, Javaloyes 2019 |
+| Resting HR | 0.13 | lower = better | Buchheit 2014 |
+| Sleep duration / need (480 min) | 0.12 | ((a/need)∧1.1 − 0.90)/0.10 | Fullagar 2015, Mah 2011 |
+| Sleep score | 0.08 | (score − 75)/12 | |
+| Sleep debt over 7 nights | 0.05 | −(h/3 − 0.5) | Van Dongen 2003, Belenky 2003 |
+| Residual load: yesterday + ½ day before vs 1.5 × daily mean (28 d), blended 60/40 with Banister TSB/CTL once calibrated | 0.12 | less = better | Banister 1991, Busso 2003 |
+| Respiration above baseline | 0.04 | only upward deviations | |
+| Skin temperature above baseline (> 0.5 SD) | 0.03 | only upward deviations | Mishra 2020 |
+| HR recovery 60 s after the latest effort | 0.03 | higher = better | Lamberts 2011, Daanen 2012 |
+| Morning check-in: energy + legs (1–5) | 0.15 | ((e−3)+(l−3))/2 × 1.2 | Saw 2016, Hooper & Mackinnon 1995 |
+
+Weighted mean of the available z (clamped ±3, weights renormalised), score = 100 / (1 + e^(−1.6 (z + 0.3))) so z = 0 → 62.
+Caps: early-warning "alert" → 33, "watch" → 60, < 5 h of sleep → 50, HRV ≤ −2 SD with resting HR ≥ +1 SD → 40. No score
+without 3 HRV nights. Output: components (weight, z, contribution), the 3 strongest drivers in words, caps, confidence
+(share of the total weight available).
+
+Real data 14 Nov – 1 Dec 2026 (v2 → v3): same direction every day, fewer extremes (16 Nov 4 → 10, 25 Nov 83 → 73),
+short-sleep nights pulled down (28 Nov 36 → 33), drivers named (1 Dec: HRV of the night −, sleep debt −, sleep duration +).
+
+## 2. Training plan (`training_plan.rs`, `plan-2`)
+
+UI: one **Sport** tab (`FormeSportView`, replaces the former Effort and Plan tabs; the day-strain detail stays reachable
+from Today). Week strip with ‹ › (last / this / next week) and selectable days; the selected day shows every session in
+full (steps, paces or heart rate, intensity profile), then what was recorded that day; today adds the morning check-in
+and "Pourquoi cette séance" (dimensions to watch + changes). Then the week (run volume, key sessions, intensity split,
+load), progression (calibration or level + predictor, goal and phases, zones), history, settings. While today's session
+is on screen the tab bar's ▶︎ turns into a pulsing green "Démarrer" that starts it directly (GPS for a run).
+
+- **No borrowed data.** Running level = VDOT (Daniels & Gilbert) from the user's own measurements only: a 30-min field
+  test or a race entered in the app, or ≥ 2 GPS runs of ≥ 20 min (VO2 of the pace / %HRR, Swain & Leutholtz 1997).
+  Until then the plan is in **calibration**: every target is a heart-rate range from the threshold HR, estimated at 85 %
+  of the heart-rate reserve (rest = 7-night median, max = observed or Tanaka) and replaced by the test. Predictions and
+  the goal projection appear once calibrated. (plan-1 had seeded the level from screenshots of another person's app;
+  `load_settings` removes that reference.)
+- **Paces** once calibrated: recovery 55–62 %, easy 62–74 %, threshold 86–90 %, VO2max 95–100 %, speed 104–108 % of
+  VDOT; heart rate from the threshold HR (easy 80–89 %, threshold 95–102 %, VO2max 102–108 %).
+- **Periodisation** back from race day (base ≥ 16 weeks out, build 8–15, specific 2–7, taper 1, race week), every 4th
+  week ×0.7, volume +7 %/loading week from max(30 × runs + 10, last 3 weeks), capped 260/320/340 min, reset to what was
+  done × 1.15 when last week reached < 70 % of its plan. 4 runs default (Tue, Thu key; Sat easy; Sun long), strength
+  Tue + Fri; a test every base week until calibrated.
+
+### Morning adaptation: six dimensions (green / amber / red)
+
+| Dimension | Amber | Red | Literature |
+|---|---|---|---|
+| Health | 2 signals off ("watch") | illness signals ("alert") | Mishra 2020; Eichner 1993 "neck check" |
+| Nervous system | 7-night ln RMSSD ≤ −0.5 SD (outside the SWC band), tonight ≤ −1 SD, RHR ≥ +1 SD, CV ≥ 12 % with a falling mean | 7-night ≤ −1.5 SD, tonight ≤ −2 SD, RHR ≥ +2 SD, recovery < 34 | Plews 2012/2013, Kiviniemi 2007 |
+| Sleep | < 7 h, 7-night debt ≥ 5 h | < 6 h | Fullagar 2015, Milewski 2014 |
+| Muscles & tendons | legs 2/5, strength yesterday, hard run yesterday, ≥ 60 min tennis yesterday | legs 1/5, 3 causes together | Cheung 2003, Burke 2011 |
+| Load | ACWR > 1.3, monotony > 2, TSB/CTL < −0.3 | ACWR > 1.5 | Gabbett 2016 (Impellizzeri 2020), Foster 1998, Banister |
+| Energy | 2/5 | 1/5 | Saw 2016 |
+
+Rules by session type (each change is written out with its cause):
+- **Health red** → rest, the key session is moved. **Health amber** → ≤ 30 min very easy, key session moved.
+- **Intense session**: any red in nervous system / sleep / muscles / energy → easy run (70 %, 25–45 min) and the key
+  session moves to the first later day that is not key and not next to a key day (or the day before the long run, which
+  then becomes easy and 20 % shorter); amber nervous system → one intensity notch down (VO2max intervals → threshold,
+  Javaloyes 2019) or −20 % intense volume; amber sleep −15 %; amber muscles −15 % (hills → flat strides); amber energy
+  −10 %; load amber −15 % / red −30 %; factors multiply, never below 2 repetitions.
+- **Long run**: red nervous system or muscles −40 %; amber −15 % / −10 %; red sleep or load −25 %; easy pace only.
+- **Easy run**: red nervous system or sleep, or amber health → recovery run (70 %).
+- **Strength**: red muscles / nervous system or amber health → upper body + core only.
+- All green with a rising 7-night HRV and a non-negative balance → "one more repetition possible".
+- A key session missed earlier in the week is caught up on an easy day when everything is green, yesterday was not hard
+  and tomorrow is not key. Levels: go (all green) / kept (unchanged, something to watch) / modulated / easy / rest.
+
+Tracking: days matched to the recorded sport sessions (done / partial / missed / other sport), compliance, key sessions,
+intensity split from run HR (target ≈ 80 % easy, Seiler 2010), efficiency factor trend, weekly load vs 0.8–1.3 × chronic.
+The stored week (`training_weeks`) is fixed at first computation and rebuilt when the settings, the engine version or
+the calibrated level change.
+
+## 3. Calibration from the Strava archive (`plan-3`, `lab/strava/`)
+
+`parse.py` reads every run of a Strava export (GPX / TCX / FIT, gzipped or not; GPS jumps > 8 m/s dropped) and finds the
+best efforts (400 m … half marathon) with an exact-distance two-pointer on the track; `analyse.py` prints volumes, records,
+races, quarterly VDOT and the last year run by run; `calibrate.py` writes `strava_history.json`:
+- level before the break = median of {95th percentile of the training best efforts 3–10 km of the last 120 days (sub-
+  maximal), habitual 6–11 km pace read as 80 % and 85 % of VO2max} (the export has no heart rate);
+- detraining: −1.2 %/week beyond 2 weeks without running, capped at −8 % (Mujika & Padilla 2000; strength and tennis kept);
+- peak = official race (20 km de Bruxelles 2024, 1:19:50 → VDOT 54.8), never a GPS segment;
+- recent volume = last 10 weeks before the break.
+The file is copied to the app's Documents (`devicectl device copy to … Documents/strava_history.json`); at launch
+`TrainingHistoryImport` stores it in the plan settings (`history`) and deletes the file. The plan then uses it as a
+provisional level (source "historique Strava") until the 30-min test or 2 GPS runs exist (the test stays planned), the
+previous best as the projection ceiling (a runner who has been fitter regains faster), and 110 % of the recent weekly
+minutes (floor 90) as the restart volume.
+
+1 Dec 2026 (450 runs since 2019, 3 974 km): pre-break VDOT 45.5, 49 days without running → current 42.7 (40.7–44.7);
+easy 5'33"–6'23"/km (the habitual 4'43"/km is a moderate pace), threshold 4'45"–4'55"/km; 20 km now ≈ 1:39; projection
+for 30 May 2027 1:19:50–1:32:46, realistic ≈ 1:26; 1:15 needs VDOT 58.9, above the lifetime best.
+
+## 4. Goal-driven plan (`plan-4`, `ambitious`, default on)
+
+The plan is built backwards from the target time instead of from a cautious projection.
+- **Trajectory**: from the level at the start of the plan (`start_vdot`) to the goal level (1:15 → VDOT 58.9) on race
+  day, v(w) = v0 + (goal − v0)·(1 − e^(−w/16)) / (1 − e^(−W/16)): the fastest gains come first, as for a runner returning
+  to a level already reached. A checkpoint every 4 weeks (10 km and 20 km equivalents); each recovery week replaces
+  Thursday's key session by a **30-min test**, which resets the measured level. Status: ahead (≥ +0.5), on track
+  (≥ −1), behind, to confirm (level still from history).
+- **Paces**: from the measured level pushed toward the trajectory, never more than +2 VDOT above what was measured
+  (Daniels: raise the VDOT used for training by small steps, confirmed by a race or a test).
+- **Volume**: +10 % per loading week (1 lighter week in 4), caps 300 / 380 / 420 min (base / build / specific, ≈ 80 km
+  at the peak); runs per week rise with the phase: as set for the first 3 weeks, then ≥ 5, ≥ 6 in the specific phase
+  (strength 1×/week there); long run up to 90 / 115 / 120 min, finishing at 20 km pace in the build and specific phases.
+- **Key sessions**: base = strides, hill sprints, cruise intervals 4 × 5 min, threshold 3 × 6 → 25 min; build = VO2max
+  5 × 3 → 6 × 5 min and threshold 3 × 10 → 40 min; specific = goal-pace repetitions (10 + k × 90 s at 3'45"/km, full
+  jog recovery) alternating with 20 km-pace blocks 3 × 15 → 3 × 20 min, plus threshold; taper = race pace 4 × 5 min and
+  6 goal-pace repetitions.
+- The morning adaptation (six dimensions) is unchanged: ambition never overrides a red signal.
+
+## 5. Dynamic level (`plan-5`): no field test
+
+The level is no longer set by a 30-min test. `level_model` keeps it as a state updated by every piece of evidence,
+like a one-dimensional Kalman filter (gain 0.35 × weight, bounded 0.05–0.7), with detraining between observations
+(−1.2 %/week beyond 2 weeks, at most −8 %):
+- **each run** (≥ 15 min moving): VO2 of its grade-adjusted pace ÷ share of the heart-rate reserve (Swain), weight =
+  moving minutes / 40 (0.3–1);
+- **heart-rate / speed relation** of the last 6 weeks (15 s samples after the first 5 min, 4-bpm bins, weighted line
+  through ≥ 3 bins over ≥ 12 bpm): speed at the threshold heart rate → VDOT = VO2(v_T) / 0.88, weight 1.5 (0.75 when
+  extrapolated > 15 bpm above the highest bin);
+- **a race** entered by the user (or a 30-min time trial, optional), weight 3;
+- **execution of the key sessions** of the last two weeks: held +0.15, faster than the target +0.4, slower −0.3
+  (sum bounded ±1.5).
+Start: the level before the last break on the date of the last run (history), so the model applies the detraining to
+today itself. Provisional until 3 observations. The threshold heart rate rises to the best 20-min mean heart rate of
+the last 8 weeks (bounded by 0.93 × HRmax, never below 85 % of the reserve) and is stored (`auto_lthr`) so the session
+zones use it. The plan never schedules a test; the trace (curve + the last sessions that moved the level) is shown in
+Sport › Progression.

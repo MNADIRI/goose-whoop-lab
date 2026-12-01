@@ -26,7 +26,7 @@ use crate::{optical, training, whoop5_store};
 use crate::{protocol::parse_r18_history_fields, GooseError, GooseResult};
 
 pub const RESULTS_SCHEMA: &str = "whoop-lab.results.v2";
-const ALGORITHM_VERSION: &str = "16"; // 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
+const ALGORITHM_VERSION: &str = "17"; // 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
 const DAY: i64 = 86_400;
 const EPOCH: i64 = 30;
 /// Awake rest windows: sedentary dynamic-acceleration cut-point and share of seconds below it.
@@ -740,6 +740,16 @@ fn analyze_night(s: &[Sample], history: &[Value], optical_windows: &[crate::whoo
     let pulse_wave = crate::ppg::pulse_template(&sleep_optical, &|t| hr_by_ts.get(&t).copied());
     let mut respiration = respiration;
     let ppg_resp = crate::ppg::respiration(&sleep_optical, &|t| hr_by_ts.get(&t).copied());
+    let rr_by_ts: std::collections::HashMap<i64, Vec<f64>> = masked.iter().filter(|x| !x.rr.is_empty()).map(|x| (x.ts, x.rr.clone())).collect();
+    let hrv_ppg = crate::ppg::ppg_hrv(&sleep_optical, &|t| hr_by_ts.get(&t).copied(), &|t| rr_by_ts.get(&t).cloned());
+    let prev_pi: Vec<f64> = prev.iter().filter_map(|h| h["perfusion"]["ppg"]["median_pct"].as_f64()).collect();
+    let perfusion_ppg = crate::ppg::perfusion(&sleep_optical, &|t| hr_by_ts.get(&t).copied(), s[sp.onset].ts, s[sp.wake].ts, &prev_pi);
+    // the strap R-R stays the source; the PPG stands in only when the night has too few R-R
+    let (rmssd_for_recovery, hrv_source) = match (hrv["rmssd_ms"].as_f64(), hrv_ppg["rmssd_ms"].as_f64()) {
+        (Some(v), _) => (Some(v), "rr"),
+        (None, Some(v)) => (Some(v), "ppg"),
+        _ => (None, "none"),
+    };
     if respiration.is_object() {
         let agree = match (respiration["rpm"].as_f64(), ppg_resp["rpm"].as_f64()) { (Some(a), Some(b)) => json!(round(b - a, 1)), _ => Value::Null };
         respiration["ppg"] = ppg_resp;
@@ -767,6 +777,8 @@ fn analyze_night(s: &[Sample], history: &[Value], optical_windows: &[crate::whoo
         "hrv_night": hrv,
         "hrv_last_third": hrv_last,
         "hrv_qc": hrv_qc_json,
+        "hrv_ppg": hrv_ppg,
+        "hrv_source": hrv_source,
         "hrv_rolling_5min": hrv_qc::rolling_rmssd(&clean_segs, 300, 30),
         "respiration": respiration,
         "skin_temp_c": skin,
@@ -822,6 +834,9 @@ fn analyze_night(s: &[Sample], history: &[Value], optical_windows: &[crate::whoo
             "vs_previous_nights_pct": match (amp_med, prev_amp.len() >= 3) { (Some(a), true) => Some(round(100.0 * (a / mean(&prev_amp).unwrap() - 1.0), 1)), _ => None },
             "source": "R18 optical amplitude, still seconds of the sleep period (per-second, relative units)",
             "status": "EXPERIMENTAL",
+            // the R18 amplitude follows the heart rate (r 0.80 over 5 min on 27 Nov) more than the
+            // perfusion of the bursts (r 0.34): the PPG perfusion index is the one to read
+            "ppg": perfusion_ppg,
         },
         "environment_temp": {
             "board_temp_median_c": median(&aux).map(|v| round(v, 2)),
@@ -834,7 +849,7 @@ fn analyze_night(s: &[Sample], history: &[Value], optical_windows: &[crate::whoo
     out["respiratory_disturbance"] = hi::respiratory_disturbance(&spo2_series, surges.len(), asleep / 60.0, &out["breathing_regularity"]);
     out["sleep_score"] = sleep_score(&out, &prev, SLEEP_NEED_MIN);
     out["recovery"] = baselines::recovery(&baselines::RecoveryInputs {
-        rmssd: hrv["rmssd_ms"].as_f64(),
+        rmssd: rmssd_for_recovery,
         resting_hr: resting.is_finite().then(|| round(resting, 1)),
         resp: respiration["rpm"].as_f64(),
         efficiency_pct: out["efficiency_pct"].as_f64(),
@@ -1355,6 +1370,7 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         day_start += DAY;
     }
     let load = training_load(&days);
+    let checkins = crate::training_plan::load_checkins(&conn)?;
     // composite indices, computed for every day from the days up to it
     let series: Vec<hi::DaySeries> = days.iter().map(|d| {
         let n = &d["night"];
@@ -1364,6 +1380,9 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
             skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: if n["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND" { None } else { n["asleep_min"].as_f64() },
             need_min: 480.0, trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: hrr,
             morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
+            sleep_score: n["sleep_score"]["score"].as_f64(),
+            energy: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.0),
+            legs: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.1),
         }
     }).collect();
     let age = options.profile.age.unwrap_or(30.0);
@@ -1374,12 +1393,13 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         let fat = hi::fatigue(upto);
         let rhr7 = median(&upto.iter().rev().filter_map(|x| x.rhr).take(7).collect::<Vec<_>>());
         let hrmax = (208.0 - 0.7 * age).max(day_max.iter().take(i + 1).filter_map(|v| *v).fold(0.0, f64::max));
+        let ew = hi::early_warning(upto, fat["score"].as_f64());
+        let incomplete = days[i]["night"]["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND";
         days[i]["indices"] = json!({
             "fatigue": fat.clone(),
-            "recovery": if days[i]["night"]["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND" {
-                json!({"score": null, "reason": "incomplete sleep coverage"})
-            } else { hi::recovery_v2(upto) },
-            "early_warning": hi::early_warning(upto, fat["score"].as_f64()),
+            "recovery": if incomplete { json!({"score": null, "reason": "incomplete sleep coverage"}) } else { hi::recovery_v3(upto, ew["level"].as_str()) },
+            "recovery_v2": if incomplete { Value::Null } else { hi::recovery_v2(upto) },
+            "early_warning": ew,
             "vo2max": {"ml_kg_min": rhr7.and_then(|r| hi::vo2max_uth(hrmax, r)), "hrmax_used": hrmax.round(), "resting_hr_7d": rhr7,
                        "method": "Uth 2004: 15.3 x HRmax / HRrest; HRmax = max(Tanaka, observed)"},
         });
@@ -1397,9 +1417,12 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         "wake_sd_min": std_sample(&wakes).map(|v| round(v, 0)),
         "status": if recent.len() >= 3 { "EXPERIMENTAL" } else { "UNAVAILABLE" },
     });
+    let training = crate::training_plan::plan(&crate::training_plan::PlanInputs { conn: &conn, days: &days, now, off, age })
+        .unwrap_or_else(|e| json!({"available": false, "error": e.to_string()}));
     Ok(json!({
         "schema": RESULTS_SCHEMA,
         "generated": now,
+        "training": training,
         "first_day": days.first().map(|d| d["date"].clone()),
         "days": days,
         "load": load,

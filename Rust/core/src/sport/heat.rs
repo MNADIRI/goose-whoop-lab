@@ -41,7 +41,7 @@ pub struct TempMinute {
 }
 
 impl TempMinute {
-    fn hot(&self) -> bool {
+    pub fn hot(&self) -> bool {
         matches!((self.aux1, self.skin), (Some(a), Some(s)) if a >= HOT_AUX_C && a >= s + INVERSION_C && s >= HOT_SKIN_C)
     }
 }

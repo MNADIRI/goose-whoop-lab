@@ -188,6 +188,14 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
   /// (~10 packets/s) committed about one frame per transaction, ~28 KB of page writes per 124-byte
   /// packet (several GB a day, iOS diskwrites_resource report on 20 Nov).
   private let coalesceDelay: TimeInterval = 1.0
+  /// Set while a sync catches up a long gap (≥ 1 h of history): batches of up to 1 024 rows that wait
+  /// up to 2 s to fill, and a deeper queue so nothing is dropped meanwhile (~150 packets/s). On 1 Dec
+  /// the 39 h catch-up (146 k packets in 17 min) committed every ~1 s and dirtied 1.07 GB in 4 min
+  /// (iOS diskwrites_resource report), mostly index pages rewritten by each small transaction.
+  nonisolated(unsafe) static var bulkMode = false
+  private let bulkCoalesceDelay: TimeInterval = 2.0
+  private var queueLimit: Int { Self.bulkMode ? max(maxQueuedRows, 8_192) : maxQueuedRows }
+  private var batchLimit: Int { Self.bulkMode ? max(maxBatchRows, 1_024) : maxBatchRows }
   private let completionCoalesceDelay: TimeInterval = 1
   private var pendingRows: [CapturedFrameWriteRow] = []
   private var latestCompletion: (@MainActor (CaptureFrameWriteResult) -> Void)?
@@ -225,7 +233,7 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
     stateLock.lock()
     defer { stateLock.unlock() }
 
-    let capacity = max(0, maxQueuedRows - queuedRowCount)
+    let capacity = max(0, queueLimit - queuedRowCount)
     if capacity > 0 {
       let acceptedRows = Array(rows.prefix(capacity))
       acceptedFrameCount = acceptedRows.count
@@ -265,7 +273,7 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
         stateLock.unlock()
         return
       } else {
-        let rowCount = min(maxBatchRows, pendingRows.count)
+        let rowCount = min(batchLimit, pendingRows.count)
         rows = Array(pendingRows.prefix(rowCount))
         pendingRows.removeFirst(rowCount)
         queuedRowCount = max(0, queuedRowCount - rows.count)
@@ -319,6 +327,10 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
 
       if let completion {
         recordCompletion(result, completion: completion)
+      }
+      // catch-up: let the next batch fill up instead of committing whatever arrived meanwhile
+      if Self.bulkMode, rows.count < batchLimit {
+        Thread.sleep(forTimeInterval: bulkCoalesceDelay)
       }
     }
   }

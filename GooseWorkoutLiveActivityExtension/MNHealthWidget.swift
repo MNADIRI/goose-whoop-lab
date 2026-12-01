@@ -167,15 +167,21 @@ private extension DailyHealthCard {
     return "♥ \(m.display)" + (m.live ? " en direct" : (m.detail.map { " \($0)" } ?? ""))
   }
 
+  /// Today's planned session (training plan), until it is done.
+  var workoutLine: String? {
+    guard let m = metric("workout"), !m.isMissing, m.detail != "faite" else { return nil }
+    return m.display
+  }
+
   /// Compact line under the hero (lock screen).
   var compactLine: String {
     let parts: [String?]
     switch context {
     case .morning:
-      parts = [display("sleep"), display("hrv").map { "VFC \($0)" }, display("resting_hr").map { "FC \($0)" }]
+      parts = [workoutLine, display("sleep"), display("hrv").map { "VFC \($0)" }]
     case .daytime:
       if let a = metric("activity"), !a.isMissing, a.liveUntil != nil { return a.display }
-      parts = [heartLine, display("stress").map { "stress \($0)" }, display("steps").map { "\($0) pas" }]
+      parts = [workoutLine, heartLine, display("stress").map { "stress \($0)" }]
     case .evening:
       parts = [display("wind_down").map { "décrocher \($0)" }, display("wake").map { "réveil \($0)" }]
     case .night:

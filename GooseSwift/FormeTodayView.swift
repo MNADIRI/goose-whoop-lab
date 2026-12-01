@@ -1,33 +1,34 @@
+import Combine
 import SwiftUI
 
 /// Level 1 · glance: recovery, effort, sleep, the day's advice and health signals; then the body
 /// last night, the day so far and the week.
 struct FormeTodayView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @EnvironmentObject private var router: AppRouter
   @ObservedObject var labResults: WhoopLabResultsStore
   @ObservedObject var sport: SportController
   @AppStorage(OnboardingStorage.firstName) private var firstName = ""
   @State private var selectedKey: String?
 
+  private var notices: some View { TodayNotices(labResults: labResults) }
+
   var body: some View {
     FormeScroll {
       FormeTodayHeader(ble: model.ble)
+      notices
       if let day = FormeDay(raw: labResults.raw, key: selectedKey) {
         greeting(day)
         dayStrip(day)
-        adviceBanner(day)
-        recoveryHero(day).padding(.top, 32)
+        if day.isToday { sessionBanner(day).padding(.top, 24) }
+        if day.warningLevel == "alert" || day.warningLevel == "watch" { signalsRow(day).padding(.top, 12) }
+        recoveryHero(day).padding(.top, 24)
         HStack(spacing: 12) {
           effortCard(day)
           sleepCard(day)
         }
         .padding(.top, 12)
-        signalsRow(day).padding(.top, 12)
         bodySection(day)
-        daySection(day)
-        weekSection(day)
-        indicatorsLink.padding(.top, 12)
       } else {
         greeting(nil)
         emptyState.padding(.top, 32)
@@ -96,14 +97,34 @@ struct FormeTodayView: View {
     .padding(.top, 24)
   }
 
-  private func adviceBanner(_ day: FormeDay) -> some View {
-    let a = day.advice
-    return NavigationLink(value: FormeRoute.indicators) {
+  /// The day's single call to action: today's session (adapted to this morning), opening Sport on
+  /// it. Without a plan, the recovery advice, opening Sport as well (that is where effort is planned).
+  private func sessionBanner(_ day: FormeDay) -> some View {
+    let plan = TrainingPlan(labResults.raw)
+    let sessions = plan?.todaySessions.filter { $0.kind != "rest" } ?? []
+    let main = sessions.first { $0.run } ?? sessions.first
+    let level = plan?.level ?? ""
+    let family: Forme.Family = level == "go" ? .effort : (level == "rest" || (plan != nil && main == nil) ? .sleep : .calm)
+    let title: String
+    let sub: String
+    let icon: String
+    if let plan {
+      icon = main?.icon ?? "bed.double"
+      title = main?.title ?? "Repos aujourd'hui"
+      let extra = sessions.filter { $0.id != main?.id }.map { $0.title.lowercased(with: Locale(identifier: "fr_FR")) }
+      let what = [main.map { FF.dur($0.minutes) }, extra.isEmpty ? nil : extra.joined(separator: ", ")].compactMap { $0 }.joined(separator: " + ")
+      sub = main == nil ? (plan.today["reason"].s ?? "Récupération : marche, mobilité, sommeil") : "\(TF.levelWord(level)) · \(what)"
+    } else {
+      let a = day.advice
+      (icon, title, sub) = (a.icon, a.title, a.sub)
+    }
+    return Button { router.openSportToday() } label: {
       HStack(spacing: 14) {
-        FormeDisc(systemImage: a.icon)
+        FormeDisc(systemImage: icon)
         VStack(alignment: .leading, spacing: 2) {
-          Text(a.title).font(Forme.sans(16, .bold, relativeTo: .headline)).foregroundStyle(Forme.onBright).lineLimit(2)
-          Text(a.sub).font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.onBright2).lineLimit(2)
+          Text(plan == nil ? "Conseil du jour" : "Ta séance du jour").font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.onBright2)
+          Text(title).font(Forme.sans(16, .bold, relativeTo: .headline)).foregroundStyle(Forme.onBright).lineLimit(2)
+          Text(sub).font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.onBright2).lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         FormeDisc(systemImage: "arrow.up.right")
@@ -111,15 +132,14 @@ struct FormeTodayView: View {
       .padding(.vertical, 12)
       .padding(.leading, 16)
       .padding(.trailing, 14)
-      .frame(minHeight: 76)
-      .background(AuraField(family: .calm).clipShape(Capsule()))
-      .overlay(Capsule().strokeBorder(.white.opacity(0.75), lineWidth: 1))
-      .shadow(color: Forme.Family.recovery.glow.opacity(0.7), radius: 18, x: 0, y: 14)
-      .contentShape(Capsule())
+      .frame(minHeight: 84)
+      .background(AuraField(family: family).clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous)))
+      .overlay(RoundedRectangle(cornerRadius: 34, style: .continuous).strokeBorder(.white.opacity(0.75), lineWidth: 1))
+      .shadow(color: family.glow.opacity(0.7), radius: 18, x: 0, y: 14)
+      .contentShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
     }
     .buttonStyle(FormePressStyle())
-    .padding(.top, 24)
-    .accessibilityLabel("Conseil du jour : \(a.title). \(a.sub)")
+    .accessibilityLabel("Séance du jour : \(title). \(sub). Ouvrir dans Sport")
   }
 
   // MARK: hero cards
@@ -162,12 +182,11 @@ struct FormeTodayView: View {
   }
 
   private func effortCard(_ day: FormeDay) -> some View {
-    let count = sport.sessions.filter { Calendar.current.isDate($0.start, inSameDayAs: day.date) && $0.labelStatus != "rejected" && $0.status == "ended" }.count
-    return NavigationLink(value: FormeRoute.effort(day.isToday ? nil : day.key)) {
+    NavigationLink(value: FormeRoute.effort(day.isToday ? nil : day.key)) {
       AuraCard(family: .effort, radius: 32, padding: 20, height: 240) {
         Text("Effort").font(Forme.sans(17, .regular, relativeTo: .headline))
         DotNumber(value: day.strain.map { FF.num($0) }, size: 52, unit: day.strain == nil ? nil : "%", unitSize: 18).padding(.top, 18)
-        Text(count == 0 ? "Aucune séance" : "\(count) séance\(count > 1 ? "s" : "")").font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.onBright2).padding(.top, 6)
+        Text(day.steps.map { "\(FF.num(Double($0))) pas" } ?? "Pas encore de pas").font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.onBright2).lineLimit(1).minimumScaleFactor(0.75).padding(.top, 6)
         Track(fraction: (day.strain ?? 0) / 100, fill: Forme.hex(0xa51d29), track: .white.opacity(0.66)).padding(.top, 14)
         Spacer(minLength: 8)
         VeilPill(text: day.strainWord, ink: Forme.Family.effort.pillInk)
@@ -203,11 +222,11 @@ struct FormeTodayView: View {
     .accessibilityLabel("Sommeil \(score.map { "\(Int($0)) %" } ?? "en attente"), \(FF.dur(day.asleepMin)). Voir le détail")
   }
 
+  /// Shown only when a health signal is off (otherwise the Indicators tab holds them).
   private func signalsRow(_ day: FormeDay) -> some View {
-    let alert = day.warningLevel == "alert" || day.warningLevel == "watch"
-    return NavigationLink(value: FormeRoute.indicators) {
+    NavigationLink(value: FormeRoute.indicators) {
       HStack(spacing: 12) {
-        FormeDisc(systemImage: alert ? "exclamationmark.shield" : "checkmark.shield", fg: alert ? Forme.strainInk : Forme.posInk, bg: alert ? Forme.strainBg : Forme.posBg, shadow: false)
+        FormeDisc(systemImage: "exclamationmark.shield", fg: Forme.strainInk, bg: Forme.strainBg, shadow: false)
         VStack(alignment: .leading, spacing: 1) {
           Text("Signaux de santé : \(day.signalsTitle.lowercased(with: Locale(identifier: "fr_FR")))").font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink).lineLimit(2)
           Text(day.signalsSubtitle).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).lineLimit(2)
@@ -254,72 +273,7 @@ struct FormeTodayView: View {
     let good = delta.map { d in higherIsBetter.map { $0 ? d >= 0 : d <= 0 } ?? true } ?? true
     return MetricTile(label: label, value: FF.num(v, dec), unit: unit,
                       note: v == nil ? "Pas encore mesurée" : (delta.map { "\(FF.signed($0, dec)) vs tes jours" } ?? "Référence en cours"),
-                      noteColor: delta == nil ? Forme.muted : (good ? Forme.posInk : Forme.calmInk))
-  }
-
-  @ViewBuilder private func daySection(_ day: FormeDay) -> some View {
-    SectionTitle(title: "Ta journée", subtitle: day.isToday ? "En cours · \(FF.num(day.coverageH, 1).replacingOccurrences(of: ",0", with: "")) h de port aujourd'hui" : "Journée complète")
-    NavigationLink(value: FormeRoute.effort(day.isToday ? nil : day.key)) {
-      FrostCard(radius: 36, padding: 20, spacing: 16) {
-        VStack(alignment: .leading, spacing: 8) {
-          HStack(alignment: .firstTextBaseline) {
-            NumberUnit(value: FF.num(day.steps.map(Double.init)), unit: "pas")
-            Spacer()
-            Text("objectif 8 000").font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
-          }
-          Track(fraction: Double(day.steps ?? 0) / 8000, fill: (day.steps ?? 0) >= 8000 ? Forme.green : Forme.ink)
-        }
-        HStack(alignment: .top, spacing: 8) {
-          MiniStat(label: "Calories actives", value: FF.num(day.activeKcal), unit: "kcal")
-          MiniStat(label: "Minutes actives", value: FF.num(day.mvpa), unit: "min")
-          MiniStat(label: "Stress", value: FF.num(day.stressMean), unit: "/100")
-        }
-      }
-    }
-    .buttonStyle(FormePressStyle())
-    .padding(.top, 12)
-  }
-
-  @ViewBuilder private func weekSection(_ day: FormeDay) -> some View {
-    let week = day.past(7)
-    let values = week.map { $0.recoveryScore }
-    let known = values.compactMap { $0 }
-    let avg = known.isEmpty ? nil : known.reduce(0, +) / Double(known.count)
-    SectionTitle(title: "Ta semaine", subtitle: "Récupération des 7 derniers jours")
-    FrostCard(radius: 36, padding: 20, spacing: 16) {
-      HStack(alignment: .firstTextBaseline) {
-        Text(trend(known)).font(Forme.sans(15, .regular, relativeTo: .body)).foregroundStyle(Forme.ink2)
-        Spacer()
-        Text("Moy. \(FF.num(avg))").font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.ink)
-      }
-      DotWeekChart(cols: week.map { .init(label: FF.day($0.date, "EEEEE").uppercased(), value: $0.recoveryScore, today: $0.key == day.key) })
-        .accessibilityLabel("Récupération : " + week.map { "\(FF.day($0.date, "EEEE")) \($0.recoveryScore.map { FF.num($0) } ?? "sans score")" }.joined(separator: ", "))
-    }
-    .padding(.top, 12)
-  }
-
-  private func trend(_ v: [Double]) -> String {
-    guard v.count >= 2, let first = v.first, let last = v.last else { return v.isEmpty ? "Score en calibration" : "Première mesure de la semaine" }
-    let d = last - first
-    if abs(d) < 3 { return "Stable cette semaine" }
-    return d > 0 ? "En hausse de \(Int(d)) points" : "En baisse de \(Int(-d)) points"
-  }
-
-  private var indicatorsLink: some View {
-    NavigationLink(value: FormeRoute.indicators) {
-      HStack(spacing: 14) {
-        FormeDisc(systemImage: "gauge.with.needle", fg: Forme.ink, bg: Forme.sunken, shadow: false)
-        VStack(alignment: .leading, spacing: 2) {
-          Text("Indicateurs avancés").font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
-          Text("Fatigue, VO₂max, rythme circadien, charge").font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        Image(systemName: "chevron.right").font(.system(size: 15, weight: .semibold)).foregroundStyle(Forme.ink).frame(width: 44, height: 44)
-      }
-      .padding(12)
-      .background(FrostCapsule())
-    }
-    .buttonStyle(FormePressStyle())
+                      noteColor: delta == nil || higherIsBetter == nil ? Forme.ink2 : (good ? Forme.posInk : Forme.calmInk))
   }
 
   /// Only on a first install with no analysis yet; while the first analysis runs nothing is shown.
@@ -335,11 +289,86 @@ struct FormeTodayView: View {
 }
 
 /// Header: profile and the device pill (connection, live pulse, battery, last sync).
+/// What the header shows, republished only when one of these values changes. Observing the whole
+/// BLE client re-rendered the header — and laid out the whole Today scroll — on each of its many
+/// per-second publications (HR timestamp and source, HRV, notification times, sync counters).
+@MainActor
+final class StrapHeaderState: ObservableObject {
+  struct Snapshot: Equatable {
+    var connectionState = "disconnected"
+    var reconnectState = "idle"
+    var heartRate: Int?
+    var battery: Int?
+    var syncing = false
+    var lastSync: Date?
+    /// catch-up of a long gap: share of the expected packets received (0-99)
+    var catchUpPct: Int?
+  }
+
+  static let shared = StrapHeaderState()
+  @Published private(set) var snapshot = Snapshot()
+  private var bag = Set<AnyCancellable>()
+  private weak var attached: GooseBLEClient?
+
+  func attach(_ ble: GooseBLEClient) {
+    guard attached !== ble else { return }
+    attached = ble
+    bag.removeAll()
+    let link = Publishers.CombineLatest3(ble.$connectionState, ble.$reconnectState, ble.$liveHeartRateBPM)
+    let rest = Publishers.CombineLatest3(ble.$batteryLevelPercent, ble.$isHistoricalSyncing, ble.$lastHistoricalSyncCompletedAt)
+    let catchUp = Publishers.CombineLatest(ble.$historicalBacklogPackets, ble.$historicalPacketCount)
+      .map { backlog, count -> Int? in backlog > 0 ? min(99, count * 100 / backlog) : nil }
+    Publishers.CombineLatest3(link, rest, catchUp)
+      .map { a, b, c in Snapshot(connectionState: a.0, reconnectState: a.1, heartRate: a.2, battery: b.0, syncing: b.1, lastSync: b.2, catchUpPct: c) }
+      .removeDuplicates()
+      .receive(on: RunLoop.main)
+      .sink { [weak self] in self?.snapshot = $0 }
+      .store(in: &bag)
+  }
+}
+
+/// Two quiet notices under the header: the analysis catching up hours of new strap data (instead of
+/// a screen that looks frozen on an old day), and the app's signature running out.
+private struct TodayNotices: View {
+  @ObservedObject var labResults: WhoopLabResultsStore
+
+  var body: some View {
+    VStack(spacing: 8) {
+      if labResults.isCatchingUp {
+        row(icon: nil, text: "Mise à jour de tes données" + (labResults.dataThrough.map { " depuis le \(FF.day($0, "d MMM"))" } ?? "") + "…")
+      }
+      if AppSigning.warnSoon, let expiry = AppSigning.expiry {
+        row(icon: "clock.badge.exclamationmark", text: expiry > Date()
+            ? "L'app expire \(FF.day(expiry, "EEEE d MMM")) à \(FF.clock(expiry)) : branche l'iPhone au Mac pour la renouveler."
+            : "Signature de l'app expirée : branche l'iPhone au Mac pour la renouveler.")
+      }
+    }
+    .padding(.top, 8)
+  }
+
+  private func row(icon: String?, text: String) -> some View {
+    HStack(spacing: 10) {
+      if let icon { Image(systemName: icon).font(.system(size: 14, weight: .semibold)) } else { ProgressView().controlSize(.small) }
+      Text(text).font(Forme.sans(13, .medium, relativeTo: .footnote)).fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 0)
+    }
+    .foregroundStyle(Forme.ink2)
+    .padding(.horizontal, 16).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .glass(RoundedRectangle(cornerRadius: 20, style: .continuous))
+  }
+}
+
 struct FormeTodayHeader: View {
   @EnvironmentObject private var router: AppRouter
-  @ObservedObject var ble: GooseBLEClient
+  @ObservedObject private var state = StrapHeaderState.shared
+  private var s: StrapHeaderState.Snapshot { state.snapshot }
 
-  private var connected: Bool { ["ready", "connected"].contains(ble.connectionState.lowercased()) }
+  init(ble: GooseBLEClient) {
+    StrapHeaderState.shared.attach(ble)
+  }
+
+  private var connected: Bool { ["ready", "connected"].contains(s.connectionState.lowercased()) }
 
   var body: some View {
     HStack {
@@ -350,15 +379,15 @@ struct FormeTodayHeader: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Profil et réglages")
       Spacer()
-      NavigationLink(value: FormeRoute.indicators) {
+      Button { router.openMore(.device) } label: {
         HStack(spacing: 10) {
           Circle().fill(connected ? Forme.green : Forme.strain).frame(width: 8, height: 8)
             .background(Circle().fill((connected ? Forme.green : Forme.strain).opacity(0.18)).frame(width: 14, height: 14))
-          if let hr = ble.liveHeartRateBPM {
+          if let hr = s.heartRate {
             Label { Text("\(hr)").monospacedDigit() } icon: { Image(systemName: "heart").font(.system(size: 13, weight: .semibold)) }
               .labelStyle(TightLabel())
           }
-          if let b = ble.batteryLevelPercent {
+          if let b = s.battery {
             Label { Text("\(b) %").monospacedDigit() } icon: { Image(systemName: batteryIcon(b)).font(.system(size: 13, weight: .semibold)) }
               .labelStyle(TightLabel())
           }
@@ -378,17 +407,17 @@ struct FormeTodayHeader: View {
 
   private var syncText: String {
     if !connected {
-      return ["connecting", "discovering"].contains(ble.connectionState) || ble.reconnectState.hasPrefix("retrying") ? "Connexion…" : "Déconnecté"
+      return ["connecting", "discovering"].contains(s.connectionState) || s.reconnectState.hasPrefix("retrying") ? "Connexion…" : "Déconnecté"
     }
-    if ble.isHistoricalSyncing { return "Synchro…" }
-    return ble.lastHistoricalSyncCompletedAt.map { FF.clock($0) } ?? "Connecté"
+    if s.syncing { return s.catchUpPct.map { "Rattrapage \($0) %" } ?? "Synchro…" }
+    return s.lastSync.map { FF.clock($0) } ?? "Connecté"
   }
 
   private var accessibility: String {
     var parts = [connected ? "Bracelet connecté" : "Bracelet déconnecté"]
-    if let b = ble.batteryLevelPercent { parts.append("batterie \(b) %") }
-    if let s = ble.lastHistoricalSyncCompletedAt { parts.append("synchronisé à \(FF.clock(s))") }
-    if let hr = ble.liveHeartRateBPM { parts.append("pouls en direct \(hr) bpm") }
+    if let b = s.battery { parts.append("batterie \(b) %") }
+    if let s = s.lastSync { parts.append("synchronisé à \(FF.clock(s))") }
+    if let hr = s.heartRate { parts.append("pouls en direct \(hr) bpm") }
     return parts.joined(separator: ", ")
   }
 

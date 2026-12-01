@@ -1,0 +1,460 @@
+//! Session metrics from the phone and the strap, computed once per session (analyze_session) and kept
+//! in its summary (`summary.metrics`).
+//!
+//! Phone (GPS, `sport_gps`, 1 point/s at best): distance, elapsed and moving time, pace, grade-adjusted
+//! pace (Minetti 2002 energy cost of running on slopes), max speed (30 s), elevation gain / loss
+//! (median-smoothed altitude, 2 m hysteresis), 1 km splits, best efforts, route.
+//! Strap (R18 1 Hz, live packet 40 HR + R-R): heart rate, time in zones from the threshold heart rate
+//! (Friel), TRIMP (Edwards, heart-rate reserve), cadence and steps, stride length, efficiency factor
+//! (speed / HR), aerobic decoupling (Friel Pa:HR, first vs second half), VDOT-equivalent (VO2 of the
+//! grade-adjusted pace / %HRR, Swain 1997), heart-rate recovery at 1 and 2 min, RMSSD of the recovery
+//! (60-180 s after the end), respiration from R-R sinus arrhythmia on quiet windows, skin temperature.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+use crate::dsp::{mean, median, round};
+use crate::GooseResult;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Gps {
+    pub ts: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: Option<f64>,
+    pub hacc: f64,
+}
+
+pub struct Ctx {
+    pub rest: f64,
+    pub hrmax: f64,
+    pub lthr: f64,
+    pub running: bool,
+}
+
+fn hav(a: &Gps, b: &Gps) -> f64 {
+    let r = 6_371_000.0;
+    let (p1, p2) = (a.lat.to_radians(), b.lat.to_radians());
+    let (dp, dl) = (p2 - p1, (b.lon - a.lon).to_radians());
+    let x = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * r * x.sqrt().asin()
+}
+
+/// Minetti 2002: metabolic cost of running (J/kg/m) at grade i (-0.45..0.45).
+fn minetti(i: f64) -> f64 {
+    let i = i.clamp(-0.45, 0.45);
+    155.4 * i.powi(5) - 30.4 * i.powi(4) - 43.3 * i.powi(3) + 46.3 * i.powi(2) + 19.5 * i + 3.6
+}
+
+pub fn load_gps(conn: &Connection, from: f64, to: f64) -> GooseResult<Vec<Gps>> {
+    let mut st = conn.prepare_cached("SELECT ts, lat, lon, alt, hacc, vacc FROM sport_gps WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
+    let rows = st.query_map(params![from, to], |r| {
+        let vacc: Option<f64> = r.get(5)?;
+        Ok(Gps { ts: r.get(0)?, lat: r.get(1)?, lon: r.get(2)?, alt: r.get::<_, Option<f64>>(3)?.filter(|_| vacc.is_some_and(|v| (0.0..=20.0).contains(&v))), hacc: r.get::<_, Option<f64>>(4)?.unwrap_or(99.0) })
+    })?;
+    Ok(rows.filter_map(Result::ok).filter(|p| p.hacc <= 25.0).collect())
+}
+
+struct Strap {
+    hr: std::collections::BTreeMap<i64, f64>,
+    rr: Vec<(i64, f64)>,
+    cad: std::collections::BTreeMap<i64, f64>,
+    steps: Vec<(i64, i64)>,
+    skin: Vec<(i64, f64)>,
+}
+
+fn load_strap(conn: &Connection, from: i64, to: i64) -> GooseResult<Strap> {
+    let mut s = Strap { hr: Default::default(), rr: vec![], cad: Default::default(), steps: vec![], skin: vec![] };
+    let has_r18: bool = conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whoop5_r18'", [], |_| Ok(true)).optional()?.unwrap_or(false);
+    if has_r18 {
+        let mut st = conn.prepare_cached("SELECT ts, hr, steps, cadence_raw, skin_temp_c FROM whoop5_r18 WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
+        let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<f64>>(4)?)))?;
+        for row in rows.flatten() {
+            let (ts, hr, steps, cad, skin) = row;
+            if hr > 25 { s.hr.insert(ts, hr as f64); }
+            if let Some(c) = cad.filter(|c| *c > 20) { s.cad.insert(ts, 60.0 * 200.0 / c as f64); }
+            if let Some(st) = steps { s.steps.push((ts, st)); }
+            if let Some(t) = skin.filter(|t| (20.0..45.0).contains(t)) { s.skin.push((ts, t)); }
+        }
+    }
+    // live heart rate (packet 40) wins: lower latency, same sensor; R-R only exists live
+    let mut st = conn.prepare_cached("SELECT ts, hr, rr FROM sport_live WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
+    let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?)))?;
+    for row in rows.flatten() {
+        let (ts, hr, rr) = row;
+        if let Some(h) = hr.filter(|h| *h > 25.0) { s.hr.insert(ts, h); }
+        for v in rr.unwrap_or_default().split(',').filter_map(|x| x.trim().parse::<f64>().ok()) {
+            if (280.0..2000.0).contains(&v) { s.rr.push((ts, v)); }
+        }
+    }
+    Ok(s)
+}
+
+fn friel_zone(hr: f64, lthr: f64) -> usize {
+    let x = hr / lthr;
+    if x < 0.85 { 0 } else if x < 0.90 { 1 } else if x < 0.95 { 2 } else if x < 1.00 { 3 } else { 4 }
+}
+
+fn mean_hr(s: &Strap, a: i64, b: i64) -> Option<f64> {
+    mean(&s.hr.range(a..=b).map(|(_, v)| *v).collect::<Vec<_>>())
+}
+
+/// Respiratory rate from R-R sinus arrhythmia on 64 s windows (4 Hz resampling, peak 6-45 /min,
+/// kept only when the peak holds >= 25 % of the band power and the heart is below 140 bpm).
+fn respiration(s: &Strap) -> (Option<f64>, usize) {
+    if s.rr.len() < 60 { return (None, 0); }
+    // beat times from the R-R sequence anchored on each second's timestamp
+    let mut beats: Vec<(f64, f64)> = Vec::new();
+    let mut t = s.rr[0].0 as f64;
+    for (ts, v) in &s.rr {
+        t = t.max(*ts as f64) + v / 1000.0;
+        beats.push((t, *v));
+    }
+    let (t0, t1) = (beats[0].0, beats.last().unwrap().0);
+    let mut out = Vec::new();
+    let mut w = t0;
+    while w + 64.0 <= t1 {
+        let win: Vec<(f64, f64)> = beats.iter().copied().filter(|b| b.0 >= w && b.0 < w + 64.0).collect();
+        let hr = 60_000.0 / median(&win.iter().map(|b| b.1).collect::<Vec<_>>()).unwrap_or(1000.0);
+        if win.len() >= 40 && hr < 140.0 {
+            let n = 256;
+            let mut x = vec![0.0; n];
+            let mut j = 0;
+            for (k, xv) in x.iter_mut().enumerate() {
+                let tk = w + k as f64 * 0.25;
+                while j + 1 < win.len() && win[j + 1].0 < tk { j += 1; }
+                *xv = if j + 1 < win.len() {
+                    let (a, b) = (win[j], win[j + 1]);
+                    a.1 + (b.1 - a.1) * ((tk - a.0) / (b.0 - a.0).max(1e-6)).clamp(0.0, 1.0)
+                } else { win[j].1 };
+            }
+            let m = x.iter().sum::<f64>() / n as f64;
+            x.iter_mut().for_each(|v| *v -= m);
+            let power = |f: f64| {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (k, v) in x.iter().enumerate() {
+                    let a = 2.0 * std::f64::consts::PI * f * k as f64 * 0.25;
+                    re += v * a.cos();
+                    im -= v * a.sin();
+                }
+                re * re + im * im
+            };
+            let freqs: Vec<f64> = (0..=140).map(|i| 0.05 + i as f64 * 0.005).collect();
+            let p: Vec<f64> = freqs.iter().map(|f| power(*f)).collect();
+            let total: f64 = p.iter().sum::<f64>().max(1e-9);
+            let (bi, _) = p.iter().enumerate().filter(|(i, _)| freqs[*i] >= 0.1 && freqs[*i] <= 0.75).max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+            let near: f64 = p.iter().enumerate().filter(|(i, _)| (freqs[*i] - freqs[bi]).abs() <= 0.03).map(|(_, v)| v).sum();
+            if near / total >= 0.25 { out.push(freqs[bi] * 60.0); }
+        }
+        w += 32.0;
+    }
+    (median(&out), out.len())
+}
+
+pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> GooseResult<Value> {
+    let strap = load_strap(conn, start - 120, end + 180)?;
+    let gps = load_gps(conn, start as f64 - 30.0, end as f64 + 30.0).unwrap_or_default();
+    let dur = (end - start).max(1) as f64;
+    let vmax = if ctx.running { 8.0 } else { 30.0 };
+
+    // ---- GPS track
+    let mut t: Vec<f64> = Vec::new();
+    let mut d: Vec<f64> = Vec::new();
+    let mut alt: Vec<Option<f64>> = Vec::new();
+    let mut moving_s = 0.0;
+    let mut moving_d = 0.0;
+    for (i, p) in gps.iter().enumerate() {
+        if i == 0 { t.push(p.ts); d.push(0.0); alt.push(p.alt); continue; }
+        let prev = &gps[i - 1];
+        let dt = p.ts - prev.ts;
+        if dt <= 0.0 { continue; }
+        let mut step = hav(prev, p);
+        if step / dt > vmax { step = 0.0; }
+        if dt < 30.0 && step / dt >= if ctx.running { 0.8 } else { 0.5 } { moving_s += dt; moving_d += step; }
+        t.push(p.ts);
+        d.push(d.last().unwrap() + step);
+        alt.push(p.alt);
+    }
+    let has_gps = d.len() >= 30 && *d.last().unwrap_or(&0.0) >= 200.0;
+    // smoothed altitude (median of 7) and gain / loss with 2 m hysteresis
+    let alt_s: Vec<Option<f64>> = (0..alt.len()).map(|i| {
+        let w: Vec<f64> = alt[i.saturating_sub(3)..(i + 4).min(alt.len())].iter().flatten().copied().collect();
+        median(&w)
+    }).collect();
+    let (mut gain, mut loss) = (0.0, 0.0);
+    let mut anchor: Option<f64> = None;
+    for a in alt_s.iter().flatten() {
+        match anchor {
+            None => anchor = Some(*a),
+            Some(r) if *a - r >= 2.0 => { gain += a - r; anchor = Some(*a) }
+            Some(r) if r - *a >= 2.0 => { loss += r - a; anchor = Some(*a) }
+            _ => {}
+        }
+    }
+    // grade-adjusted (flat-equivalent) distance on 50 m chunks
+    let mut eq_cum = vec![0.0; d.len()];
+    {
+        let mut last_i = 0;
+        for i in 1..d.len() {
+            eq_cum[i] = eq_cum[i - 1] + (d[i] - d[i - 1]);
+            if d[i] - d[last_i] >= 50.0 || i == d.len() - 1 {
+                if let (Some(a0), Some(a1)) = (alt_s[last_i], alt_s[i]) {
+                    let dd = d[i] - d[last_i];
+                    let factor = minetti((a1 - a0) / dd.max(1.0)) / 3.6;
+                    let base = eq_cum[last_i];
+                    for k in last_i + 1..=i {
+                        eq_cum[k] = base + (d[k] - d[last_i]) * factor;
+                    }
+                }
+                last_i = i;
+            }
+        }
+    }
+    let at_dist = |target: f64, from: usize| -> Option<(usize, f64)> {
+        (from.max(1)..d.len()).find(|&j| d[j] >= target).map(|j| {
+            let f = (target - d[j - 1]) / (d[j] - d[j - 1]).max(1e-6);
+            (j, t[j - 1] + f * (t[j] - t[j - 1]))
+        })
+    };
+    let mut splits: Vec<Value> = Vec::new();
+    if has_gps {
+        let total = *d.last().unwrap();
+        let mut prev_t = t[0];
+        let mut prev_i = 0;
+        let mut km = 1.0;
+        while km * 1000.0 <= total + 1e-6 || (km - 1.0) * 1000.0 + 200.0 <= total {
+            let target = (km * 1000.0).min(total);
+            let Some((j, tt)) = at_dist(target, prev_i) else { break };
+            let seg_d = target - (km - 1.0) * 1000.0;
+            let secs = tt - prev_t;
+            let eq = eq_cum[j] - eq_cum[prev_i];
+            let dz = match (alt_s[prev_i], alt_s[j]) { (Some(a), Some(b)) => Some(round(b - a, 0)), _ => None };
+            let cad = mean(&strap.cad.range(prev_t as i64..=tt as i64).map(|(_, v)| *v).filter(|v| *v > 100.0).collect::<Vec<_>>());
+            splits.push(json!({"km": round(km - 1.0 + seg_d / 1000.0, 2), "s": round(secs, 0), "pace": round(secs / (seg_d / 1000.0), 0),
+                "gap": (eq > 10.0).then(|| round(secs / (eq / 1000.0) * (seg_d / 1000.0) / (seg_d / 1000.0), 0)),
+                "hr": mean_hr(&strap, prev_t as i64, tt as i64).map(|v| round(v, 0)), "cad": cad.map(|v| round(v, 0)), "dz": dz}));
+            prev_t = tt;
+            prev_i = j;
+            if target >= total { break; }
+            km += 1.0;
+        }
+    }
+    let mut best = serde_json::Map::new();
+    if has_gps {
+        for (name, dist) in [("400 m", 400.0), ("1 km", 1000.0), ("1 mile", 1609.0), ("5 km", 5000.0), ("10 km", 10_000.0), ("Semi", 21_097.5)] {
+            if *d.last().unwrap() < dist { continue; }
+            let mut j = 0;
+            let mut bt: Option<f64> = None;
+            for i in 0..d.len() {
+                while j < d.len() && d[j] - d[i] < dist { j += 1; }
+                if j >= d.len() { break; }
+                let f = (dist - (d[j - 1] - d[i])) / (d[j] - d[j - 1]).max(1e-6);
+                let tt = t[j - 1] - t[i] + f * (t[j] - t[j - 1]);
+                if bt.is_none_or(|b| tt < b) { bt = Some(tt); }
+            }
+            if let Some(b) = bt { best.insert(name.into(), json!(round(b, 0))); }
+        }
+    }
+    // max speed over 30 s
+    let mut vmax30: f64 = 0.0;
+    {
+        let mut j = 0;
+        for i in 0..t.len() {
+            while j < t.len() && t[j] - t[i] < 30.0 { j += 1; }
+            if j >= t.len() { break; }
+            vmax30 = vmax30.max((d[j] - d[i]) / (t[j] - t[i]));
+        }
+    }
+
+    // ---- strap
+    let in_session: Vec<(i64, f64)> = strap.hr.range(start..=end).map(|(k, v)| (*k, *v)).collect();
+    let hrs: Vec<f64> = in_session.iter().map(|x| x.1).collect();
+    let mut zones = [0.0f64; 5];
+    let reserve = (ctx.hrmax - ctx.rest).max(1.0);
+    let mut trimp = 0.0;
+    let mut last_ts: Option<i64> = None;
+    for (ts, h) in &in_session {
+        let dt = last_ts.map_or(1.0, |l| ((ts - l) as f64).clamp(0.0, 5.0));
+        last_ts = Some(*ts);
+        zones[friel_zone(*h, ctx.lthr)] += dt / 60.0;
+        let x = ((h - ctx.rest) / reserve).clamp(0.0, 1.0);
+        trimp += [0.5, 0.6, 0.7, 0.8, 0.9].iter().filter(|th| x >= **th).count() as f64 * dt / 60.0;
+    }
+    let steps_total: i64 = strap.steps.windows(2).filter(|w| w[0].0 >= start && w[1].0 <= end).map(|w| w[1].1 - w[0].1).filter(|v| *v > 0 && *v < 300).sum();
+    let cad_vals: Vec<f64> = strap.cad.range(start..=end).map(|(_, v)| *v).filter(|v| if ctx.running { *v > 120.0 } else { *v > 40.0 }).collect();
+    let cad_mean = mean(&cad_vals);
+    let moving_speed = (moving_s > 60.0).then(|| moving_d / moving_s * 60.0); // m/min
+    let gap_speed = (has_gps && moving_s > 60.0).then(|| {
+        let total_eq = *eq_cum.last().unwrap_or(&0.0);
+        let total_d = *d.last().unwrap_or(&1.0);
+        moving_speed.unwrap_or(0.0) * total_eq / total_d.max(1.0)
+    });
+    // the GPS often starts after the session (auto detection backdates it): the uncovered part is
+    // estimated from the strap's steps x the stride measured while the GPS was on
+    let coverage = if has_gps { ((t.last().unwrap() - t[0]) / dur).min(1.0) } else { 0.0 };
+    let stride = match (moving_speed, cad_mean) { (Some(v), Some(c)) if c > 100.0 => Some(v / c), _ => None };
+    let distance_est = if has_gps && coverage < 0.95 {
+        let covered_steps: i64 = strap.steps.windows(2).filter(|w| (w[0].0 as f64) >= t[0] && (w[1].0 as f64) <= *t.last().unwrap()).map(|w| w[1].1 - w[0].1).filter(|v| *v > 0 && *v < 300).sum();
+        stride.map(|s| d.last().unwrap() + (steps_total - covered_steps).max(0) as f64 * s)
+    } else { None };
+    let mov_hr: Vec<f64> = if has_gps {
+        let mut v = Vec::new();
+        for i in 1..t.len() {
+            let dt = t[i] - t[i - 1];
+            if dt > 0.0 && dt < 30.0 && (d[i] - d[i - 1]) / dt >= 0.8 {
+                if let Some(h) = strap.hr.get(&(t[i] as i64)) { v.push(*h) }
+            }
+        }
+        v
+    } else { hrs.clone() };
+    let hr_mov = mean(&mov_hr);
+    let ef = match (moving_speed, hr_mov) { (Some(v), Some(h)) if h > 0.0 => Some(v / h), _ => None };
+    // decoupling: efficiency of the first vs the second half of the moving time
+    let decoupling = if has_gps && moving_s >= 1200.0 {
+        let mid = t[0] + (t.last().unwrap() - t[0]) / 2.0;
+        let half = |a: f64, b: f64| -> Option<f64> {
+            let ia = t.iter().position(|x| *x >= a)?;
+            let ib = t.iter().rposition(|x| *x <= b)?;
+            let v = (d[ib] - d[ia]) / (t[ib] - t[ia]).max(1.0) * 60.0;
+            let h = mean_hr(&strap, a as i64, b as i64)?;
+            Some(v / h)
+        };
+        match (half(t[0], mid), half(mid, *t.last().unwrap())) { (Some(e1), Some(e2)) => Some(round(100.0 * (e1 - e2) / e1, 1)), _ => None }
+    } else { None };
+    let vdot_est = match (gap_speed.or(moving_speed), hr_mov) {
+        (Some(v), Some(h)) if moving_s >= 900.0 => {
+            let frac = (h - ctx.rest) / reserve;
+            (0.45..=0.95).contains(&frac).then(|| round(3.5 + (crate::training_plan::vo2_of_speed(v) - 3.5) / frac, 1))
+        }
+        _ => None,
+    };
+    let around = |ts: i64| mean(&strap.hr.range(ts - 5..=ts + 5).map(|(_, v)| *v).collect::<Vec<_>>());
+    let hr_end = mean(&strap.hr.range(end - 10..=end).map(|(_, v)| *v).collect::<Vec<_>>());
+    let (h60, h120) = (around(end + 60), around(end + 120));
+    let rec_rr: Vec<f64> = strap.rr.iter().filter(|(ts, _)| *ts >= end + 60 && *ts <= end + 180).map(|x| x.1).collect();
+    let rmssd = (rec_rr.len() >= 60).then(|| {
+        let diffs: Vec<f64> = rec_rr.windows(2).filter(|w| (w[1] - w[0]).abs() < 0.2 * w[0]).map(|w| (w[1] - w[0]).powi(2)).collect();
+        (diffs.len() >= 40).then(|| round((diffs.iter().sum::<f64>() / diffs.len() as f64).sqrt(), 1))
+    }).flatten();
+    let (resp, resp_n) = respiration(&strap);
+    let skin_in: Vec<(i64, f64)> = strap.skin.iter().copied().filter(|(ts, _)| *ts >= start && *ts <= end).collect();
+
+    // ---- series every 15 s (charts)
+    let mut series = json!({"t": [], "pace": [], "hr": [], "cad": [], "alt": []});
+    let mut b = start;
+    while b < end {
+        let e = b + 15;
+        let pace = if has_gps {
+            let ia = t.iter().position(|x| *x >= b as f64 - 15.0);
+            let ib = t.iter().rposition(|x| *x <= e as f64 + 15.0);
+            match (ia, ib) { (Some(a), Some(z)) if z > a && d[z] - d[a] > 5.0 => Some(round((t[z] - t[a]) / ((d[z] - d[a]) / 1000.0), 0)).filter(|p| *p < 1200.0), _ => None }
+        } else { None };
+        let a = if has_gps { t.iter().position(|x| *x >= b as f64).and_then(|i| alt_s[i]).map(|v| round(v, 0)) } else { None };
+        for (k, v) in [("t", json!(b)), ("pace", json!(pace)), ("hr", json!(mean_hr(&strap, b, e).map(|v| round(v, 0)))),
+                       ("cad", json!(mean(&strap.cad.range(b..e).map(|(_, v)| *v).collect::<Vec<_>>()).map(|v| round(v, 0)))), ("alt", json!(a))] {
+            series[k].as_array_mut().unwrap().push(v);
+        }
+        b = e;
+    }
+    // route, at most 400 points, with the local pace
+    let route: Vec<Value> = if has_gps {
+        let step = (gps.len() / 400).max(1);
+        (0..gps.len()).step_by(step).map(|i| {
+            let ia = i.saturating_sub(10);
+            let ib = (i + 10).min(t.len() - 1);
+            let pace = (d[ib] - d[ia] > 5.0).then(|| round((t[ib] - t[ia]) / ((d[ib] - d[ia]) / 1000.0), 0));
+            json!([round(gps[i].lat, 6), round(gps[i].lon, 6), pace])
+        }).collect()
+    } else { vec![] };
+    let alts: Vec<f64> = alt_s.iter().flatten().copied().collect();
+    let zone_bounds: Vec<f64> = [0.85, 0.90, 0.95, 1.00].iter().map(|f| (ctx.lthr * f).round()).collect();
+    Ok(json!({
+        "gps": {
+            "available": has_gps, "points": gps.len(), "coverage_pct": round(100.0 * coverage, 0),
+            "distance_m": has_gps.then(|| round(*d.last().unwrap(), 0)), "distance_est_m": distance_est.map(|v| round(v, 0)),
+            "elapsed_s": dur, "moving_s": round(moving_s, 0),
+            "pace_s_km": (has_gps && moving_d > 0.0).then(|| round(moving_s / (moving_d / 1000.0), 0)),
+            "gap_s_km": gap_speed.filter(|v| *v > 0.0).map(|v| round(60_000.0 / v, 0)),
+            "max_speed_kmh": (vmax30 > 0.0).then(|| round(vmax30 * 3.6, 1)),
+            "elev_gain_m": has_gps.then(|| round(gain, 0)), "elev_loss_m": has_gps.then(|| round(loss, 0)),
+            "alt_min": alts.iter().copied().reduce(f64::min).map(|v| round(v, 0)), "alt_max": alts.iter().copied().reduce(f64::max).map(|v| round(v, 0)),
+        },
+        "splits": splits,
+        "best": best,
+        "route": route,
+        "series": series,
+        "hr": {
+            "mean": mean(&hrs).map(|v| round(v, 0)), "max": hrs.iter().copied().reduce(f64::max), "moving_mean": hr_mov.map(|v| round(v, 0)),
+            "zones_min": zones.iter().map(|z| round(*z, 1)).collect::<Vec<_>>(), "lthr": ctx.lthr.round(),
+            "zone_bounds": zone_bounds,
+            "trimp": round(trimp, 1), "effort_pct": round(100.0 * (1.0 - (-trimp / 250.0).exp()), 0),
+        },
+        "cadence": {"mean_spm": cad_mean.map(|v| round(v, 0)), "max_spm": cad_vals.iter().copied().reduce(f64::max).map(|v| round(v, 0)),
+                    "stride_m": stride.map(|v| round(v, 2)), "steps": steps_total},
+        "physio": {
+            "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
+            "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
+            "rmssd_recovery": rmssd, "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
+            "skin_start": skin_in.first().map(|x| round(x.1, 1)), "skin_max": skin_in.iter().map(|x| x.1).reduce(f64::max).map(|v| round(v, 1)),
+            "skin_delta": match (skin_in.first(), skin_in.last()) { (Some(a), Some(b)) => Some(round(b.1 - a.1, 1)), _ => None },
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        crate::sport::ensure_tables(&c).unwrap();
+        c
+    }
+
+    #[test]
+    fn steady_run_on_a_straight_line_gives_distance_pace_splits_and_zones() {
+        let c = db();
+        // 2.4 km eastwards at 3.33 m/s (5'00"/km), 1 point/s, 10 m climb in the middle km
+        let (lat0, lon0): (f64, f64) = (50.85, 4.35);
+        let m_per_deg_lon = 111_320.0 * lat0.to_radians().cos();
+        for s in 0..=720 {
+            let x = s as f64 * 3.333;
+            let alt = 50.0 + if (1000.0..2000.0).contains(&x) { (x - 1000.0) / 100.0 } else if x >= 2000.0 { 10.0 } else { 0.0 };
+            c.execute("INSERT INTO sport_gps (ts, lat, lon, alt, hacc, vacc, speed) VALUES (?1, ?2, ?3, ?4, 5, 3, 3.33)", params![1000.0 + s as f64, lat0, lon0 + x / m_per_deg_lon, alt]).unwrap();
+            c.execute("INSERT INTO sport_live (ts, hr, rr, arrival) VALUES (?1, ?2, '', 0)", params![1000 + s, 150.0]).unwrap();
+        }
+        let m = session_metrics(&c, 1000, 1720, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: true }).unwrap();
+        let dist = m["gps"]["distance_m"].as_f64().unwrap();
+        assert!((dist - 2400.0).abs() < 30.0, "{dist}");
+        let pace = m["gps"]["pace_s_km"].as_f64().unwrap();
+        assert!((pace - 300.0).abs() < 5.0, "{pace}");
+        assert_eq!(m["splits"].as_array().unwrap().len(), 3);
+        // the climbing km is slower once adjusted: its GAP is faster than its pace
+        let s2 = &m["splits"][1];
+        assert!(s2["gap"].as_f64().unwrap() < s2["pace"].as_f64().unwrap(), "{s2}");
+        assert!((m["gps"]["elev_gain_m"].as_f64().unwrap() - 10.0).abs() <= 3.0);
+        // 150 bpm vs LTHR 170 = 88 % -> zone 2
+        assert!(m["hr"]["zones_min"][1].as_f64().unwrap() > 11.0);
+        assert!(m["physio"]["ef"].as_f64().unwrap() > 1.2);
+        assert!(m["best"]["1 km"].as_f64().unwrap() > 290.0);
+    }
+
+    #[test]
+    fn respiration_is_found_in_sinus_arrhythmia() {
+        let c = db();
+        // 4 min at ~60 bpm with R-R modulated at 15 breaths/min
+        let mut tsec = 0.0f64;
+        let mut per_sec: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+        while tsec < 240.0 {
+            let rr = 1000.0 + 60.0 * (2.0 * std::f64::consts::PI * 0.25 * tsec).sin();
+            per_sec.entry(2000 + tsec as i64).or_default().push(rr);
+            tsec += rr / 1000.0;
+        }
+        for (ts, rr) in per_sec {
+            c.execute("INSERT INTO sport_live (ts, hr, rr, arrival) VALUES (?1, 60, ?2, 0)", params![ts, rr.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(",")]).unwrap();
+        }
+        let m = session_metrics(&c, 2000, 2240, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: false }).unwrap();
+        let r = m["physio"]["resp_rpm"].as_f64().unwrap();
+        assert!((r - 15.0).abs() <= 1.5, "{r}");
+    }
+}

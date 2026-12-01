@@ -50,14 +50,20 @@ struct FormeRecoveryView: View {
 
   @ViewBuilder private func components(_ day: FormeDay) -> some View {
     let comps = day.indices["recovery"]["components"].dict
+    let rec = day.indices["recovery"]
+    let ck = TrainingPlan(labResults.raw)?.today["checkin"]
     let order: [(String, String, String)] = [
       ("hrv_night", "VFC (variabilité cardiaque) de la nuit", day.hrv.map { "\(FF.num($0)) ms" } ?? "—"),
+      ("hrv_7d", "VFC moyenne sur 7 nuits", day.indices["fatigue"]["ln_rmssd_7d"].d.map { "\(FF.num(exp($0))) ms" } ?? "—"),
       ("resting_hr", "Pouls au repos", day.rhr.map { "\(FF.num($0)) bpm" } ?? "—"),
-      ("sleep_performance", "Performance du sommeil", day.asleepMin.map { "\(FF.dur($0)) dormies" } ?? "—"),
-      ("hrv_morning", "VFC au réveil", day.morningHRV.map { "\(FF.num($0)) ms" } ?? "—"),
-      ("hr_recovery_after_effort", "Récupération cardiaque après effort", "—"),
-      ("training_form", "Forme d'entraînement (Banister)", day.formCalibration.map { "Calibration \($0.days)/\($0.needed) j" } ?? day.banister.tsb.map { "TSB \(FF.signed($0, 0))" } ?? "—"),
+      ("sleep_duration", "Durée de sommeil", day.asleepMin.map { "\(FF.dur($0)) dormies" } ?? "—"),
+      ("sleep_quality", "Qualité du sommeil", day.sleepScore.map { "\(FF.num($0))/100" } ?? "—"),
+      ("sleep_debt", "Dette de sommeil sur 7 nuits", rec["sleep_debt_7d_h"].d.map { "\(FF.num($0, 1)) h" } ?? "—"),
+      ("residual_load", "Charge des 48 dernières heures", rec["load_48h"].d.map { "TRIMP \(FF.num($0))" } ?? "—"),
+      ("subjective", "Ressenti du matin", ck.map { c in "énergie \(c["energy"].i ?? 0)/5 · jambes \(c["legs"].i ?? 0)/5" } ?? "Non renseigné"),
       ("respiration", "Respiration", day.resp.map { "\(FF.num($0, 1)) /min" } ?? "—"),
+      ("skin_temp", "Température cutanée", day.skinDelta.map { "\(FF.signed($0, 1)) °C" } ?? "—"),
+      ("hr_recovery", "Récupération cardiaque après effort", "—"),
     ]
     SectionTitle(title: "Ce qui fait ton score", subtitle: "Écart à ta référence et poids de chaque signal")
     FrostCard(radius: 36, padding: 20, spacing: 0) {
@@ -66,14 +72,19 @@ struct FormeRecoveryView: View {
         let c = comps[o.0]
         ZBarRow(label: o.1, value: o.2, weight: c?["weight"].d ?? defaultWeight(o.0), z: c?["z"].d)
       }
-      Text("À gauche du trait : moins bon que d'habitude. À droite : meilleur.")
+      ForEach(Array(rec["caps"].arr.enumerated()), id: \.offset) { _, cap in
+        Label("Plafonné à \(FF.num(cap["cap"].d)) : \(cap["reason"].s ?? "")", systemImage: "exclamationmark.shield")
+          .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.strainInk).padding(.top, 10)
+      }
+      Text("À gauche du trait : moins bon que d'habitude. À droite : meilleur. Les poids des signaux absents sont répartis sur les autres.")
         .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).padding(.top, 8)
     }
     .padding(.top, 12)
   }
 
   private func defaultWeight(_ k: String) -> Double {
-    ["hrv_night": 0.30, "hrv_morning": 0.10, "resting_hr": 0.20, "respiration": 0.05, "sleep_performance": 0.15, "hr_recovery_after_effort": 0.10, "training_form": 0.10][k] ?? 0
+    ["hrv_night": 0.22, "hrv_7d": 0.13, "resting_hr": 0.13, "sleep_duration": 0.12, "sleep_quality": 0.08, "sleep_debt": 0.05,
+     "residual_load": 0.12, "respiration": 0.04, "skin_temp": 0.03, "hr_recovery": 0.03, "subjective": 0.15][k] ?? 0
   }
 
   @ViewBuilder private func trend(_ day: FormeDay) -> some View {

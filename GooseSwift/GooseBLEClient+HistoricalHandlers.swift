@@ -462,6 +462,7 @@ extension GooseBLEClient {
         return
       }
       lastHistoricalRangeWords = Self.historicalRangeWords(payload)
+      noteHistoricalBacklog(lastHistoricalRangeWords)
       updateHistoricalRangeDebugStatus("success seq=\(pending.sequence)\(detail)")
       emitHistoricalRangeTelemetry(
         status: "success",
@@ -623,6 +624,8 @@ extension GooseBLEClient {
     let rangeOnly = historicalRangePollOnly
     isHistoricalSyncing = false
     historicalRangePollOnly = false
+    historicalBacklogPackets = 0
+    CaptureFrameWriteQueue.bulkMode = false
     publishHistoricalPacketCountIfNeeded(force: true, at: completedAt)
     historicalSyncStatus = "synced"
     lastHistoricalSyncCompletedAt = completedAt
@@ -658,6 +661,8 @@ extension GooseBLEClient {
     historicalDataResultAckEnabled = true
     isHistoricalSyncing = false
     historicalRangePollOnly = false
+    historicalBacklogPackets = 0
+    CaptureFrameWriteQueue.bulkMode = false
     publishHistoricalPacketCountIfNeeded(force: true)
     historicalSyncStatus = "failed"
     // Kept for diagnostics only: a failed sync is harmless (the strap keeps the records), so no sheet

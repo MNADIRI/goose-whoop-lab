@@ -71,6 +71,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.marwannadiri.goose.db-maintenance</string>
+		<string>com.marwannadiri.goose.analysis</string>
 	</array>
 </dict>
 </plist>

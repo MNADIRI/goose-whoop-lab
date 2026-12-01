@@ -739,6 +739,51 @@ fn steps_metric(i: &Inputs, day: Option<&Value>) -> Metric {
     m
 }
 
+/// Today's session of the training plan (training_plan.rs), adapted to the morning recovery.
+fn workout_metric(i: &Inputs) -> Option<Metric> {
+    let t = &i.a.root["training"]["today"];
+    let key = crate::whoop_lab_analysis::date_key(local_midnight(i.now, i.off), i.off);
+    if t["date"].as_str() != Some(key.as_str()) {
+        return None;
+    }
+    let sessions = t["sessions"].as_array()?;
+    let main = sessions.iter().find(|s| s["run"] == true).or_else(|| sessions.first())?;
+    let minutes = main["minutes"].as_f64().unwrap_or(0.0);
+    let rest = main["kind"] == "rest";
+    let others: Vec<String> = sessions.iter().filter(|s| *s != main && s["kind"] != "rest").filter_map(|s| s["title"].as_str()).map(|x| x.to_lowercase()).collect();
+    let detail = if t["done"] == true {
+        "faite".to_string()
+    } else if rest {
+        "récupération".to_string()
+    } else if others.is_empty() {
+        dur(minutes)
+    } else {
+        format!("{} + {}", dur(minutes), others.join(", "))
+    };
+    let mut m = Metric::new("workout", "Séance du jour", "min", "training.plan", crate::training_plan::PLAN_VERSION)
+        .value(minutes, main["title"].as_str().unwrap_or("Séance").to_string(), Quality::Estimated)
+        .detail(Some(detail));
+    m.computed_at = i.a.generated();
+    m.valid_until = Some(local_midnight(i.now, i.off) + 86_400);
+    Some(m)
+}
+
+/// Sentence for the workout: what to do, and how the morning changed it.
+fn workout_text(i: &Inputs) -> Option<String> {
+    let t = &i.a.root["training"]["today"];
+    let sessions = t["sessions"].as_array()?;
+    let main = sessions.iter().find(|s| s["run"] == true).or_else(|| sessions.first())?;
+    if main["kind"] == "rest" {
+        return Some(if t["changed"].is_string() { "Repos aujourd'hui : la séance est reportée, ton corps récupère.".into() } else { "Jour de repos au programme : marche, mobilité, sommeil.".into() });
+    }
+    let summary = main["summary"].as_str().unwrap_or("");
+    Some(match t["level"].as_str() {
+        Some("easy") if t["changed"].is_string() => format!("Séance adaptée : {}.", summary),
+        Some("modulated") if t["changed"].is_string() => format!("Séance ajustée : {}.", summary),
+        _ => format!("{} : {}.", main["title"].as_str().unwrap_or("Séance"), summary),
+    })
+}
+
 fn daytime_metrics(i: &Inputs) -> (Vec<Metric>, Vec<Metric>) {
     let day = today_day(i);
     let mut secondary = Vec::new();
@@ -891,6 +936,11 @@ fn insight(context: Context, primary: &[Metric], secondary: &[Metric], i: &Input
             if let Some(m) = secondary.iter().find(|m| ["respiration", "spo2", "skin_temp"].contains(&m.id)) {
                 return ins("vital_deviation", format!("{} inhabituelle cette nuit ({}) : à surveiller.", m.label, m.display), vec![m.id]);
             }
+            if let (Some(_), Some(text)) = (find(&all, "workout").filter(|m| m.quality != Quality::Missing), workout_text(i)) {
+                if let Some(r) = v("recovery") {
+                    return ins("training", format!("Récup {} · {}", num(r, 0), text), vec!["recovery", "workout"]);
+                }
+            }
             if v("sleep_debt").is_some_and(|d| d >= 180.0) {
                 return ins("debt", format!("Dette de sommeil de {} sur 7 nuits : vise un coucher plus tôt ce soir.", dur(v("sleep_debt").unwrap())), vec!["sleep_debt"]);
             }
@@ -904,6 +954,9 @@ fn insight(context: Context, primary: &[Metric], secondary: &[Metric], i: &Input
         Context::Daytime => {
             if let Some(a) = find(&all, "activity").filter(|m| m.live_until.is_some()) {
                 return ins("workout", format!("Séance en cours : {}. La FC élevée vient de l'effort, pas du stress.", a.display), vec!["activity", "hr"]);
+            }
+            if let (Some(_), Some(text)) = (find(&all, "workout").filter(|m| m.quality != Quality::Missing && m.detail.as_deref() != Some("faite")), workout_text(i)) {
+                return ins("training", text, vec!["workout"]);
             }
             if let Some(h) = v("stress_high") {
                 return ins("stress_rest", format!("{} de stress élevé au repos aujourd'hui, hors effort.", dur(h)), vec!["stress_high"]);
@@ -1002,6 +1055,13 @@ fn card(context: Context, i: &Inputs, decision: &ContextDecision, at: i64, pendi
         Context::Evening => evening_metrics(i),
         Context::Night => night_metrics(i),
     };
+    if let Some(w) = workout_metric(i) {
+        match context {
+            Context::Daytime => primary.insert(1, w),
+            Context::Morning => secondary.insert(0, w),
+            _ => {}
+        }
+    }
     if pending {
         // a new morning/day seen from an older snapshot: nothing from the previous cycle
         let why = if context == Context::Morning { "nuit pas encore analysée (ouvre mn health ou attends la synchronisation)" } else { "pas encore de données pour cette journée" };
@@ -1292,6 +1352,29 @@ mod tests {
         assert_eq!(metric(e0, "wake")["display"], "07:00");
         assert_eq!(metric(e0, "wake")["detail"], "fenêtre 06:30–07:00");
         assert_eq!(metric(e0, "sleep_need")["display"], "8 h 00");
+    }
+
+    #[test]
+    fn planned_session_in_morning_and_daytime_cards() {
+        let mut a = analysis(night(470.0, Some(62.0), 0.3, -0.2, "COMPLETE"), Some(74.0), day(6.5, 3200, None, 0.0));
+        a["training"] = json!({"today": {"date": KEY, "level": "go", "done": false, "changed": null, "sessions": [
+            {"kind": "threshold", "run": true, "key": true, "title": "Seuil", "minutes": 49.0, "summary": "3 × 8 min à 6'45\"–7'00\"/km"},
+            {"kind": "strength", "run": false, "title": "Renforcement général", "minutes": 45.0, "summary": "…"}]}});
+        let x = args(local(7, 20), a.clone(), sw(tomorrow_7h(), 30), plan(480.0, 20.0, 5.0, 10.0));
+        let r = run(&x);
+        let e0 = &r["entries"][0];
+        assert_eq!(metric(e0, "workout")["display"], "Seuil");
+        assert_eq!(e0["card"]["insight"]["id"], "training");
+        assert!(e0["card"]["insight"]["text"].as_str().unwrap().starts_with("Récup 74 · Seuil : 3 × 8 min"), "{}", e0["card"]["insight"]["text"]);
+        let r = run(&SnapshotArgs { now_unix: Some(local(10, 0)), ..x.clone() });
+        let e0 = &r["entries"][0];
+        assert_eq!(e0["card"]["primary"][1]["id"], "workout");
+        assert_eq!(metric(e0, "workout")["detail"], "49 min + renforcement général");
+        assert_eq!(e0["card"]["insight"]["id"], "training");
+        // another day's plan is never shown
+        a["training"]["today"]["date"] = json!("2026-11-11");
+        let r = run(&SnapshotArgs { now_unix: Some(local(10, 0)), analysis: a, ..x });
+        assert!(metric(&r["entries"][0], "workout").is_null());
     }
 
     #[test]

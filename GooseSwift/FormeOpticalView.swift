@@ -13,6 +13,8 @@ struct FormeOpticalView: View {
       DetailHeader(title: "Respiration et pouls", chip: day.map { FF.day($0.date, "EEE d MMM") })
       if let day {
         respiration(day)
+        ppgHrv(day)
+        perfusion(day)
         pulseWave(day)
         spo2(day)
       }
@@ -82,6 +84,85 @@ struct FormeOpticalView: View {
       return (Date(timeIntervalSince1970: t), v)
     }
   }
+
+  // MARK: HRV from the pulse wave
+
+  @ViewBuilder private func ppgHrv(_ day: FormeDay) -> some View {
+    let h = day.night["hrv_ppg"]
+    let pairs = h["paired"]
+    SectionTitle(title: "VFC par l'onde de pouls", subtitle: "Intervalles entre battements lus sur le signal optique, contrôlés par les R-R du bracelet")
+    if h["available"].b == true {
+      HStack(spacing: 12) {
+        MetricTile(label: "Onde de pouls", value: FF.num(h["rmssd_ms"].d), unit: "ms", note: "\(h["bursts_clean"].i ?? 0) mesures immobiles")
+        MetricTile(label: "R-R du bracelet", value: FF.num(day.night["hrv_night"]["rmssd_ms"].d), unit: "ms", note: pairs["mae_ms"].d.map { "écart typique \(FF.num($0, 1)) ms" }, noteColor: (pairs["mae_ms"].d ?? 99) <= 8 ? Forme.posInk : Forme.muted)
+      }
+      .padding(.top, 12)
+      let ppg = h["series"].arr.compactMap { p in p[0].d.flatMap { t in p[1].d.map { (Date(timeIntervalSince1970: t), $0) } } }
+      FrostCard(radius: 32, padding: 18, spacing: 8) {
+        Text("Pendant le sommeil").font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.ink2)
+        if ppg.count >= 3 { HRChart(points: ppg).frame(height: 100) }
+        Text(hrvNote(day, h)).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+      }
+      .padding(.top, 12)
+    } else {
+      FrostCard(radius: 32, padding: 18, spacing: 8) {
+        Text("Il faut au moins 6 mesures optiques immobiles pendant le sommeil (\(h["bursts_clean"].i ?? 0) cette nuit).")
+          .font(Forme.sans(14, .regular, relativeTo: .subheadline)).foregroundStyle(Forme.ink2)
+      }
+      .padding(.top, 12)
+    }
+  }
+
+  private func hrvNote(_ day: FormeDay, _ h: J) -> String {
+    var parts: [String] = []
+    if let n = h["paired"]["n"].i, n > 0, let r = h["paired"]["r"].d {
+      parts.append("Comparée aux R-R des mêmes secondes sur \(n) mesures : corrélation \(FF.num(r, 2)).")
+    }
+    if day.night["hrv_source"].s == "ppg" {
+      parts.append("Les R-R manquaient cette nuit : la récupération utilise cette VFC.")
+    } else if let g = h["gap_bursts"].i, g > 0 {
+      parts.append("\(g) mesures tombent là où le bracelet n'avait pas de R-R.")
+    }
+    parts.append("Une valeur toutes les 20 min environ, quand le bracelet enregistre 40 s de signal optique.")
+    return parts.joined(separator: " ")
+  }
+
+  // MARK: perfusion
+
+  @ViewBuilder private func perfusion(_ day: FormeDay) -> some View {
+    let p = day.night["perfusion"]["ppg"]
+    SectionTitle(title: "Perfusion de la nuit", subtitle: "Part pulsatile du signal optique : la peau du poignet se dilate en dormant, puis se resserre avant le réveil")
+    FrostCard(radius: 32, padding: 18, spacing: 8) {
+      if p["available"].b == true {
+        HStack(alignment: .firstTextBaseline) {
+          Text("Médiane de la nuit").font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.ink2)
+          Spacer()
+          NumberUnit(value: FF.num(p["median_pct"].d, 2), unit: "%", size: 22)
+        }
+        let s = series(p["series"])
+        if s.count >= 3 { HRChart(points: s).frame(height: 100) }
+        FormeRow(label: "Première heure", sub: "après l'endormissement", value: pct(p["first_hour_pct"].d))
+        FormeDivider()
+        FormeRow(label: "Milieu de la nuit", sub: p["rise_to_mid_pct"].d.map { "\(FF.signed($0)) % par rapport au début" }, value: pct(p["mid_night_pct"].d))
+        FormeDivider()
+        FormeRow(label: "Dernière heure", sub: p["pre_wake_change_pct"].d.map { "\(FF.signed($0)) % par rapport au milieu" }, value: pct(p["last_hour_pct"].d))
+        FormeDivider()
+        FormeRow(label: "Maximum", sub: p["peak_ts"].d.map { "à \(FF.clock($0))" }, value: pct(p["peak_pct"].d))
+        if let v = p["vs_previous_nights_pct"].d {
+          FormeDivider()
+          FormeRow(label: "Par rapport à tes nuits", sub: "\(p["baseline_nights"].i ?? 0) nuits précédentes", value: "\(FF.signed(v)) %")
+        }
+        Text("Une perfusion plus basse que d'habitude accompagne souvent une chambre froide, de l'alcool, un repas tardif ou le début d'une infection ; à lire avec la température cutanée.")
+          .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+      } else {
+        Text("Il faut au moins 6 mesures optiques immobiles pendant le sommeil (\(p["bursts"].i ?? 0) cette nuit).")
+          .font(Forme.sans(14, .regular, relativeTo: .subheadline)).foregroundStyle(Forme.ink2)
+      }
+    }
+    .padding(.top, 12)
+  }
+
+  private func pct(_ v: Double?) -> String { v.map { "\(FF.num($0, 2)) %" } ?? "—" }
 
   // MARK: pulse wave
 

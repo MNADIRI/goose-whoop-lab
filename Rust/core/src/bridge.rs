@@ -2584,6 +2584,18 @@ fn handle_bridge_request_inner(request: BridgeRequest) -> BridgeResponse {
             .and_then(|args| crate::sport::annotate(&args))
             .map(|value| bridge_ok(&request.request_id, value))
             .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "training.settings" => request_args::<crate::training_plan::SettingsArgs>(&request)
+            .and_then(|args| crate::training_plan::settings(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "training.checkin" => request_args::<crate::training_plan::CheckinArgs>(&request)
+            .and_then(|args| crate::training_plan::checkin(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "sport.gps" => request_args::<crate::sport::GpsArgs>(&request)
+            .and_then(|args| crate::sport::store_gps(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
         "sport.list" => request_args::<crate::sport::ListArgs>(&request)
             .and_then(|args| crate::sport::list(&args))
             .map(|value| bridge_ok(&request.request_id, value))

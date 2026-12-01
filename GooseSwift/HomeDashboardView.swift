@@ -3,7 +3,7 @@ import SwiftUI
 /// Home: one day at a time, from the first day with data to today. Every value comes from the
 /// on-device whoop-lab analysis (WhoopLabResultsStore); see lab/METRICS.md.
 struct HomeDashboardView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @ObservedObject var healthStore: HealthDataStore
   @ObservedObject var labResults: WhoopLabResultsStore
   @Binding var selectedDate: Date

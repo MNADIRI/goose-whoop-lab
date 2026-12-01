@@ -360,7 +360,7 @@ struct HealthRouteContentView: View {
   let route: HealthRoute
   @ObservedObject var store: HealthDataStore
   var selectedDate: Binding<Date>? = nil
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
 
   var body: some View {
     // whoop-lab: metric screens show the lab's values so every display shares one source.
@@ -569,7 +569,7 @@ struct HealthMonitorView: View {
 }
 
 struct PacketHealthView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   @ObservedObject var store: HealthDataStore
 
   var body: some View {

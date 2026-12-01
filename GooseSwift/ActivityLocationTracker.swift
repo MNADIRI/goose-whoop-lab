@@ -18,6 +18,25 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
   private var lastAcceptedLocation: CLLocation?
   private var recentLocations: [CLLocation] = []
   private var wantsUpdates = false
+  /// every accepted fix since the last drain: stored by the sport engine (`sport_gps`), never truncated
+  private var pending: [CLLocation] = []
+
+  var isActive: Bool { wantsUpdates }
+
+  /// Fixes since the last call as [ts, lat, lon, alt, h_acc, v_acc, speed] (-1 = unknown).
+  func drainPoints() -> [[Double]] {
+    defer { pending.removeAll() }
+    return pending.map { [$0.timestamp.timeIntervalSince1970, $0.coordinate.latitude, $0.coordinate.longitude, $0.altitude, $0.horizontalAccuracy, $0.verticalAccuracy, $0.speed] }
+  }
+
+  /// Points the engine could not store (database busy) go back in front.
+  func requeue(_ rows: [[Double]]) {
+    let back = rows.compactMap { r -> CLLocation? in
+      guard r.count == 7 else { return nil }
+      return CLLocation(coordinate: CLLocationCoordinate2D(latitude: r[1], longitude: r[2]), altitude: r[3], horizontalAccuracy: r[4], verticalAccuracy: r[5], course: -1, speed: r[6], timestamp: Date(timeIntervalSince1970: r[0]))
+    }
+    pending.insert(contentsOf: back, at: 0)
+  }
 
   override init() {
     super.init()
@@ -153,6 +172,7 @@ final class ActivityLocationTracker: NSObject, ObservableObject, CLLocationManag
     }
 
     lastAcceptedLocation = location
+    pending.append(location)
     routePointCount += 1
     locations.append(location)
     if locations.count > Self.maximumPublishedRoutePoints {

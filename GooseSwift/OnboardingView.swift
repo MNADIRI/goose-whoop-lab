@@ -6,7 +6,7 @@ import UIKit
 import UserNotifications
 
 struct OnboardingView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  private var model: GooseAppModel { GooseAppModel.current }
   let onComplete: () -> Void
   @StateObject private var locationPermissionRequester = OnboardingLocationPermissionRequester()
 
