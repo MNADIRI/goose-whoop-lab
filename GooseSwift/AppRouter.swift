@@ -22,8 +22,9 @@ final class AppRouter: ObservableObject {
   @Published var morePath: [MoreRoute] = []
   /// Profile, device and settings (the former "More" tab) live in a sheet.
   @Published var showProfile = false
-  /// opened from the Live Activity: Sport tab and the live session sheet
-  @Published var showLiveSession = false
+  /// The live session sheet. Kept here, not in a view: the app tears its views down 3 s after going to
+  /// the background, and the sheet must still be open when the athlete comes back during a session.
+  @Published var liveSessionOpen = false
 
   func openHealth(_ route: HealthRoute?) {
     showProfile = false
@@ -64,7 +65,9 @@ final class AppRouter: ObservableObject {
   func handleDeepLink(_ url: URL) -> Bool {
     if url.scheme == "gooseswift", url.host == "sport" {
       selectedTab = .sport
-      if url.pathComponents.dropFirst().first == "live" { showLiveSession = true }
+      // the card of a finished session opens Sport (its detail is in the list)
+      let open = ["active", "ending"].contains(GooseAppModel.current.sport.state)
+      if url.pathComponents.dropFirst().first == "live", open { liveSessionOpen = true }
       return true
     }
     if url.scheme == "gooseswift", url.host == "more" {

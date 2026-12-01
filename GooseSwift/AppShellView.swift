@@ -10,7 +10,6 @@ struct AppShellView: View {
   @EnvironmentObject private var router: AppRouter
   @StateObject private var healthStore = HealthDataStore()
   @State private var showStart = false
-  @State private var showLive = false
 
   var body: some View {
     ZStack(alignment: .bottom) {
@@ -49,14 +48,14 @@ struct AppShellView: View {
 
       FormeTabBar(selection: tabSelection, sport: model.sport, planned: router.selectedTab == .sport ? router.plannedStart : nil) {
         if model.sport.state == "active" || model.sport.state == "ending" {
-          showLive = true
+          router.liveSessionOpen = true
         } else if router.selectedTab == .sport, let p = router.plannedStart {
           // today's session is on screen: start it at once (GPS for a run), straight to the live view
           model.sport.startManual(p.kind, prescription: p.prescription)
           if p.kind == .course { model.activityLocationTracker.start(reset: true) }
           UIImpactFeedbackGenerator(style: .medium).impactOccurred()
           router.plannedStart = nil
-          showLive = true
+          router.liveSessionOpen = true
         } else {
           showStart = true
         }
@@ -79,19 +78,13 @@ struct AppShellView: View {
     .sheet(isPresented: $showStart) {
       FormeStartSheet(sport: model.sport, tracker: model.activityLocationTracker) {
         showStart = false
-        showLive = true
+        router.liveSessionOpen = true
       }
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
       .presentationCornerRadius(36)
     }
-    .onChange(of: router.showLiveSession) { _, open in
-      guard open else { return }
-      router.showLiveSession = false
-      // the card of a finished session opens Sport (its detail is in the list)
-      if model.sport.state == "active" || model.sport.state == "ending" { showLive = true }
-    }
-    .sheet(isPresented: $showLive) {
+    .sheet(isPresented: $router.liveSessionOpen) {
       FormeLiveSessionView(sport: model.sport, ble: model.ble, tracker: model.activityLocationTracker)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -99,6 +92,9 @@ struct AppShellView: View {
     }
     // keep the analysis current instead of computing it once per launch
     .onAppear {
+      // back from the background: the live sheet reopens with the views if the session is still
+      // running; a session that ended meanwhile is in the Sport list instead
+      if router.liveSessionOpen, !["active", "ending"].contains(model.sport.state) { router.liveSessionOpen = false }
       healthStore.refreshPacketInputsIfNeeded()
       model.labResults.refresh()
       TrainingHistoryImport.run { model.labResults.refresh(force: true) }
