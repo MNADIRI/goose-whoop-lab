@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::dsp::{mean, median, round};
 use crate::GooseResult;
 
-pub const PLAN_VERSION: &str = "plan-5";
+pub const PLAN_VERSION: &str = "plan-6";
 const DAY: i64 = 86_400;
 
 // ------------------------------------------------------------------ settings
@@ -302,6 +302,7 @@ const WD_LONG: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Step {
+    pub work_min: Option<f64>,
     pub label: String,
     pub minutes: f64,
     pub reps: u32,
@@ -362,10 +363,14 @@ fn paces(vdot: Option<f64>, lthr: f64, hrmax: f64, race_pace: Option<f64>, goal_
 
 fn step(label: &str, minutes: f64, reps: u32, b: Option<Band>) -> Step {
     Step {
-        label: label.into(), minutes, reps,
+        label: label.into(), minutes, reps, work_min: None,
         pace_lo: b.and_then(|x| x.pace).map(|p| p.0.round()), pace_hi: b.and_then(|x| x.pace).map(|p| p.1.round()),
         hr_lo: b.and_then(|x| (x.hr.0 > 0.0).then_some(x.hr.0)), hr_hi: b.and_then(|x| (x.hr.1 > 0.0).then_some(x.hr.1)),
     }
+}
+
+fn work_step(label: &str, work_min: f64, cycle_min: f64, reps: u32, band: Option<Band>) -> Step {
+    Step { work_min: Some(work_min), ..step(label, cycle_min, reps, band) }
 }
 
 /// Pace range when calibrated, heart-rate range otherwise.
@@ -401,14 +406,14 @@ fn recovery_run(p: &Paces, minutes: f64) -> Session {
 fn strides(p: &Paces, minutes: f64, n: u32) -> Session {
     let base = (minutes - n as f64 * 1.5).max(20.0).round();
     run_session("strides", "Footing + lignes droites", "Endurance + foulée : les accélérations de 20 s améliorent l'économie sans fatigue.", "facile", false,
-        vec![step("Footing", base, 1, Some(p.easy)), step("Accélération 20 s, retour en marchant", 1.5, n, Some(p.rep))],
+        vec![step("Footing", base, 1, Some(p.easy)), work_step("Accélération 20 s, retour en marchant", 1.0/3.0, 1.5, n, Some(p.rep))],
         format!("{} + {} × 20 s vite et relâché", dur_text(base), n))
 }
 
 fn hills(p: &Paces, minutes: f64, n: u32) -> Session {
     let base = (minutes - n as f64 * 1.5).max(20.0).round();
     run_session("hills", "Footing + côtes courtes", "Force spécifique et recrutement musculaire : 12 s en côte à fond, récupération complète.", "modérée", true,
-        vec![step("Footing", base, 1, Some(p.easy)), step("Côte 12 s à fond, redescente en marchant", 1.5, n, None)],
+        vec![step("Footing", base, 1, Some(p.easy)), work_step("Côte 12 s à fond, redescente en marchant", 0.2, 1.5, n, None)],
         format!("{} + {} × 12 s en côte", dur_text(base), n))
 }
 
@@ -416,33 +421,33 @@ fn fartlek(p: &Paces, minutes: f64, n: u32) -> Session {
     let wu = 12.0;
     let cd = (minutes - wu - n as f64 * 3.0).max(8.0).round();
     run_session("fartlek", "Fartlek", "Premier contact avec l'allure seuil, en douceur.", "modérée", true,
-        vec![step("Échauffement", wu, 1, Some(p.easy)), step("1 min allure seuil / 2 min footing", 3.0, n, Some(p.threshold)), step("Retour au calme", cd, 1, Some(p.easy))],
+        vec![step("Échauffement", wu, 1, Some(p.easy)), work_step("1 min allure seuil / 2 min footing", 1.0, 3.0, n, Some(p.threshold)), step("Retour au calme", cd, 1, Some(p.easy))],
         format!("{n} × (1 min à {} / 2 min footing)", band_text(p.threshold)))
 }
 
 fn threshold(p: &Paces, reps: u32, len: f64) -> Session {
     let rec = if reps > 1 { 2.0 } else { 0.0 };
     run_session("threshold", "Seuil", "Repousser le seuil lactique : l'allure que tu tiens ~1 h. Effort « confortablement dur ».", "soutenue", true,
-        vec![step("Échauffement", 15.0, 1, Some(p.easy)), step(&format!("{} min allure seuil, {} min trot", len, rec), len + rec, reps, Some(p.threshold)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement", 15.0, 1, Some(p.easy)), work_step(&format!("{} min allure seuil, {} min trot", len, rec), len, len + rec, reps, Some(p.threshold)), step("Retour au calme", 10.0, 1, Some(p.easy))],
         if reps > 1 { format!("{reps} × {len} min à {}", band_text(p.threshold)) } else { format!("{len} min continu à {}", band_text(p.threshold)) })
 }
 
 fn intervals(p: &Paces, reps: u32, len: f64) -> Session {
     let rec = (len * 0.8).round().max(2.0);
     run_session("intervals", "Fractionné VO₂max", "Développer la VO₂max : répétitions proches de ton allure 3 000 m, récupération en trottinant.", "intense", true,
-        vec![step("Échauffement + 3 lignes droites", 18.0, 1, Some(p.easy)), step(&format!("{} min vite, {} min trot", len, rec), len + rec, reps, Some(p.interval)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement + 3 lignes droites", 18.0, 1, Some(p.easy)), work_step(&format!("{} min vite, {} min trot", len, rec), len, len + rec, reps, Some(p.interval)), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{reps} × {len} min à {}", band_text(p.interval)))
 }
 
 fn race_pace(p: &Paces, reps: u32, len: f64) -> Session {
     run_session("race_pace", "Allure course", "Mémoriser l'allure du jour J et l'économie à cette vitesse.", "soutenue", true,
-        vec![step("Échauffement", 15.0, 1, Some(p.easy)), step(&format!("{} min allure 20 km, 2 min trot", len), len + 2.0, reps, Some(p.race)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement", 15.0, 1, Some(p.easy)), work_step(&format!("{} min allure 20 km, 2 min trot", len), len, len + 2.0, reps, Some(p.race)), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{reps} × {len} min à {}", band_text(p.race)))
 }
 
 fn goal_reps(p: &Paces, n: u32) -> Session {
     run_session("goal_pace", "Allure objectif", "Habituer jambes et foulée à l'allure du 1:15, en blocs courts et récupération complète.", "intense", true,
-        vec![step("Échauffement + 4 lignes droites", 18.0, 1, Some(p.easy)), step("90 s allure objectif (≈ 400 m), 2 min trot", 3.5, n, Some(p.goal)), step("Retour au calme", 10.0, 1, Some(p.easy))],
+        vec![step("Échauffement + 4 lignes droites", 18.0, 1, Some(p.easy)), work_step("90 s allure objectif (≈ 400 m), 2 min trot", 1.5, 3.5, n, Some(p.goal)), step("Retour au calme", 10.0, 1, Some(p.easy))],
         format!("{n} × 90 s à {} (allure du 1:15)", band_text(p.goal)))
 }
 
@@ -778,17 +783,33 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
         w(a).total_cmp(&w(b))
     })?;
     let reps = main["reps"].as_f64().unwrap_or(1.0).max(1.0);
-    let paces: Vec<Option<f64>> = run["series"]["pace"].as_array()?.iter().map(|v| v.as_f64()).collect();
-    let hrs: Vec<Option<f64>> = run["series"]["hr"].as_array()?.iter().map(|v| v.as_f64()).collect();
-    let (by_pace, lo, hi) = match (main["pace_lo"].as_f64(), main["pace_hi"].as_f64(), main["hr_lo"].as_f64(), main["hr_hi"].as_f64()) {
-        (Some(a), Some(b), _, _) if paces.iter().flatten().count() >= 8 => (true, a - 5.0, b + 5.0),
-        (_, _, Some(a), Some(b)) => (false, a - 3.0, b + 3.0),
-        _ => return None,
+    let cycle = main["minutes"].as_f64()?;
+    // Legacy repeated blocks have no machine-readable work/recovery split.
+    let work_minutes = main["work_min"].as_f64().or((reps == 1.0).then_some(cycle))?.min(cycle);
+    let offset: f64 = steps.iter().take_while(|s| !std::ptr::eq(*s, main))
+        .map(|s| s["minutes"].as_f64().unwrap_or_default() * s["reps"].as_f64().unwrap_or(1.0)).sum();
+    let planned_work = work_minutes * reps;
+    let start = run["start"].as_f64()?;
+    let times = run["series"]["t"].as_array()?;
+    let samples = |name: &str| -> Vec<f64> {
+        let Some(values) = run["series"][name].as_array() else { return vec![] };
+        times.iter().zip(values).filter_map(|(t, v)| {
+            let elapsed = (t.as_f64()? - start) / 60.0 - offset;
+            // Each chart value summarizes 15 s. Discard bins straddling a boundary.
+            (elapsed >= 0.0 && elapsed < cycle * reps && elapsed % cycle + 0.25 <= work_minutes)
+                .then(|| v.as_f64()).flatten()
+        }).collect()
     };
-    let vals: Vec<f64> = if by_pace { paces.iter().flatten().copied().collect() } else { hrs.iter().flatten().copied().collect() };
-    // repetitions: only the work samples count (faster than the band's slow edge + 20 s, or HR near it)
-    let work: Vec<f64> = if reps >= 2.0 { vals.iter().copied().filter(|v| if by_pace { *v <= hi + 20.0 } else { *v >= lo - 5.0 }).collect() } else { vals.clone() };
-    if work.len() < 8 { return None; }
+    let sufficient = |v: &[f64]| v.len() >= 8 && v.len() as f64 * 0.25 >= 0.7 * planned_work;
+    let pace = samples("pace");
+    let (by_pace, lo, hi, work) = match (main["pace_lo"].as_f64(), main["pace_hi"].as_f64()) {
+        (Some(a), Some(b)) if sufficient(&pace) => (true, a - 5.0, b + 5.0, pace),
+        _ => {
+            let hr = samples("hr");
+            if !sufficient(&hr) || work_minutes < 3.0 { return None; }
+            (false, main["hr_lo"].as_f64()? - 3.0, main["hr_hi"].as_f64()? + 3.0, hr)
+        }
+    };
     let n = work.len() as f64;
     let inside = work.iter().filter(|v| **v >= lo && **v <= hi).count() as f64 / n;
     // pace: lower is faster; heart rate: higher is harder
@@ -798,7 +819,6 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
         (work.iter().filter(|v| **v > hi).count() as f64 / n, work.iter().filter(|v| **v < lo).count() as f64 / n)
     };
     let work_min = n * 0.25;
-    let planned_work = main["minutes"].as_f64().unwrap_or(0.0) * reps * if reps >= 2.0 { 0.55 } else { 1.0 };
     let verdict = if inside >= 0.7 { "held" } else if fast >= 0.3 { "too_fast" } else if slow >= 0.3 { "too_slow" } else { "partial" };
     let fmt = |v: f64| if by_pace { fmt_pace(v) } else { format!("{v:.0}") };
     Some(json!({
@@ -1989,9 +2009,11 @@ mod tests {
         let p = paces(Some(50.0), 170.0, 190.0, Some(260.0), 225.0);
         let planned = serde_json::to_value(threshold(&p, 1, 20.0)).unwrap();
         let band = (planned["steps"][1]["pace_lo"].as_f64().unwrap(), planned["steps"][1]["pace_hi"].as_f64().unwrap());
-        let mk = |pace: f64| json!({"series": {"pace": (0..100).map(|i| if i < 20 { json!(400.0) } else { json!(pace) }).collect::<Vec<_>>(), "hr": vec![json!(160); 100]}});
+        let mk = |pace: f64| json!({"start": 0, "series": {"t": (0..180).map(|i| i*15).collect::<Vec<_>>(), "pace": (0..180).map(|i| if i < 60 || i >= 140 { json!(400.0) } else { json!(pace) }).collect::<Vec<_>>(), "hr": vec![json!(160); 180]}});
         let held = execution(&mk(0.5 * (band.0 + band.1)), &planned).unwrap();
         assert_eq!(held["verdict"], "held", "{held}");
+        assert_eq!(held["in_pct"], 100.0);
+        assert_eq!(held["work_min"], 20.0);
         let slow = execution(&mk(band.1 + 25.0), &planned).unwrap();
         assert_eq!(slow["verdict"], "too_slow");
         let fast = execution(&mk(band.0 - 25.0), &planned).unwrap();
