@@ -67,7 +67,7 @@ def main(root):
     promote = complete and all(p in CLASSES for p in baseline) and improved and loso >= deployed_ok.mean()
     mu, sd = X.mean(0), X.std(0) + 1e-6
     W, b = fit((X - mu) / sd, y)
-    version = f"personal-logreg-{time.time_ns()}"
+    version = time.strftime("personal-logreg-%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
     model = {"version": version, "kind": "logreg", "params": {"features": FEATURES, "classes": CLASSES, "mean": mu.tolist(), "std": sd.tolist(), "weights": W.tolist(), "bias": b.tolist()},
              "metrics": {"n_sessions": len(rows), "loso_accuracy": round(loso, 3), "deployed_accuracy": round(float(deployed_ok.mean()), 3), "recall_by_class": recalls}}
     folder = os.path.join(root, "models" if promote else "candidates")

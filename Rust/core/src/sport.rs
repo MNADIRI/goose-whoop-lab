@@ -2226,6 +2226,7 @@ pub fn export_dataset(args: &DatasetArgs) -> GooseResult<Value> {
     };
     let mut counts = serde_json::Map::new();
     counts.insert("sessions".into(), json!(dump("SELECT * FROM sport_sessions ORDER BY start_ts", "sessions.jsonl")?));
+    counts.insert("prescriptions".into(), json!(dump("SELECT * FROM sport_prescriptions ORDER BY started_at", "prescriptions.jsonl")?));
     counts.insert("segments".into(), json!(dump("SELECT * FROM sport_segments ORDER BY start_ts", "segments.jsonl")?));
     counts.insert("annotations".into(), json!(dump("SELECT * FROM sport_annotations ORDER BY id", "annotations.jsonl")?));
     counts.insert("models".into(), json!(dump("SELECT * FROM sport_models ORDER BY created_at", "models.jsonl")?));

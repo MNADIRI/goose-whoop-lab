@@ -134,7 +134,7 @@ struct SportSession: Identifiable, Hashable {
     }
   }
 
-  static func == (a: SportSession, b: SportSession) -> Bool { a.id == b.id && a.labelStatus == b.labelStatus && a.label == b.label && a.segments == b.segments }
+  static func == (a: SportSession, b: SportSession) -> Bool { a.id == b.id && a.labelStatus == b.labelStatus && a.label == b.label && a.rpe == b.rpe && a.segments == b.segments }
   func hash(into h: inout Hasher) { h.combine(id) }
 
   var type: String { label ?? predicted ?? "autre" }
