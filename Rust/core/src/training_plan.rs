@@ -1835,20 +1835,29 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
 mod tests {
     use super::*;
 
-    /// Real analysis JSON (GOOSE_FORME_JSON): recovery v2 vs v3 per day, then today's plan.
+    /// Real analysis JSON (GOOSE_FORME_JSON): recovery v2 vs v3 per day, then today's plan, with the
+    /// phone's sessions, check-ins and settings when GOOSE_DB points to a copy of goose.sqlite.
     #[test]
     #[ignore]
     fn real_results() {
         let path = std::env::var("GOOSE_FORME_JSON").unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let days = root["days"].as_array().unwrap().clone();
+        // GOOSE_DB: a COPY of the phone database (goose.sqlite) for the recorded sessions, the
+        // morning check-ins, the stored weeks and settings; never the phone's own file (plan() writes).
+        let conn = match std::env::var("GOOSE_DB") {
+            Ok(db) => Connection::open(db).unwrap(),
+            Err(_) => Connection::open_in_memory().unwrap(),
+        };
+        let checkins = load_checkins(&conn).unwrap();
         let series: Vec<crate::health_indices::DaySeries> = days.iter().map(|d| {
+            let ck = d["date"].as_str().and_then(|k| checkins.get(k)).copied();
             let n = &d["night"];
             crate::health_indices::DaySeries {
                 ln_rmssd: n["hrv_night"]["ln_rmssd"].as_f64(), rhr: n["resting_hr_bpm"].as_f64(), resp: n["respiration"]["rpm"].as_f64(),
                 skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: n["asleep_min"].as_f64(), need_min: 480.0,
                 trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: None, morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
-                sleep_score: n["sleep_score"]["score"].as_f64(), energy: None, legs: None,
+                sleep_score: n["sleep_score"]["score"].as_f64(), energy: ck.and_then(|c| c.0), legs: ck.and_then(|c| c.1),
             }
         }).collect();
         let mut out = days.clone();
@@ -1859,8 +1868,8 @@ mod tests {
                 v3["drivers"].as_array().map(|a| a.iter().map(|x| format!("{}{}", if x["effect"] == "up" { "+" } else { "-" }, x["label"].as_str().unwrap())).collect::<Vec<_>>().join(", ")).unwrap_or_default());
             out[i]["indices"]["recovery"] = v3;
         }
-        let conn = Connection::open_in_memory().unwrap();
-        if let Ok(h) = std::env::var("GOOSE_HISTORY") {
+        // without the phone database, the Strava history (GOOSE_HISTORY) seeds the settings
+        if let (Err(_), Ok(h)) = (std::env::var("GOOSE_DB"), std::env::var("GOOSE_HISTORY")) {
             ensure_tables(&conn).unwrap();
             let mut st = PlanSettings::default();
             st.history = serde_json::from_str(&std::fs::read_to_string(h).unwrap()).ok();
