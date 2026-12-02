@@ -237,3 +237,37 @@ from the sleep recorded during the night shift: < 3 h → rest; 3–5 h → 20 m
 easy. Two days after: key session −20 % (< 3 h) or −10 % (3–5 h); the day after a 12-hour day shift: −10 %. These
 cuts belong to the whole-body group with sleep and the nervous system (no double cut), block the green-day boost,
 and no key session is moved or caught up onto a duty day.
+
+## 10. Moves, catch-ups and key-session credit
+
+Key sessions moved by a red morning and catch-ups are stored (`training_state.moves`) and replayed on the weeks
+(`apply_moves`): the move survives the next days and the rebuilds, a session run anyway on its day is not moved
+again, a missed session is caught up once, and on Sunday the next Monday's key session counts as "tomorrow".
+A key day is credited on its specific work (`key_quality`: execution of the main block recorded → `met`; pace or
+heart rate recorded without it → `not_met`; neither → `unknown`), never on minutes alone. A late sync that moves
+last week's compliance to another band (< 70 / 70–90 / ≥ 90 %) re-decides this week's volume. Only runs labelled as
+such, or with a GPS track at running pace, update the level.
+
+## 11. Dose and physiology fixes (review of 2 Dec 2026)
+
+- **Start volume fixed** (`settings.start_min`) when the plan is first computed: the growth curve (+10 %/loading week)
+  applies to it. It used to be rebuilt from the last three weeks, which already contained the growth: compounded.
+- **A reduction reduces.** An intensity notch keeps the work time (5 × 3 min VO₂max → 5 × 3 min threshold; it
+  used to become 5 × 5 min). `scale` updates the continuous block's work time, the summary and the distance.
+- **A boost stays within +20 % of work**: one more repetition only from 5 repetitions, otherwise each effort 10 %
+  longer (2 × 25 min used to become 3 × 25).
+- **Health first**: the illness veto comes before the post-night rule; a health amber gives 20 min very easy at
+  most, only without fever, aches or breathing discomfort (IOC consensus 2022), instead of the "above the neck" rule.
+- **Race week anchored on the race weekday**: race pace 5 days before, strides 3 days before, rest 2 days before,
+  opener the day before, recovery after the race. **Taper** = 40–60 % less than the volume really run over the
+  three previous weeks (Wang 2023), intensity kept.
+- **Intensity envelope**: prescribed hard minutes (efforts of repeated blocks, continuous blocks faster than easy,
+  a long run's fast finish) ≤ 25 % of the week's running time outside taper and race weeks; above it the key
+  sessions other than the long run are trimmed in proportion (at most by half). `week.dose` reports run_min,
+  hard_min, hard_pct, hard days and whether it trimmed.
+- **A race of the last 4 weeks sets the level at once** (the model's 70 % step is skipped upward).
+- Estimated distance counts recoveries at a trot (35 % slower than the effort).
+
+Not done (needs data or new inputs): comparing several candidate plans on a 4–6-week horizon, a progression-rate model
+from the Strava history, lactate/ventilatory thresholds entered by hand, strength detail (sets, RIR, plyometric
+contacts).

@@ -79,6 +79,10 @@ struct TrainingDay: Identifiable {
   let movedFrom: String?
   /// on-call duty of the day: kind, label, hours
   let duty: J
+  let movedTo: String?
+  let caughtUpFrom: String?
+  /// key session of a past day: "met" (specific work recorded), "not_met", "unknown" (no measures)
+  let keyQuality: String?
 
   init(_ j: J) {
     id = j["date"].s ?? UUID().uuidString
@@ -91,6 +95,17 @@ struct TrainingDay: Identifiable {
     trimp = j["trimp"].d
     movedFrom = j["moved_from"].s
     duty = j["duty"]
+    movedTo = j["moved_to"].s
+    caughtUpFrom = j["caught_up_from"].s
+    keyQuality = j["key_quality"].s
+  }
+
+  /// what changed the day's plan, shown on its first session
+  var planNote: String? {
+    if let f = movedFrom { return "Déplacée de \(f)" }
+    if let f = caughtUpFrom { return "Rattrapage de \(f)" }
+    if let t = movedTo { return "Séance clé reportée à \(t)" }
+    return nil
   }
 
   /// at work all day: no session possible
@@ -496,11 +511,17 @@ struct FormeSportView: View {
     } else {
       ForEach(Array(real.enumerated()), id: \.element.id) { i, s in
         SessionCard(session: s, lthr: plan.lthr, hero: i == 0, family: i == 0 ? family(plan, d, isToday) : nil,
-                    pill: i == 0 ? pill(plan, d, isToday) : nil, note: i == 0 ? d.movedFrom.map { "Déplacée de \($0)" } : nil)
+                    pill: i == 0 ? pill(plan, d, isToday) : nil, note: i == 0 ? d.planNote : nil)
           .padding(.top, i == 0 ? 16 : 12)
       }
     }
     if isToday && !d.done { readiness(plan).padding(.top, 12) }
+    if let q = d.keyQuality, q != "met" {
+      Label(q == "not_met" ? "Séance faite, mais le travail spécifique prévu n'a pas été mesuré dans la cible." : "Séance faite, intensité inconnue (pas d'allure ni de pouls enregistrés).",
+            systemImage: q == "not_met" ? "exclamationmark.circle" : "questionmark.circle")
+        .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.muted)
+        .fixedSize(horizontal: false, vertical: true).padding(.top, 10)
+    }
     doneSessions(d)
   }
 
@@ -632,7 +653,8 @@ struct FormeSportView: View {
                    unit: future ? "min de course" : "/ \(FF.num(sm["planned_run_min"].d)) min de course", size: 26)
         Spacer()
         if !future, (sm["key_planned"].i ?? 0) > 0 {
-          Text("Clés \(sm["key_done"].i ?? 0)/\(sm["key_planned"].i ?? 0)").font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.muted)
+          let unverified = sm["key_unverified"].i ?? 0
+          Text("Clés \(sm["key_done"].i ?? 0)/\(sm["key_planned"].i ?? 0)" + (unverified > 0 ? " · \(unverified) sans mesure" : "")).font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.muted)
         }
       }
       if !future {
@@ -645,6 +667,11 @@ struct FormeSportView: View {
       } else if let note = week["volume_note"].s {
         Label(note, systemImage: "equal")
           .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.muted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let pct = week["dose"]["hard_pct"].d, (week["dose"]["run_min"].d ?? 0) > 0 {
+        Text("Prévu : \(FF.num(week["dose"]["hard_min"].d)) min d'effort sur \(FF.num(week["dose"]["run_min"].d)) min de course (\(FF.num(pct)) %, plafond 25 %)" + (week["dose"]["trimmed"].b == true ? " · séances clés ajustées pour rester dessous" : ""))
+          .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
           .fixedSize(horizontal: false, vertical: true)
       }
       if sm["intensity"].exists {
