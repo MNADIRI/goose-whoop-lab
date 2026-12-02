@@ -1266,6 +1266,7 @@ struct TrainingSettingsSheet: View {
   @AppStorage(SportVoiceCoach.enabledKey) private var voiceOn = true
   @AppStorage(SportVoiceCoach.duckKey) private var duck = false
   @AppStorage(SportVoiceCoach.voiceKey) private var voiceID = ""
+  @AppStorage(SportController.standardHRKey) private var standardHR = true
   private let voices = SportVoiceCoach.frenchVoices()
 
   var body: some View {
@@ -1311,6 +1312,11 @@ struct TrainingSettingsSheet: View {
           Text("Guidage pendant la séance")
         } footer: {
           Text("Changements de bloc, efforts et récupérations annoncés par-dessus ta musique, sans la couper ; un bip donne le départ des sprints. L'écran verrouillé et la Dynamic Island affichent le bloc, le temps restant et la cible. Voix premium : Réglages › Accessibilité › Contenu énoncé › Voix.")
+        }
+        Section {
+          Toggle("Profil cardio standard pendant les séances", isOn: $standardHR)
+        } footer: {
+          Text("Pendant une séance, le bracelet diffuse aussi son pouls par le profil cardio Bluetooth standard : une seconde voie pour les intervalles entre battements, qu'il retient sur son flux habituel quand tu bouges. Le pouls est alors visible des appareils compatibles à proximité ; coupé à la fin de la séance. La part reçue s'affiche dans chaque séance.")
         }
         Section {
           Toggle("Détection automatique des séances", isOn: $autoDetect)

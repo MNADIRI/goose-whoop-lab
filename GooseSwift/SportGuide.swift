@@ -134,7 +134,7 @@ final class SportGuideRunner: ObservableObject {
       .store(in: &bag)
     sport.lifecycle
       .receive(on: RunLoop.main)
-      .sink { [weak self] event in self?.finish(cancelled: event == "cancelled") }
+      .sink { [weak self] event in self?.finish(cancelled: event == "cancelled", manual: event == "stopped") }
       .store(in: &bag)
     SportLiveActivity.shared.cleanUpOrphans(keeping: nil)
   }
@@ -190,7 +190,7 @@ final class SportGuideRunner: ObservableObject {
   }
 
   /// Stop (summary kept 5 min on the lock screen) or cancel (card removed at once).
-  private func finish(cancelled: Bool) {
+  private func finish(cancelled: Bool, manual: Bool = false) {
     guard let id = sessionID else { return }
     timer?.invalidate()
     timer = nil
@@ -221,7 +221,7 @@ final class SportGuideRunner: ObservableObject {
         if kind == .course, let d = tracker?.distanceMeters, d >= 500 {
           text += ", " + String(format: "%.1f", d / 1000).replacingOccurrences(of: ".", with: ",") + " kilomètres"
         }
-        SportVoiceCoach.shared.say(text + ".")
+        SportVoiceCoach.shared.say(text + (manual ? ". Reste immobile deux minutes pour mesurer ta récupération." : "."))
       }
     }
     sessionID = nil

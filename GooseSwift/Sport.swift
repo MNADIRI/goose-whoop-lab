@@ -213,6 +213,7 @@ final class SportController: ObservableObject {
   /// "stopped" (closed by the athlete) or "cancelled" (deleted, triple tap): sent before the state
   /// turns idle so the guidance can tell a summary from a removal
   let lifecycle = PassthroughSubject<String, Never>()
+  static let standardHRKey = "sport.standardHRProfile"
   @Published private(set) var lagSeconds: Int?
   @Published var enabled: Bool = UserDefaults.standard.object(forKey: "sport.enabled") as? Bool ?? true {
     didSet { UserDefaults.standard.set(enabled, forKey: "sport.enabled") }
@@ -245,7 +246,7 @@ final class SportController: ObservableObject {
     self.tracker = tracker
     self.smartWake = smartWake
     self.export = export
-    ble.sportLiveSampleSink = { [weak self] date, hr, rr, _ in self?.collect(date: date, hr: hr, rr: rr) }
+    ble.sportLiveSampleSink = { [weak self] date, hr, rr, source in self?.collect(date: date, hr: hr, rr: rr, source: source) }
     ble.sportIMUSink = { [weak self] hex, date in self?.collectIMU(hex: hex, at: date) }
     timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
     refresh()
@@ -267,12 +268,17 @@ final class SportController: ObservableObject {
     }
   }
 
-  nonisolated private func collect(date: Date, hr: Int?, rr: [Double]) {
+  /// last time the proprietary stream (packet 40) delivered R-R: while it does, the standard profile's
+  /// R-R are the same beats and are not added twice
+  nonisolated(unsafe) private var lastPacket40RR: TimeInterval = 0
+
+  nonisolated private func collect(date: Date, hr: Int?, rr: [Double], source: String = "") {
     let ts = Int(date.timeIntervalSince1970)
     lock.lock()
     var e = pendingLive[ts] ?? (nil, [])
     if let hr { e.hr = Double(hr) }
-    e.rr += rr
+    if source == "whoop.packet40", !rr.isEmpty { lastPacket40RR = date.timeIntervalSince1970 }
+    if source != "ble.hr.standard" || date.timeIntervalSince1970 - lastPacket40RR > 5 { e.rr += rr }
     pendingLive[ts] = e
     lock.unlock()
   }
@@ -452,10 +458,19 @@ final class SportController: ObservableObject {
       self.streamsQueuedAt = nil
       if !self.capturing, self.smartWake?.session != nil { return }
       typealias K = GooseBLEClient.SensorStreamCommandKind
-      let cmds: [K] = self.capturing
+      // the strap withholds R-R in motion on its own stream; the generic heart-rate profile (the
+      // standard BLE broadcast, cmd 14) is a second path, tried during sessions only
+      let generic = UserDefaults.standard.object(forKey: Self.standardHRKey) as? Bool ?? true
+      var cmds: [K] = self.capturing
         ? [K(commandNumber: 3, payload: [1], name: "TOGGLE_REALTIME_HR_ON"), K(commandNumber: 106, payload: K.revisionBoolean(true), name: "TOGGLE_IMU_MODE_ON")]
         : [K(commandNumber: 106, payload: K.revisionBoolean(false), name: "TOGGLE_IMU_MODE_OFF"), K(commandNumber: 3, payload: [0], name: "TOGGLE_REALTIME_HR_OFF")]
+      if generic || !self.capturing {
+        cmds.append(K(commandNumber: 14, payload: [self.capturing ? 1 : 0], name: self.capturing ? "TOGGLE_GENERIC_HR_PROFILE_ON" : "TOGGLE_GENERIC_HR_PROFILE_OFF"))
+      }
       ble.writeSensorStreamCommands(cmds, requestedStatus: "Sport", updatePhysiologyStatus: false)
+      if self.capturing && generic {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak ble] in ble?.rediscoverStandardHeartRate() }
+      }
     }
   }
 

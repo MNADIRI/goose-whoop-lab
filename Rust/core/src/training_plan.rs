@@ -1070,6 +1070,7 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                                    "gps_coverage_pct": m["gps"]["coverage_pct"], "gps_available": m["gps"]["available"],
                                    "pace_s_km": m["gps"]["pace_s_km"].as_f64().or(sm["gps"]["pace_s_per_km"].as_f64()), "gap_s_km": m["gps"]["gap_s_km"],
                                    "ef": m["physio"]["ef"], "decoupling_pct": m["physio"]["decoupling_pct"], "vdot_est": m["physio"]["vdot_est"],
+                                   "hrr60": m["physio"]["hrr60"], "hr_end": m["physio"]["hr_end"], "rmssd_recovery": m["physio"]["rmssd_recovery"],
                                    "cadence": m["cadence"]["mean_spm"], "elev_gain_m": m["gps"]["elev_gain_m"],
                                    "best": m["best"],
                                    "series": {"t": m["series"]["t"], "pace": m["series"]["pace"], "hr": m["series"]["hr"], "alt": m["series"]["alt"]}}));
@@ -1491,6 +1492,8 @@ pub struct ReadinessInputs {
     pub key_cardio_easy: bool,
     /// yesterday's key session cost the heart more than expected (heart above its band at the pace)
     pub key_cardio_hard_yesterday: bool,
+    /// heart-rate recovery at 1 min after yesterday's run against the previous runs (z, >= 3 references)
+    pub hrr_z_yesterday: Option<f64>,
 }
 
 /// Six dimensions, each from its own literature:
@@ -1589,7 +1592,13 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
     if r.key_cardio_hard_yesterday {
         response.flag(1, "séance clé d'hier plus coûteuse que prévu pour le cœur");
     }
-    if heart_high.is_some() || r.key_cardio_hard_yesterday { channels += 1 }
+    // a heart that comes down slower than usual after a run: lagging parasympathetic reactivation
+    // (Stanley 2013; Lamberts 2011), same heart channel
+    let slow_recovery = r.hrr_z_yesterday.filter(|z| *z <= -1.5);
+    if slow_recovery.is_some() {
+        response.flag(1, "pouls redescendu plus lentement que d'habitude après la course d'hier");
+    }
+    if heart_high.is_some() || r.key_cardio_hard_yesterday || slow_recovery.is_some() { channels += 1 }
     if channels >= 2 { response.flag(2, "signaux concordants de fatigue après la séance d'hier") }
     health.observed = health.status > 0 || (r.rhr_z.is_some() && r.hrv_z.is_some());
     auto.observed = r.hrv_z.is_some() || r.hrv7_z.is_some() || r.rhr_z.is_some() || auto.status > 0;
@@ -1894,6 +1903,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
     if let Some(d) = r.hr_response_yesterday.filter(|d| *d <= -3.0) { positives.push(format!("pouls d'hier {d:.0} bpm sous ton habituel à la même allure")) }
     if r.tsb_ratio.is_some_and(|t| t >= 0.1) { positives.push("fraîcheur (forme de Banister positive)".into()) }
     if r.key_cardio_easy { positives.push("dernière séance clé facile pour le cœur (pouls sous sa cible à l'allure prévue)".into()) }
+    if r.hrr_z_yesterday.is_some_and(|z| z >= 1.0) { positives.push("pouls redescendu plus vite que d'habitude après la course d'hier".into()) }
     let physiological = !positives.is_empty();
     if matches!(r.yesterday_key_verdict.as_deref(), Some("held") | Some("too_fast")) { positives.push("séance clé d'hier tenue".into()) }
     let mut boost = None;
@@ -2490,6 +2500,16 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             .flat_map(|d| d["actual"]["runs"].as_array().cloned().unwrap_or_default())
             .any(|r| r["execution"]["cardio"] == "easy" && r["execution"]["key"] == true),
         key_cardio_hard_yesterday: yday_exec_cardio_hard,
+        hrr_z_yesterday: {
+            // only runs ending at a real effort (>= 130 bpm) compare
+            let hrr = |r: &Value| r["hrr60"].as_f64().filter(|_| r["hr_end"].as_f64().is_some_and(|h| h >= 130.0));
+            let refs: Vec<f64> = actuals.range(today - 43..today - 1).flat_map(|(_, a)| a.runs.iter()).filter_map(hrr).collect();
+            let last = yday.runs.iter().filter_map(hrr).reduce(f64::max);
+            match (last, refs.len() >= 3) {
+                (Some(h), true) => mean(&refs).map(|m| (h - m) / crate::dsp::std_sample(&refs).unwrap_or(0.0).max(3.0)),
+                _ => None,
+            }
+        },
     };
     let dims = assess(&ri);
 
@@ -3237,6 +3257,11 @@ mod tests {
         assert_eq!(st(&felt(8.0, false), "response"), 0);
         assert_eq!(st(&felt(9.0, false), "response"), 1);
         assert_eq!(st(&felt(9.0, false), "muscular"), 0);
+        // a heart coming down slower than usual after yesterday's run is the heart channel, counted once
+        let slow = ReadinessInputs { hrr_z_yesterday: Some(-2.0), hr_response_yesterday: Some(6.0), ..base.clone() };
+        assert_eq!(st(&slow, "response"), 1);
+        let slow_and_felt = ReadinessInputs { hrr_z_yesterday: Some(-2.0), rpe_yesterday: Some((8.0, true)), ..base.clone() };
+        assert_eq!(st(&slow_and_felt, "response"), 2);
         // two channels agree (heart and perception): red
         let both = ReadinessInputs { hr_response_yesterday: Some(6.0), rpe_yesterday: Some((8.0, true)), ..base.clone() };
         assert_eq!(st(&both, "response"), 2);

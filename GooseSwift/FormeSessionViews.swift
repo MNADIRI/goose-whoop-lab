@@ -552,6 +552,9 @@ struct FormeLiveSessionView: View {
   @ObservedObject var tracker: ActivityLocationTracker
   @Environment(\.dismiss) private var dismiss
   @State private var confirmCancel = false
+  /// after « Terminer »: 2 minutes standing still, the only moment the strap sends its R-R intervals
+  /// after a run (heart-rate recovery, recovery HRV and breathing)
+  @State private var recoveryUntil: Date?
 
   private var kind: SportKind { SportKind.of(sport.current["label_type"] as? String ?? sport.current["guess"] as? String) }
   private var start: Date { (sport.current["start_ts"] as? Int).map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date() }
@@ -562,7 +565,7 @@ struct FormeLiveSessionView: View {
   @State private var previousSample: Date?
 
   private func freshHR(_ now: Date) -> Int? {
-    guard running, ble.connectionState == "ready", let at = ble.liveHeartRateUpdatedAt,
+    guard running || recoveryUntil != nil, ble.connectionState == "ready", let at = ble.liveHeartRateUpdatedAt,
           (0...10).contains(now.timeIntervalSince(at)) else { return nil }
     return ble.liveHeartRateBPM
   }
@@ -687,13 +690,39 @@ struct FormeLiveSessionView: View {
           tracker.stop()
           sport.stopManual(gps: gps)
           UINotificationFeedbackGenerator().notificationOccurred(.success)
-          dismiss()
+          recoveryUntil = Date().addingTimeInterval(120)
         } label: {
           Label("Terminer la séance", systemImage: "stop.fill").font(Forme.sans(17, .semibold))
             .foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 56).background(Forme.strain, in: Capsule())
         }
         .buttonStyle(.plain)
         Button("Annuler la séance") { confirmCancel = true }
+          .font(Forme.sans(15, .semibold)).foregroundStyle(Forme.muted).frame(minHeight: 44).padding(.top, 6)
+      } else if let until = recoveryUntil {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+          FrostCard(radius: 28, padding: 18, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+              Text("Mesure de récupération").font(Forme.sans(16, .semibold, relativeTo: .callout)).foregroundStyle(Forme.ink)
+              Spacer()
+              if until > ctx.date {
+                Text(timerInterval: ctx.date...until, countsDown: true).font(Forme.sans(20, .bold, relativeTo: .title3)).monospacedDigit().foregroundStyle(Forme.ink)
+              }
+            }
+            Text("Reste immobile, debout ou assis : le bracelet n'envoie les intervalles entre battements qu'au repos. Ils donnent ta récupération cardiaque, ta VFC de récupération et ta respiration.")
+              .font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+            if let bpm = freshHR(ctx.date) ?? ble.liveHeartRateBPM {
+              Text("Pouls \(bpm) bpm").font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.ink2)
+            }
+          }
+        }
+        .task(id: until) {
+          try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow)))
+          guard recoveryUntil == until else { return }
+          UINotificationFeedbackGenerator().notificationOccurred(.success)
+          recoveryUntil = nil
+          dismiss()
+        }
+        Button("Passer la mesure") { recoveryUntil = nil; dismiss() }
           .font(Forme.sans(15, .semibold)).foregroundStyle(Forme.muted).frame(minHeight: 44).padding(.top, 6)
       } else {
         Button("Fermer") { dismiss() }.font(Forme.sans(17, .semibold)).foregroundStyle(Forme.canvas).frame(maxWidth: .infinity, minHeight: 56).background(Forme.ink, in: Capsule()).buttonStyle(.plain)

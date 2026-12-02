@@ -114,12 +114,12 @@ fn recovery_hrv(rr: &[(i64, f64)], end: i64) -> Value {
 
 /// Respiratory rate from R-R sinus arrhythmia on 64 s windows (4 Hz resampling, peak 6-45 /min,
 /// kept only when the peak holds >= 25 % of the band power and the heart is below 140 bpm).
-fn respiration(s: &Strap) -> (Option<f64>, usize) {
-    if s.rr.len() < 60 { return (None, 0); }
+fn respiration(rr: &[(i64, f64)]) -> (Option<f64>, usize) {
+    if rr.len() < 60 { return (None, 0); }
     // beat times from the R-R sequence anchored on each second's timestamp
     let mut beats: Vec<(f64, f64)> = Vec::new();
-    let mut t = s.rr[0].0 as f64;
-    for (ts, v) in &s.rr {
+    let mut t = rr[0].0 as f64;
+    for (ts, v) in rr {
         t = t.max(*ts as f64) + v / 1000.0;
         beats.push((t, *v));
     }
@@ -347,8 +347,19 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     let hr_end = mean(&strap.hr.range(end - 10..=end).map(|(_, v)| *v).collect::<Vec<_>>());
     let (h60, h120) = (around(end + 60), around(end + 120));
     let recovery = recovery_hrv(&strap.rr, end);
+    // Share of the beats that came with their R-R interval: the strap withholds R-R in motion, so this
+    // says how far the HRV and respiration of the effort can be trusted (or computed at all).
+    let rr_coverage = |a: i64, b: i64| -> Option<f64> {
+        let expected: f64 = strap.hr.range(a..=b).map(|(_, h)| h / 60.0).sum();
+        let got = strap.rr.iter().filter(|(ts, rr)| (a..=b).contains(ts) && (280.0..2000.0).contains(rr)).count() as f64;
+        (expected >= 30.0).then(|| round((100.0 * got / expected).min(100.0), 0))
+    };
+    let (rr_cov, rr_cov_post) = (rr_coverage(start, end), rr_coverage(end + 30, end + 180));
+    // respiration of the recovery: the athlete standing still after the stop, R-R delivered again
+    let post_rr: Vec<(i64, f64)> = strap.rr.iter().copied().filter(|(ts, rr)| (end + 30..=end + 180).contains(ts) && (280.0..2000.0).contains(rr)).collect();
+    let (resp_post, resp_post_n) = respiration(&post_rr);
     strap.rr.retain(|(ts, rr)| (start..=end).contains(ts) && (280.0..2000.0).contains(rr));
-    let (resp, resp_n) = respiration(&strap);
+    let (resp, resp_n) = respiration(&strap.rr);
     let skin_in: Vec<(i64, f64)> = strap.skin.iter().copied().filter(|(ts, _)| *ts >= start && *ts <= end).collect();
 
     // ---- series every 15 s (charts)
@@ -407,6 +418,8 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
             "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
             "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
             "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
+            "rr_coverage_pct": rr_cov, "rr_coverage_recovery_pct": rr_cov_post,
+            "resp_recovery_rpm": resp_post.map(|v| round(v, 0)), "resp_recovery_windows": resp_post_n,
             "skin_start": skin_in.first().map(|x| round(x.1, 1)), "skin_max": skin_in.iter().map(|x| x.1).reduce(f64::max).map(|v| round(v, 1)),
             "skin_delta": match (skin_in.first(), skin_in.last()) { (Some(a), Some(b)) => Some(round(b.1 - a.1, 1)), _ => None },
         },
@@ -481,5 +494,31 @@ mod tests {
         let m = session_metrics(&c, 2000, 2240, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: false }).unwrap();
         let r = m["physio"]["resp_rpm"].as_f64().unwrap();
         assert!((r - 15.0).abs() <= 1.5, "{r}");
+    }
+
+    #[test]
+    fn rr_withheld_in_motion_is_measured_and_the_still_recovery_gives_respiration() {
+        let c = db();
+        // 10 min of effort at 150 bpm without any R-R (the strap withholds them in motion)
+        for ts in 1000..1600 {
+            c.execute("INSERT INTO sport_live (ts, hr, rr, arrival) VALUES (?1, 150, '', 0)", params![ts]).unwrap();
+        }
+        // then standing still: R-R at ~90 bpm modulated at 18 breaths/min
+        let mut tsec = 0.0f64;
+        let mut per_sec: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+        while tsec < 200.0 {
+            let rr = 667.0 + 40.0 * (2.0 * std::f64::consts::PI * 0.3 * tsec).sin();
+            per_sec.entry(1600 + tsec as i64).or_default().push(rr);
+            tsec += rr / 1000.0;
+        }
+        for (ts, rr) in per_sec {
+            c.execute("INSERT OR REPLACE INTO sport_live (ts, hr, rr, arrival) VALUES (?1, 90, ?2, 0)", params![ts, rr.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(",")]).unwrap();
+        }
+        let m = session_metrics(&c, 1000, 1600, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: true }).unwrap();
+        assert_eq!(m["physio"]["rr_coverage_pct"], 0.0);
+        assert!(m["physio"]["rr_coverage_recovery_pct"].as_f64().unwrap() >= 90.0, "{}", m["physio"]);
+        let r = m["physio"]["resp_recovery_rpm"].as_f64().unwrap();
+        assert!((r - 18.0).abs() <= 1.5, "{r}");
+        assert!(m["physio"]["rmssd_recovery"].as_f64().is_some(), "{}", m["physio"]);
     }
 }

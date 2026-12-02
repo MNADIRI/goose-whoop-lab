@@ -292,3 +292,19 @@ contacts).
 Measured but not available during runs on this strap: R-R intervals (none sent in motion, so no recovery HRV and no
 respiration while running). Wrist cadence is recorded (≈ 146 steps/min at 4'49"/km on 1 Dec, consistent with the step
 counter) but not validated against a foot pod, so it informs no decision.
+
+## 13. What a session records, and where the engine uses it
+
+| Variable | Source | Used for |
+|---|---|---|
+| Heart rate 1 Hz | strap (live packet 40, history R18) | zones, TRIMP/load, work-block cost, HR at equal speed, level (Swain), decoupling, HRR |
+| R-R intervals | strap, at rest only (withheld in motion) + generic profile trial | recovery HRV (2–3 min after the stop), recovery breathing, `rr_coverage_*` |
+| GPS track, speed, altitude | iPhone | distance, pace, grade-adjusted pace, splits, best efforts, critical speed, execution |
+| Elevation gain / grade | iPhone altitude | GAP (level), flat filter of HR at equal speed |
+| Cadence, steps | strap (wrist) | shown; not a decision input (not validated) |
+| Skin temperature | strap | shown (heat context); not a decision input |
+| Accelerometer / gyroscope 100 Hz | strap IMU | detection, sets/strokes, cancel gesture |
+| RPE 0–10 | athlete | « Dernière séance » (perception channel), perceived load |
+| Execution of the blocks | plan + series | key-session credit, cardiac cost, level from work blocks, next day |
+| HRR at 1 min (runs ending ≥ 130 bpm) | strap after the stop | recovery score; « Dernière séance » heart channel (z ≤ −1.5 vs previous runs), positive when z ≥ +1 |
+| Decoupling (Pa:HR) | GPS + HR | volume growth (long run ≤ 5 % for +15 %) |

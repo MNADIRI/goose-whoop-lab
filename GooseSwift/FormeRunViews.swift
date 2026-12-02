@@ -348,6 +348,11 @@ struct PhysioCard: View {
     if let a = p["hrr60"].d { rows.append(("Récupération cardiaque", "Baisse du pouls 1 min · 2 min après l'arrêt", "−\(FF.num(a)) · −\(FF.num(p["hrr120"].d)) bpm")) }
     if let r = p["rmssd_recovery"].d { rows.append(("VFC de récupération", "RMSSD de la 2e à la 3e minute après l'effort", "\(FF.num(r)) ms")) }
     if let r = p["resp_rpm"].d { rows.append(("Respiration", "Estimée par l'arythmie respiratoire du cœur (\(p["resp_windows"].i ?? 0) fenêtres calmes)", "\(FF.num(r)) /min")) }
+    if let r = p["resp_recovery_rpm"].d { rows.append(("Respiration de récupération", "Pendant les 2 min immobiles après l'arrêt", "\(FF.num(r)) /min")) }
+    if let c = p["rr_coverage_pct"].d {
+      let post = p["rr_coverage_recovery_pct"].d.map { " · récupération \(FF.num($0)) %" } ?? ""
+      rows.append(("Battements avec leur intervalle", "Part des battements transmis avec leur intervalle R-R pendant l'effort\(post) : le bracelet les retient quand tu bouges", "\(FF.num(c)) %"))
+    }
     if let s = p["skin_start"].d { rows.append(("Température cutanée", "Début → maximum de la séance", "\(FF.num(s, 1)) → \(FF.num(p["skin_max"].d, 1)) °C")) }
     if let t = m["hr"]["trimp"].d { rows.append(("Charge (TRIMP)", "Minutes pondérées par l'intensité cardiaque · effort \(FF.num(m["hr"]["effort_pct"].d)) %", FF.num(t))) }
     return FrostCard(radius: 36, padding: 20, spacing: 0) {

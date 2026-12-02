@@ -39,6 +39,17 @@ R-R count u8 @17 · R-R u16[] @18 (1/1024 s ticks) · byte 26 = 1 (flag).
 - 0–2 R-R per frame; at rest ~100 % of beats are delivered; R-R spread at rest 42 ms SD (the strap's
   own beat detector is far cleaner than naive peak picking on R20, 185 ms SD).
 - **R-R is withheld during motion** (walking: 2 R-R in 30 s) while HR keeps updating (57 → 77 bpm).
+  Confirmed on the 1 Dec run: 1 627 s of live HR, 0 R-R during the run and the 3 min after it (walking
+  home). From 2 Dec the app (a) turns the strap's **generic heart-rate profile** on during sessions
+  (cmd 14, the standard BLE broadcast 0x180D/0x2A37, a second path for R-R; off at the end; its R-R are
+  dropped while packet 40 delivers R-R, so no beat is counted twice) and (b) asks for **2 min standing
+  still after « Terminer »**, when R-R come back. Each session reports the share of beats received with
+  their R-R during the effort and the recovery (`rr_coverage_pct`, `rr_coverage_recovery_pct`). Whether
+  the generic profile carries R-R in motion is to be read on the first run with it. Not used: AFE writes
+  (LED drive, TIA gain, bias), `set_dp_type`/`force_dp_type`, feature flags and device config (they change
+  the measurement itself, not consented), raw optical R20 during runs (wrist PPG beats in motion need
+  motion cancellation and would not reach HRV-grade intervals). For HRV in motion (DFA-α1, aerobic threshold),
+  a chest ECG strap is the reliable source.
 - Slow breathing (8/min): R-R 720 → 1 460 ms within one breath — genuine respiratory sinus
   arrhythmia. Breath hold: HR 59 → 63 → 55 bpm (vagal response).
 - Artefacts are mostly **split beats**: two intervals summing to one normal beat

@@ -4,6 +4,14 @@ import OSLog
 
 
 extension GooseBLEClient {
+  /// The standard heart-rate service (0x180D) may only appear once the strap's generic profile is on:
+  /// look for it again so its notifications (heart rate and R-R) are subscribed.
+  func rediscoverStandardHeartRate() {
+    guard let activePeripheral, connectionState == "ready" else { return }
+    activePeripheral.discoverServices([standardHeartRateServiceID])
+    record(source: "ble.hr.standard", title: "service.rediscover", body: "generic_profile=on")
+  }
+
   func requestBluetooth() {
     record(source: "ui", title: "request_bluetooth")
     ensureCentral()
