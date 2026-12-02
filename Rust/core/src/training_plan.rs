@@ -293,7 +293,7 @@ fn civil(dn: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn key_of(dn: i64) -> String {
+pub fn key_of(dn: i64) -> String {
     let (y, m, d) = civil(dn);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -1182,6 +1182,24 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
     };
     let work_min = covered(if by_pace { "pace" } else { "hr" }).min(planned_work);
     let verdict = if inside >= 0.7 { "held" } else if fast >= 0.3 { "too_fast" } else if slow >= 0.3 { "too_slow" } else { "partial" };
+    // Cardiovascular cost of the work: heart rate of the efforts only (from a third of each effort,
+    // at most 1 min, the heart lagging the pace) against the heart-rate band expected at that pace.
+    // Held (or faster) with the heart below its band: the session was easy for the heart; above it:
+    // it cost more than the plan assumed.
+    let hr_lead = (work_minutes / 3.0).min(1.0);
+    let hr_work: Vec<f64> = run["series"]["hr"].as_array().map(|values| times.iter().zip(values).filter_map(|(t, v)| {
+        let elapsed = (t.as_f64()? - start - shift) / 60.0 - offset;
+        let phase = elapsed.rem_euclid(cycle);
+        (elapsed >= 0.0 && elapsed < cycle * reps && phase >= hr_lead && phase + 0.25 <= work_minutes).then(|| v.as_f64()).flatten()
+    }).collect()).unwrap_or_default();
+    let work_pace = if by_pace { median(&work) } else { None };
+    let work_hr = (hr_work.len() >= 4).then(|| median(&hr_work)).flatten();
+    let cardio = match (by_pace, work_hr, main["hr_lo"].as_f64(), main["hr_hi"].as_f64()) {
+        (true, Some(h), Some(a), Some(b)) if verdict == "held" || verdict == "too_fast" =>
+            Some(if h < a - 2.0 { "easy" } else if h > b + 2.0 { "hard" } else { "expected" }),
+        (true, Some(h), _, Some(b)) if h > b + 2.0 => Some("hard"),
+        _ => None,
+    };
     let fmt = |v: f64| if by_pace { fmt_pace(v) } else { format!("{v:.0}") };
     Some(json!({
         "session": planned["title"], "kind": planned["kind"], "key": planned["key"], "by": if by_pace { "pace" } else { "hr" },
@@ -1189,6 +1207,8 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
         "in_pct": (100.0 * inside).round(), "fast_pct": (100.0 * fast).round(), "slow_pct": (100.0 * slow).round(),
         "work_min": round(work_min, 1), "planned_work_min": round(planned_work, 1), "verdict": verdict,
         "linked": linked, "shift_s": shift,
+        "work_pace_s_km": work_pace.map(|v| v.round()), "work_hr": work_hr.map(|v| v.round()), "cardio": cardio,
+        "hr_band": [main["hr_lo"], main["hr_hi"]],
     }))
 }
 
@@ -1467,6 +1487,10 @@ pub struct ReadinessInputs {
     pub night_duty: Option<(i64, Option<f64>)>,
     /// yesterday was a long day at work (weekend day shift, on-call day)
     pub day_duty_yesterday: Option<String>,
+    /// a key session of the last 7 days was held at its pace with the heart below its expected band
+    pub key_cardio_easy: bool,
+    /// yesterday's key session cost the heart more than expected (heart above its band at the pace)
+    pub key_cardio_hard_yesterday: bool,
 }
 
 /// Six dimensions, each from its own literature:
@@ -1556,10 +1580,16 @@ pub fn assess(r: &ReadinessInputs) -> Vec<Dimension> {
         Some((rpe, false)) if rpe >= 9.0 => { response.flag(1, format!("séance d'hier ressentie à {rpe:.0}/10")); channels += 1 }
         _ => {}
     }
-    if let Some(d) = r.hr_response_yesterday.filter(|d| *d >= 5.0) {
+    // the heart channel, once: heart rate above the usual one at that speed, or above the band of the
+    // key session at its pace
+    let heart_high = r.hr_response_yesterday.filter(|d| *d >= 5.0);
+    if let Some(d) = heart_high {
         response.flag(1, format!("pouls d'hier {d:+.0} bpm au-dessus de ton habituel à la même allure"));
-        channels += 1;
     }
+    if r.key_cardio_hard_yesterday {
+        response.flag(1, "séance clé d'hier plus coûteuse que prévu pour le cœur");
+    }
+    if heart_high.is_some() || r.key_cardio_hard_yesterday { channels += 1 }
     if channels >= 2 { response.flag(2, "signaux concordants de fatigue après la séance d'hier") }
     health.observed = health.status > 0 || (r.rhr_z.is_some() && r.hrv_z.is_some());
     auto.observed = r.hrv_z.is_some() || r.hrv7_z.is_some() || r.rhr_z.is_some() || auto.status > 0;
@@ -1863,6 +1893,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
     if r.hrv7_z.is_some_and(|z| z >= 0.5) { positives.push("VFC sur 7 nuits au-dessus de ta zone".into()) }
     if let Some(d) = r.hr_response_yesterday.filter(|d| *d <= -3.0) { positives.push(format!("pouls d'hier {d:.0} bpm sous ton habituel à la même allure")) }
     if r.tsb_ratio.is_some_and(|t| t >= 0.1) { positives.push("fraîcheur (forme de Banister positive)".into()) }
+    if r.key_cardio_easy { positives.push("dernière séance clé facile pour le cœur (pouls sous sa cible à l'allure prévue)".into()) }
     let physiological = !positives.is_empty();
     if matches!(r.yesterday_key_verdict.as_deref(), Some("held") | Some("too_fast")) { positives.push("séance clé d'hier tenue".into()) }
     let mut boost = None;
@@ -2094,6 +2125,22 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     // each run: VO2 of its grade-adjusted pace over the share of the heart-rate reserve (Swain)
     for (dn, a) in actuals.range(today - 56..=today) {
         for r in a.runs.iter().filter(|r| r["level_ok"] != false) {
+            // a structured session started from the plan: the level read on its work blocks (pace and
+            // heart rate of the efforts only), not diluted by the warm-up and the recoveries; held with a
+            // low heart rate, it lifts the level at once (weight 1.5)
+            let work = r["prescription"].is_object().then(|| execution(r, &r["prescription"])).flatten()
+                .filter(|e| e["by"] == "pace" && e["key"] == true);
+            let work_v = work.as_ref().and_then(|e| {
+                let (pace, hr) = (e["work_pace_s_km"].as_f64()?, e["work_hr"].as_f64()?);
+                let frac = (hr - ph.rest) / (ph.hrmax - ph.rest).max(1.0);
+                (0.6..=0.98).contains(&frac).then(|| 3.5 + (vo2_of_speed(60_000.0 / pace) - 3.5) / frac)
+                    .map(|v| (v, (e["work_min"].as_f64().unwrap_or(0.0) / e["planned_work_min"].as_f64().unwrap_or(1.0).max(1.0)).min(1.0), e["cardio"].as_str().unwrap_or("").to_string()))
+            });
+            if let Some((v, coverage, cardio)) = work_v {
+                obs.push(LevelObs { dn: *dn, value: v, weight: 1.5 * coverage.max(0.5), kind: "run",
+                    note: format!("blocs d'effort de la séance clé{}", if cardio == "easy" { " (pouls sous la cible)" } else { "" }) });
+                continue;
+            }
             if let Some(v) = run_vdot(r, &ph) {
                 let m = r["moving_min"].as_f64().or(r["minutes"].as_f64()).unwrap_or(0.0);
                 obs.push(LevelObs { dn: *dn, value: v, weight: (m / 40.0).clamp(0.3, 1.0), kind: "run", note: format!("sortie de {:.0} min", m) });
@@ -2227,17 +2274,22 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     };
     // volume really run lately, for the taper (a reduction of what was tolerated, Wang 2023)
     let tolerated = (recent > 0.0).then_some(recent);
-    let target_of = |w_idx: i64, w_out: i64| -> (f64, bool) {
+    let cap_of = |ph_: &str| -> f64 { if s.ambitious { match ph_ { "base" => 300.0, "build" => 380.0, _ => 420.0 } } else { phase_cap(ph_) } };
+    // the week's running time from a loading volume: taper, race and recovery weeks reduce it
+    let target_from = |load: f64, w_idx: i64, w_out: i64| -> (f64, bool) {
         let ph_ = phase_of(w_out);
         let recovery = matches!(ph_, "base" | "build" | "specific") && w_idx % 4 == 3;
-        let load_weeks = (0..w_idx.max(0)).filter(|w| w % 4 != 3).count() as i32;
-        let (growth, cap): (f64, f64) = if s.ambitious { (1.10, match ph_ { "base" => 300.0, "build" => 380.0, _ => 420.0 }) } else { (1.07, phase_cap(ph_)) };
-        let mut t = (start_min * growth.powi(load_weeks)).min(cap);
+        let mut t = load.min(cap_of(ph_));
         // taper: 40-60 % less than the volume really tolerated before (Wang 2023), intensity kept
         if ph_ == "taper" { t = (t * 0.6).min(tolerated.map_or(f64::MAX, |v| v * 0.6)) }
         else if ph_ == "race" { t = (t * 0.4).min(tolerated.map_or(f64::MAX, |v| v * 0.4)) }
         if recovery { t *= 0.7 }
         (t.round(), recovery)
+    };
+    // the theoretical curve from the start volume (previews and the first week)
+    let target_of = |w_idx: i64, w_out: i64| -> (f64, bool) {
+        let load_weeks = (0..w_idx.max(0)).filter(|w| w % 4 != 3).count() as i32;
+        target_from(start_min * (if s.ambitious { 1.10_f64 } else { 1.07 }).powi(load_weeks), w_idx, w_out)
     };
     let week_json = |mon: i64, w_out: i64, w_idx: i64, target_override: Option<f64>, recovery_override: Option<bool>| -> Value {
         let (t, planned_recovery) = target_of(w_idx, w_out);
@@ -2297,7 +2349,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             let band_changed = w["basis_band"].as_str().is_some_and(|b| b != band);
             let recovery = w["recovery_week"].as_bool();
             let (target, note) = if band_changed {
-                let (t, _) = target_of(week_index, weeks_out);
+                let (t, _) = match w["load_target"].as_f64() { Some(l) => target_from(l, week_index, weeks_out), None => target_of(week_index, weeks_out) };
                 let (t, note) = volume_rule(t);
                 (if w["deload_reason"].is_string() || recovery == Some(true) { (t * 0.7).max(start_min * 0.6) } else { t }, note)
             } else { (w["target_min"].as_f64().unwrap_or(0.0), w["volume_note"].as_str().map(String::from)) };
@@ -2305,16 +2357,40 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             nw["deload_reason"] = w["deload_reason"].clone();
             nw["volume_note"] = json!(note);
             nw["basis_band"] = json!(band);
+            nw["load_target"] = w["load_target"].clone();
+            nw["growth"] = w["growth"].clone();
             store_week(i.conn, &wk_key, &nw, i.now)?;
             nw
         }
         _ => {
             // Week to week: growth only on what was really done, and an early recovery week when
             // the last days show accumulated fatigue (autoregulated periodisation).
-            let (t, planned_recovery) = target_of(week_index, weeks_out);
-            let (mut target, mut note) = volume_rule(t);
+            // Week to week, the loading volume grows from last week's, faster when last week shows it was
+            // absorbed: done (≥ 95 %), a key session easy for the heart, a long run without cardiac drift
+            // (≤ 5 %), recovery and Banister balance fine → +15 %; otherwise +10 % (+7 % in standard mode).
+            // A recovery week keeps the loading volume for the week after it.
+            let prev_w = stored_week(i.conn, &key_of(week0 - 7))?;
+            let prev_load = prev_w.as_ref().and_then(|w| w["load_target"].as_f64().or(if w["recovery_week"] == true { None } else { w["target_min"].as_f64() }));
+            let prev_recovery = prev_w.as_ref().is_some_and(|w| w["recovery_week"] == true);
+            let last_runs: Vec<&Value> = actuals.range(week0 - 7..week0).flat_map(|(_, a)| a.runs.iter()).collect();
+            let easy_keys = last_runs.iter().filter(|r| r["prescription"].is_object())
+                .filter_map(|r| execution(r, &r["prescription"])).filter(|e| e["key"] == true && e["cardio"] == "easy").count();
+            let long_drift = last_runs.iter().filter(|r| r["moving_min"].as_f64().unwrap_or(0.0) >= 60.0).filter_map(|r| r["decoupling_pct"].as_f64()).last();
             let rec7: Vec<f64> = (1..=7).filter_map(|k| by_key(&key_of(today - k)).and_then(|d| d["indices"]["recovery"]["score"].as_f64())).collect();
             let rec7_mean = (rec7.len() >= 4).then(|| mean(&rec7)).flatten();
+            let absorbed = compliance.is_some_and(|c| c >= 0.95) && easy_keys >= 1 && long_drift.is_none_or(|d| d <= 5.0)
+                && rec7_mean.is_none_or(|m| m >= 60.0) && tsb_ratio.is_none_or(|t| t >= -0.1);
+            let growth = if !s.ambitious { 1.07 } else if absorbed { 1.15 } else { 1.10 };
+            let load = match prev_load {
+                Some(l) if prev_recovery => l,
+                Some(l) => l * growth,
+                None => start_min,
+            }.min(cap_of(phase_of(weeks_out)));
+            let (t, planned_recovery) = target_from(load, week_index, weeks_out);
+            let (mut target, mut note) = volume_rule(t);
+            if absorbed && note.is_none() && prev_load.is_some() && !prev_recovery {
+                note = Some(format!("Semaine dernière bien absorbée ({easy_keys} séance(s) clé facile(s) pour le cœur) : volume +15 %."));
+            }
             let today_rec = by_key(&today_key).map(|d| d["indices"]["recovery"].clone()).unwrap_or(Value::Null);
             let hrv7 = today_rec["components"]["hrv_7d"]["z"].as_f64();
             let deload_reason = if planned_recovery || !matches!(phase_of(weeks_out), "base" | "build" | "specific") { None }
@@ -2330,6 +2406,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             w["deload_reason"] = json!(deload_reason);
             w["volume_note"] = json!(note);
             w["basis_band"] = json!(band);
+            w["load_target"] = json!(load.round());
+            w["growth"] = json!(growth);
             store_week(i.conn, &wk_key, &w, i.now)?;
             w
         }
@@ -2354,6 +2432,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     }).flatten();
     let yesterday_key = yesterday_exec.as_ref().map(|e| (e["in_pct"].as_f64().unwrap_or(100.0), e["verdict"] == "too_slow"));
     let yesterday_key_verdict = yesterday_exec.as_ref().and_then(|e| e["verdict"].as_str()).map(String::from);
+    let yday_exec_cardio_hard = yesterday_exec.as_ref().is_some_and(|e| e["cardio"] == "hard");
     let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None, None);
     annotate_week(&mut next, week0 + 7, today, start_dn, &actuals, i.days);
 
@@ -2406,6 +2485,11 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             (today - n, slept)
         }),
         day_duty_yesterday: duties.get(&(today - 1)).filter(|k| matches!(k.as_str(), "weekend_day" | "astreinte")).map(|k| duty_info(k).0.to_string()),
+        key_cardio_easy: [&prev, &week].iter().flat_map(|w| w["days"].as_array().cloned().unwrap_or_default())
+            .filter(|d| d["date"].as_str().and_then(dn_of_key).is_some_and(|dn| dn >= today - 7 && dn < today))
+            .flat_map(|d| d["actual"]["runs"].as_array().cloned().unwrap_or_default())
+            .any(|r| r["execution"]["cardio"] == "easy" && r["execution"]["key"] == true),
+        key_cardio_hard_yesterday: yday_exec_cardio_hard,
     };
     let dims = assess(&ri);
 
@@ -3470,6 +3554,77 @@ mod tests {
         let v = plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap();
         let race = vdot_from_race(10_000.0, 37.0 * 60.0);
         assert!(v["fitness"]["vdot"].as_f64().unwrap() >= (race * 10.0).round() / 10.0 - 0.05, "{} vs {race}", v["fitness"]["vdot"]);
+    }
+
+    /// A finished run in the database: `prescription` started from the plan, 15-s series of pace and
+    /// heart rate given by a function of the minute.
+    fn insert_run(conn: &Connection, id: &str, start: i64, minutes: i64, prescription: Option<&Value>, f: &dyn Fn(f64) -> (f64, f64)) {
+        crate::sport::ensure_tables(conn).unwrap();
+        let n = (minutes * 4) as usize;
+        let pts: Vec<(f64, f64)> = (0..n).map(|i| f(i as f64 / 4.0)).collect();
+        let dist: f64 = pts.iter().map(|(p, _)| 15.0 * 1000.0 / p).sum();
+        let summary = json!({"duration_min": minutes, "hr_mean": 150, "metrics": {
+            "gps": {"available": true, "distance_m": dist, "moving_s": minutes * 60, "pace_s_km": minutes as f64 * 60.0 / (dist / 1000.0), "coverage_pct": 100},
+            "hr": {"moving_mean": pts.iter().map(|x| x.1).sum::<f64>() / n as f64},
+            "series": {"t": (0..n).map(|i| start + 15 * i as i64).collect::<Vec<_>>(), "pace": pts.iter().map(|x| x.0).collect::<Vec<_>>(), "hr": pts.iter().map(|x| x.1).collect::<Vec<_>>()}}});
+        conn.execute("INSERT INTO sport_sessions (id, start_ts, end_ts, status, source, label_type, label_status, summary_json, engine_version, created_at, updated_at) VALUES (?1, ?2, ?3, 'ended', 'manual', 'course', 'manual', ?4, 'test', ?2, ?2)",
+            params![id, start, start + minutes * 60, summary.to_string()]).unwrap();
+        if let Some(p) = prescription {
+            conn.execute("INSERT INTO sport_prescriptions VALUES (?1, ?2, ?3)", params![id, start, p.to_string()]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_heart_rate_of_the_efforts_says_how_hard_a_key_session_was() {
+        let p = paces(Some(45.0), 170.0, 190.0, Some(300.0), 225.0);
+        let planned = serde_json::to_value(threshold(&p, 1, 20.0)).unwrap();
+        let (lo, hi) = (planned["steps"][1]["pace_lo"].as_f64().unwrap(), planned["steps"][1]["pace_hi"].as_f64().unwrap());
+        let hr_lo = planned["steps"][1]["hr_lo"].as_f64().unwrap();
+        let mk = |hr: f64| json!({"start": 0, "series": {"t": (0..180).map(|i| i * 15).collect::<Vec<_>>(),
+            "pace": (0..180).map(|i| if (60..140).contains(&i) { json!(0.5 * (lo + hi)) } else { json!(400.0) }).collect::<Vec<_>>(),
+            "hr": (0..180).map(|i| if (60..140).contains(&i) { json!(hr) } else { json!(130.0) }).collect::<Vec<_>>()}});
+        let easy = execution(&mk(hr_lo - 12.0), &planned).unwrap();
+        assert_eq!(easy["cardio"], "easy", "{easy}");
+        assert_eq!(easy["work_hr"], hr_lo - 12.0);
+        let hard = execution(&mk(planned["steps"][1]["hr_hi"].as_f64().unwrap() + 8.0), &planned).unwrap();
+        assert_eq!(hard["cardio"], "hard");
+    }
+
+    #[test]
+    fn a_key_session_easy_for_the_heart_lifts_the_level_and_the_volume() {
+        let setup = |work_hr: f64| -> Value {
+            let conn = Connection::open_in_memory().unwrap();
+            ensure_tables(&conn).unwrap();
+            let st = PlanSettings { start_date: Some("2027-01-04".into()), start_min: Some(100.0), ..Default::default() };
+            conn.execute("INSERT OR REPLACE INTO training_state (key, value) VALUES ('settings', ?1)", [serde_json::to_string(&st).unwrap()]).unwrap();
+            // last week, as planned: 100 min, stored
+            store_week(&conn, "2027-01-04", &json!({"target_min": 100.0, "load_target": 100.0, "recovery_week": false, "days": []}), 0).unwrap();
+            let p = paces(Some(45.0), 170.0, 190.0, Some(300.0), 225.0);
+            let mut key = serde_json::to_value(threshold(&p, 2, 15.0)).unwrap();
+            key["key"] = json!(true);
+            let (lo, hi) = (key["steps"][1]["pace_lo"].as_f64().unwrap(), key["steps"][1]["pace_hi"].as_f64().unwrap());
+            // Tuesday: 15 min warm-up, 2 x (15 min at threshold pace + 2 min trot), 10 min cool-down
+            let t0 = dn_of_key("2027-01-05").unwrap() * DAY + 18 * 3600;
+            insert_run(&conn, "key", t0, 59, Some(&key), &|m| {
+                let e = m - 15.0;
+                if e >= 0.0 && e < 34.0 && e.rem_euclid(17.0) < 15.0 { (0.5 * (lo + hi), work_hr) } else { (360.0, 135.0) }
+            });
+            // Thursday and Saturday: easy runs
+            insert_run(&conn, "e1", t0 + 2 * DAY, 25, None, &|_| (360.0, 135.0));
+            insert_run(&conn, "e2", t0 + 4 * DAY, 25, None, &|_| (360.0, 135.0));
+            let now = dn_of_key("2027-01-11").unwrap() * DAY + 6 * 3600;
+            let days = days_from("2026-12-22", 20, 70.0, json!({}), "none");
+            plan(&PlanInputs { conn: &conn, days: &days, now, off: 0, age: 30.0 }).unwrap()
+        };
+        let easy = setup(140.0);
+        let expected = setup(168.0);
+        // the level read on the work blocks: the low heart rate at that pace says a higher level
+        assert!(easy["fitness"]["vdot"].as_f64().unwrap() > expected["fitness"]["vdot"].as_f64().unwrap() + 1.0,
+            "{} vs {}", easy["fitness"]["vdot"], expected["fitness"]["vdot"]);
+        assert!(easy["fitness"]["trace"].to_string().contains("pouls sous la cible"));
+        // a week done in full with an easy key session: +15 %; otherwise +10 %
+        assert_eq!(easy["week"]["load_target"], 115.0, "{}", easy["week"]["volume_note"]);
+        assert_eq!(expected["week"]["load_target"], 110.0);
     }
 
     #[test]

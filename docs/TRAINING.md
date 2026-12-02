@@ -271,3 +271,24 @@ such, or with a GPS track at running pace, update the level.
 Not done (needs data or new inputs): comparing several candidate plans on a 4–6-week horizon, a progression-rate model
 from the Strava history, lactate/ventilatory thresholds entered by hand, strength detail (sets, RIR, plyometric
 contacts).
+
+## 12. Faster adaptation from the heart rate of each session
+
+- **Cardiac cost of a key session** (`execution`): median heart rate of the efforts only (from a third of each effort,
+  at most 1 min, the heart lagging) against the heart-rate band of that pace domain: held (or faster) with the heart
+  ≥ 2 bpm under its band → `cardio: easy`; above it → `hard`; otherwise `expected`. Shown on the session.
+- **Level from the work blocks**: a key session started from the plan updates the level from the pace and heart rate
+  of its efforts (Swain, %HRR 0.6–0.98), weight 1.5 (× work done), instead of the whole-run average diluted by the
+  warm-up and the recoveries: a session easy for the heart lifts the level, hence the paces, at the next calculation.
+- **Next day**: a key session of the last 7 days easy for the heart is a physiological positive (one more repetition
+  or 10 % longer efforts on a fully green morning); a key session harder than expected for the heart is the cardiac
+  channel of the « Dernière séance » dimension (counted once with the heart rate at equal speed).
+- **Week to week**: the loading volume grows from last week's (`load_target`): +15 % when last week was absorbed —
+  done ≥ 95 %, ≥ 1 key session easy for the heart, long run without cardiac drift (decoupling ≤ 5 %), mean recovery
+  ≥ 60, Banister balance ≥ −0.1 — otherwise +10 % (+7 % standard); a recovery week keeps it for the week after.
+- **Heart-rate recovery** in the recovery score: only after recorded runs ending above 130 bpm (comparable from one
+  run to the next), no longer the largest drop after the day's walks.
+
+Measured but not available during runs on this strap: R-R intervals (none sent in motion, so no recovery HRV and no
+respiration while running). Wrist cadence is recorded (≈ 146 steps/min at 4'49"/km on 1 Dec, consistent with the step
+counter) but not validated against a foot pod, so it informs no decision.

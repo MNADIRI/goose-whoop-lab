@@ -412,6 +412,23 @@ struct ExecutionCard: View {
       if (e["planned_work_min"].d ?? 0) > 0 {
         Text("Travail effectué \(FF.num(e["work_min"].d)) min sur \(FF.num(e["planned_work_min"].d)) prévues.").font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.ink2)
       }
+      if let hr = e["work_hr"].d {
+        let band = e["hr_band"].arr.compactMap(\.d)
+        let cardio = e["cardio"].s
+        let (text, color): (String, Color) = switch cardio {
+        case "easy": ("Facile pour le cœur : ton niveau et tes allures montent.", Forme.posInk)
+        case "hard": ("Plus coûteux que prévu pour le cœur : la séance de demain en tient compte.", Forme.strainInk)
+        case "expected": ("Coût cardiaque conforme à l'allure.", Forme.ink2)
+        default: ("", Forme.ink2)
+        }
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Pouls des efforts \(FF.num(hr)) bpm" + (band.count == 2 ? " · attendu \(FF.num(band[0]))–\(FF.num(band[1]))" : ""))
+            .font(Forme.sans(12, .semibold, relativeTo: .caption)).foregroundStyle(Forme.ink)
+          if !text.isEmpty {
+            Text(text).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+          }
+        }
+      }
     }
   }
 }

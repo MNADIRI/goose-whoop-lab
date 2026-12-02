@@ -1375,10 +1375,30 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
     }
     let load = training_load(&days);
     let checkins = crate::training_plan::load_checkins(&conn)?;
+    // Heart-rate recovery for the recovery score: only after a real run (a recorded running session
+    // ending above 130 bpm), so that one value compares with the next. The drops after the day's walks
+    // and small efforts (1 to 40 bpm) said nothing about fitness.
+    let mut run_hrr: std::collections::BTreeMap<String, f64> = Default::default();
+    crate::sport::ensure_tables(&conn)?;
+    {
+        let mut st = conn.prepare("SELECT start_ts, summary_json FROM sport_sessions WHERE status = 'ended' AND label_status != 'rejected' AND COALESCE(label_type, predicted_type) = 'course'")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
+        for (start, summary) in rows.flatten() {
+            let Some(v) = summary.and_then(|x| serde_json::from_str::<Value>(&x).ok()) else { continue };
+            let p = &v["metrics"]["physio"];
+            if let (Some(h), Some(end)) = (p["hrr60"].as_f64(), p["hr_end"].as_f64()) {
+                if end >= 130.0 {
+                    let k = crate::training_plan::key_of((start + off).div_euclid(86_400));
+                    let e = run_hrr.entry(k).or_insert(h);
+                    *e = e.max(h);
+                }
+            }
+        }
+    }
     // composite indices, computed for every day from the days up to it
     let series: Vec<hi::DaySeries> = days.iter().map(|d| {
         let n = &d["night"];
-        let hrr = d["day"]["training"]["workouts"]["sessions"].as_array().and_then(|a| a.iter().filter_map(|s| s["hr_recovery"]["drop_60s"].as_f64()).reduce(f64::max));
+        let hrr = d["date"].as_str().and_then(|k| run_hrr.get(k)).copied();
         hi::DaySeries {
             ln_rmssd: n["hrv_night"]["ln_rmssd"].as_f64(), rhr: n["resting_hr_bpm"].as_f64(), resp: n["respiration"]["rpm"].as_f64(),
             skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: if n["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND" { None } else { n["asleep_min"].as_f64() },
