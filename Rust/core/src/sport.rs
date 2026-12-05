@@ -1155,6 +1155,65 @@ pub fn cluster_sets(sets: &[&SetResult]) -> Vec<usize> {
 
 /// Full analysis of one session: features, classification, segments. Human-labelled segments are
 /// never replaced; unlabelled ones are re-derived.
+/// A run without displacement: running cadence for the whole session while the phone barely moves
+/// (5 Dec: 20 min at 150 steps/min on a treadmill, 213 m of GPS drift indoors). Below this speed
+/// (m/s) the phone is not following a run; a run without any GPS fix is indoor too.
+const TREADMILL_MAX_GPS_SPEED: f64 = 0.8;
+const TREADMILL_MIN_CADENCE: f64 = 140.0;
+
+fn treadmill_like(summary: &Value, m: &Value) -> bool {
+    let dur = m["gps"]["elapsed_s"].as_f64().or(summary["duration_min"].as_f64().map(|v| v * 60.0)).unwrap_or(0.0);
+    let cad = m["cadence"]["mean_spm"].as_f64().or(summary["cadence_spm"].as_f64()).unwrap_or(0.0);
+    if dur < 8.0 * 60.0 || cad < TREADMILL_MIN_CADENCE {
+        return false;
+    }
+    let gps_d = m["gps"]["distance_m"].as_f64().filter(|_| m["gps"]["available"] == true).or(summary["gps"]["distance_m"].as_f64());
+    gps_d.map_or(true, |d| d / dur < TREADMILL_MAX_GPS_SPEED)
+}
+
+/// Indoor run: the GPS drift is dropped (distance, pace, route, splits, pace series) and replaced by
+/// the machine's figures when the athlete gave them (photo of the console or typed). Efficiency and
+/// VDOT then come from the machine's mean speed and the session's mean heart rate. A belt without
+/// incline is easier than the road (no air to push): below 1 % of incline the speed counts 3 % less.
+fn indoor_run(summary: &mut Value, m: &mut Value, machine: Option<&Value>, p: &Profile) {
+    let mc = machine.cloned().unwrap_or(Value::Null);
+    let elapsed = m["gps"]["elapsed_s"].clone();
+    let dist = mc["distance_m"].as_f64().filter(|v| *v > 100.0);
+    let secs = mc["duration_s"].as_f64().filter(|v| *v > 60.0).or(elapsed.as_f64());
+    let pace = mc["pace_s_km"].as_f64().filter(|v| (150.0..=900.0).contains(v)).or_else(|| Some(secs? / dist? * 1000.0));
+    let dist = dist.or_else(|| Some(secs? / pace? * 1000.0));
+    m["gps"] = json!({"available": false, "indoor": true, "source": if machine.is_some() { "machine" } else { "none" },
+                      "distance_m": dist.map(|v| round(v, 0)), "distance_est_m": Value::Null, "pace_s_km": pace.map(|v| round(v, 0)),
+                      "elapsed_s": elapsed, "moving_s": secs, "coverage_pct": Value::Null, "elev_gain_m": Value::Null, "gap_s_km": Value::Null});
+    if let Some(o) = m.as_object_mut() {
+        o.remove("route");
+        o.insert("splits".into(), json!([]));
+    }
+    if let Some(a) = m["series"]["pace"].as_array_mut() {
+        for v in a.iter_mut() { *v = Value::Null }
+    }
+    let hr = m["hr"]["mean"].as_f64();
+    let flat = mc["incline_pct"].as_f64().unwrap_or(0.0) < 1.0;
+    let speed = pace.map(|v| 60_000.0 / v * if flat { 0.97 } else { 1.0 }); // m/min
+    m["physio"]["decoupling_pct"] = Value::Null;
+    // the whole session ran on the belt: "moving" heart rate is the session's
+    m["hr"]["moving_mean"] = m["hr"]["mean"].clone();
+    m["physio"]["ef"] = match (speed, hr) { (Some(v), Some(h)) if h > 0.0 => json!(round(v / h, 3)), _ => Value::Null };
+    m["physio"]["vdot_est"] = match (speed, hr, secs) {
+        (Some(v), Some(h), Some(s)) if s >= 900.0 => {
+            let frac = (h - p.rest) / (p.hrmax - p.rest).max(20.0);
+            if (0.45..=0.95).contains(&frac) { json!(round(3.5 + (crate::training_plan::vo2_of_speed(v) - 3.5) / frac, 1)) } else { Value::Null }
+        }
+        _ => Value::Null,
+    };
+    summary["indoor"] = json!("tapis");
+    summary["machine"] = mc;
+    summary["gps"] = match (dist, pace) {
+        (Some(d), Some(pc)) => json!({"distance_m": round(d, 0), "pace_s_per_km": round(pc, 0), "source": "machine"}),
+        _ => Value::Null,
+    };
+}
+
 pub fn analyze_session(conn: &Connection, id: &str, age: Option<f64>) -> GooseResult<Value> {
     let (start, end, source): (i64, Option<i64>, String) =
         conn.query_row("SELECT start_ts, end_ts, source FROM sport_sessions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -1195,7 +1254,11 @@ pub fn analyze_session(conn: &Connection, id: &str, age: Option<f64>) -> GooseRe
     let label: Option<String> = conn.query_row("SELECT label_type FROM sport_sessions WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
     let running = label.as_deref().unwrap_or(predicted) == "course";
     let lthr = crate::training_plan::threshold_hr(conn, p.rest, p.hrmax);
-    if let Ok(m) = metrics::session_metrics(conn, start, end, &metrics::Ctx { rest: p.rest, hrmax: p.hrmax, lthr, running }) {
+    if let Ok(mut m) = metrics::session_metrics(conn, start, end, &metrics::Ctx { rest: p.rest, hrmax: p.hrmax, lthr, running }) {
+        let machine = state_get(conn, &format!("machine:{id}"))?;
+        if running && (machine.is_some() || treadmill_like(&summary, &m)) {
+            indoor_run(&mut summary, &mut m, machine.as_ref(), &p);
+        }
         if summary["gps"].is_null() && m["gps"]["available"] == true {
             summary["gps"] = json!({"distance_m": m["gps"]["distance_est_m"].as_f64().or(m["gps"]["distance_m"].as_f64()), "pace_s_per_km": m["gps"]["pace_s_km"], "elevation_gain_m": m["gps"]["elev_gain_m"], "source": "auto"});
         }
@@ -1305,6 +1368,23 @@ const WATCH_COOLDOWN_S: i64 = 15 * 60;
 const HOLD_AFTER_STOP_MIN_S: i64 = 20 * 60;
 const HOLD_CALM_MINUTES: usize = 5;
 const HOLD_MAX_S: i64 = 3 * 3600;
+/// ... unless a new effort starts: the heart rate came back down after the stop (reserve <= 0.45)
+/// and then climbs again to >= 0.6 for 4 of the last 6 minutes. 5 Dec: run stopped at 10:31, heart
+/// rate 105-115 for 4 min, then leg strength at 135-164 bpm for 25 min, masked by the hold. The walk
+/// home after a run never goes that high again (1 Dec: <= 118 bpm, 3 Dec: <= 127 bpm, reserve 0.56).
+const HOLD_DIP_HRR: f64 = 0.45;
+const HOLD_EFFORT_HRR: f64 = 0.6;
+const HOLD_EFFORT_MIN: usize = 4;
+
+/// First minute of a new effort after a closed session (see HOLD_DIP_HRR), if there is one.
+fn effort_after_stop(mins: &[Minute], p: &Profile, stop: i64) -> Option<i64> {
+    let hrr = |m: &Minute| if m.n >= 30 { m.hr.map(|h| p.hrr(h)) } else { None };
+    let since: Vec<&Minute> = mins.iter().filter(|m| m.t >= stop + 60).collect();
+    let dip = since.iter().position(|m| hrr(m).is_some_and(|v| v <= HOLD_DIP_HRR))?;
+    let after = &since[dip + 1..];
+    let hard = after.iter().rev().take(6).filter(|m| hrr(m).is_some_and(|v| v >= HOLD_EFFORT_HRR)).count();
+    (hard >= HOLD_EFFORT_MIN).then(|| after.iter().find(|m| hrr(m).is_some_and(|v| v >= HOLD_EFFORT_HRR)).map(|m| m.t))?
+}
 
 /// some sign of a sport in the watch's signature: the heart working, or any stroke, set, running,
 /// play or sustained minute
@@ -1502,10 +1582,11 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
                     Some(stop) => {
                         let calm: Vec<&(i64, f64)> = scores.iter().rev().take_while(|s| s.1 <= 0.35).collect();
                         let settled = calm.len() >= HOLD_CALM_MINUTES && now >= stop + HOLD_AFTER_STOP_MIN_S;
-                        if settled || now >= stop + HOLD_MAX_S {
+                        let fresh = effort_after_stop(&mins, &p, stop);
+                        if settled || fresh.is_some() || now >= stop + HOLD_MAX_S {
                             if let Some(o) = st.as_object_mut() { o.remove("hold_since"); }
-                            // only what happens after the calm can open a session
-                            st["after"] = json!(calm.last().map_or(now, |s| s.0));
+                            // only what happens after the calm (or from the new effort) can open a session
+                            st["after"] = json!(fresh.unwrap_or_else(|| calm.last().map_or(now, |s| s.0)));
                             false
                         } else { true }
                     }
@@ -1790,7 +1871,7 @@ pub fn annotate(args: &AnnotateArgs) -> GooseResult<Value> {
     let v = args.value.as_deref();
     match (args.target.as_str(), args.field.as_str()) {
         ("session", "rpe") => {
-            let tx = conn.unchecked_transaction()?;
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
             let ended: bool = tx.query_row("SELECT status = 'ended' FROM sport_sessions WHERE id=?1", [&args.id], |r| r.get(0))?;
             if !ended || v.is_some_and(|s| s.parse::<u8>().map_or(true, |rpe| rpe > 10)) {
                 return Err(crate::GooseError::Message("RPE requires a finished session and a rating from 0 to 10".into()));
@@ -1820,6 +1901,17 @@ pub fn annotate(args: &AnnotateArgs) -> GooseResult<Value> {
             sm["gps"] = g.clone();
             conn.execute("UPDATE sport_sessions SET summary_json = ?2, updated_at = ?3 WHERE id = ?1", params![args.id, sm.to_string(), now])?;
             conn.execute("INSERT OR REPLACE INTO sport_state (key, value) VALUES (?1, ?2)", params![format!("gps:{}", args.id), g.to_string()])?;
+        }
+        ("session", "machine") => {
+            // treadmill console figures (photo read on the phone, checked by the athlete, or typed):
+            // {"distance_m", "duration_s", "pace_s_km", "kcal", "incline_pct"}; no value clears them
+            let key = format!("machine:{}", args.id);
+            match v.and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(|g| g.is_object()) {
+                Some(g) => { conn.execute("INSERT OR REPLACE INTO sport_state (key, value) VALUES (?1, ?2)", params![key, g.to_string()])?; }
+                None => { conn.execute("DELETE FROM sport_state WHERE key = ?1", [&key])?; }
+            }
+            annotate_row(&conn, "session", &args.id, "machine", None, v, "athlete")?;
+            analyze_session(&conn, &args.id, None)?;
         }
         ("session", "reject") => {
             conn.execute("UPDATE sport_sessions SET label_type = 'aucune', label_status = 'rejected', updated_at = ?2 WHERE id = ?1", params![args.id, now])?;
@@ -1952,7 +2044,10 @@ pub struct BackfillArgs {
 /// engine and sync lag as `replay`; the live engine state is saved and restored. Incremental:
 /// resumes where the previous backfill stopped.
 /// 2: saunas no longer hide a workout window, hot minutes no longer extend a session (21 Nov)
-const BACKFILL_VERSION: i64 = 2;
+/// 3: windows are replayed outside the known sessions, not skipped whole (5 Dec)
+const BACKFILL_VERSION: i64 = 3;
+/// shortest stretch between known sessions worth replaying (a session needs >= 8 min)
+const BACKFILL_MIN_PART_S: i64 = 12 * 60;
 
 pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     let conn = Connection::open(&args.database_path)?;
@@ -2018,16 +2113,39 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     drop(conn);
     let mut replayed = 0;
     let mut held: Option<i64> = None;
-    for (a, b) in &windows {
-        let (a, b) = ((a - 20 * 60).max(from), (b + 40 * 60).min(to));
+    // the parts of each window outside the sessions already known: 5 Dec, the leg strength right
+    // after a manual treadmill run sat in the run's window and was never replayed. Saunas do not
+    // count (21 Nov: the 17:16 sauna made the replay skip the weight training just before it). A
+    // part following a session starts on hold, as the live engine after a stop.
+    // (from, to, hold after a session, ends at a known session)
+    let mut parts: Vec<(i64, i64, Option<i64>, bool)> = Vec::new();
+    {
         let c = Connection::open(&args.database_path)?;
-        // saunas do not count: 21 Nov, the 17:16 sauna (found live) made the replay skip the whole
-        // window of the weight training just before it
-        let overlaps: i64 = c.query_row(
-            "SELECT COUNT(*) FROM sport_sessions WHERE start_ts <= ?2 AND COALESCE(end_ts, start_ts) >= ?1 AND source != ?3",
-            params![a, b, heat::SAUNA_SOURCE],
-            |r| r.get(0),
-        )?;
+        for (a, b) in &windows {
+            let (a, b) = ((a - 20 * 60).max(from), (b + 40 * 60).min(to));
+            let known: Vec<(i64, i64)> = c
+                .prepare("SELECT start_ts, COALESCE(end_ts, ?3) FROM sport_sessions WHERE start_ts <= ?2 AND COALESCE(end_ts, ?3) >= ?1 AND source != ?4 AND status != 'discarded' ORDER BY start_ts")?
+                .query_map(params![a, b, now, heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut cur = a;
+            let mut hold: Option<i64> = None;
+            for (s0, e0) in known {
+                if s0 - cur >= BACKFILL_MIN_PART_S {
+                    parts.push((cur, s0 - 60, hold, true));
+                }
+                if e0 + 60 > cur {
+                    cur = e0 + 60;
+                    hold = Some(e0);
+                }
+            }
+            if b - cur >= BACKFILL_MIN_PART_S {
+                parts.push((cur, b, hold, false));
+            }
+        }
+    }
+    for (a, b, hold, bounded) in &parts {
+        let (a, b, bounded) = (*a, *b, *bounded);
+        let c = Connection::open(&args.database_path)?;
         // a session the user removed (button or triple tap) is never re-created by the replay
         // (17 Nov: the triple-tapped 10:17 bout came back as a discarded session after a relaunch)
         let removed: i64 = c.query_row(
@@ -2035,10 +2153,14 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
             params![a - 3600, b],
             |r| r.get(0),
         )?;
-        if overlaps > 0 || removed > 0 {
+        if removed > 0 {
             continue;
         }
-        state_set(&c, "engine", &json!({"state": "idle"}))?;
+        let start_state = match hold {
+            Some(stop) => json!({"state": "idle", "after": stop, "hold_since": stop}),
+            None => json!({"state": "idle"}),
+        };
+        state_set(&c, "engine", &start_state)?;
         drop(c);
         let mut state = "idle".to_string();
         let mut last_sync = a;
@@ -2048,6 +2170,22 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
             }
             let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(t - last_sync + 20), replay: true })?;
             state = r["state"].as_str().unwrap_or("idle").to_string();
+        }
+        if bounded {
+            // the stretch ends where a known session starts: whatever the replay opened running into
+            // it is that session's beginning (3 Dec: warm-up 2 min before the manual start), not
+            // another one
+            let c = Connection::open(&args.database_path)?;
+            let into: Vec<String> = c
+                .prepare("SELECT id FROM sport_sessions WHERE source = 'auto' AND start_ts >= ?1 AND COALESCE(end_ts, ?3) >= ?2")?
+                .query_map(params![a - PRE_BUFFER_S, b - 5 * 60, i64::MAX], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for id in &into {
+                c.execute("DELETE FROM sport_segments WHERE session_id = ?1", [id])?;
+                c.execute("DELETE FROM sport_sessions WHERE id = ?1", [id])?;
+            }
+            replayed += 1;
+            continue;
         }
         // a session still open at the end of its window is closed by the next steps
         let mut t = b;
@@ -2969,6 +3107,32 @@ mod tests {
         for s in r["sessions"].as_array().unwrap() {
             println!("  {} {}..{} {} {} label {} {}", s["id"], s["start_ts"], s["end_ts"], s["status"], s["predicted_type"], s["label_type"], s["label_status"]);
         }
+    }
+
+    #[test]
+    fn treadmill_run_takes_the_machine_figures() {
+        // 5 Dec: 20 min at 150 steps/min, 213 m of indoor GPS drift; console: 20:00, 4'41"/km
+        let mut m = json!({"gps": {"available": true, "distance_m": 213.0, "elapsed_s": 1203.0, "pace_s_km": 675.0, "coverage_pct": 41.0},
+                           "cadence": {"mean_spm": 150.0}, "hr": {"mean": 163.0, "moving_mean": 151.0},
+                           "physio": {"ef": null, "vdot_est": null, "decoupling_pct": null}, "route": [[0, 0, 0]], "splits": [{"km": 0.21}],
+                           "series": {"pace": [5557.0, 600.0]}});
+        let mut sm = json!({"duration_min": 20.1, "cadence_spm": 146.0, "gps": {"distance_m": 358.0, "pace_s_per_km": 3362.0}});
+        assert!(treadmill_like(&sm, &m));
+        // an outdoor run is not
+        let outdoor = json!({"gps": {"available": true, "distance_m": 4950.0, "elapsed_s": 1430.0}, "cadence": {"mean_spm": 160.0}});
+        assert!(!treadmill_like(&json!({"duration_min": 24.0}), &outdoor));
+        let p = Profile { rest: 52.0, hrmax: 187.0 };
+        indoor_run(&mut sm, &mut m, None, &p);
+        assert_eq!(sm["indoor"], "tapis");
+        assert!(sm["gps"].is_null() && m["gps"]["distance_m"].is_null() && m["route"].is_null(), "no drift kept");
+        let machine = json!({"duration_s": 1200.0, "pace_s_km": 281.0, "kcal": 308.0});
+        indoor_run(&mut sm, &mut m, Some(&machine), &p);
+        assert_eq!(sm["gps"]["distance_m"], 4270.0);
+        assert_eq!(m["gps"]["pace_s_km"], 281.0);
+        assert_eq!(m["hr"]["moving_mean"], 163.0);
+        assert!(m["series"]["pace"][0].is_null());
+        let v = m["physio"]["vdot_est"].as_f64().unwrap();
+        assert!((42.0..50.0).contains(&v), "{v}");
     }
 
     #[test]

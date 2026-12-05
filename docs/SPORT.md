@@ -200,3 +200,50 @@ The prescription started from Sport is expanded by the engine into timed phases 
 returned as `current.guide`); one runner in the app (`SportGuide.swift`) drives the live screen, the Live Activity
 (`SportGuideAttributes`, lock screen and Dynamic Island) and the spoken cues (local text-to-speech mixed over the
 music). Details, choices and what is still to be validated on the phone: [IOS_LIVE_ACTIVITIES_SPEC.md](IOS_LIVE_ACTIVITIES_SPEC.md).
+
+## Séances manquées du 5 déc. : renforcement, sauna, tapis
+
+**Ce qui s'est passé.** Course sur tapis lancée à la main (10:11–10:31), renforcement des jambes (10:35–11:04),
+sauna (11:04–11:15). Seule la course est apparue.
+
+- **Renforcement masqué par le verrou d'après séance.** Après un arrêt manuel, aucune séance automatique ne s'ouvre
+  avant 20 min et 5 minutes calmes (retour à pied du 1er déc.). Le pouls est redescendu à 105–115, puis remonté à
+  135–164 pendant 25 min : le verrou a tout couvert, sans flux IMU donc sans séries comptées.
+  **Correction :** le verrou tombe dès qu'un nouvel effort commence, c'est-à-dire un pouls revenu sous 45 % de la
+  réserve puis remonté à 60 % ou plus sur 4 des 6 dernières minutes. Les seuils sont dans `HOLD_DIP_HRR` et
+  `HOLD_EFFORT_HRR`. Après un run, le retour à pied ne remonte jamais aussi haut (1er déc. ≤ 118 bpm, 3 déc. ≤ 127).
+- **Rattrapage a posteriori qui sautait la fenêtre.** Une fenêtre contenant déjà une séance était ignorée en entier.
+  **Correction (backfill v3) :** elle est rejouée autour des séances connues. La partie qui suit une séance démarre
+  verrouillée, comme en direct. Une séance rejouée qui déborde sur une séance connue (échauffement avant un départ
+  manuel) est retirée.
+  Sur la base du téléphone : renforcement 10:35–11:04 reconnu (musculation, 98 %), sauna 11:04–11:15, aucun doublon
+  des runs des 3 et 4 déc.
+- **Sauna trop court pour la règle.** Ce sauna durait 10 min, avec le capteur externe au plus à 38,5 °C, soit 4 minutes
+  chaudes pour un minimum de 5.
+  **Correction :** 4 minutes suffisent quand l'entrée est vue, c'est-à-dire au moins +8 °C en 8 min dont 3 minutes à
+  ≥ 1 °C/min. Porté normalement, le bracelet ne chauffe jamais aussi vite.
+  L'entrée remonte aussi le haut plus lent de la rampe, et s'arrête quand le capteur s'écarte de plus de 4 °C de la
+  peau (retour du froid, 3 déc.). Sur tout l'historique, seul le sauna du 5 déc. s'ajoute.
+
+### Course sur tapis
+
+- **Détection.** Une course de 8 min ou plus à ≥ 140 pas/min, avec un GPS qui avance à moins de 0,8 m/s ou sans
+  aucun point, est une course sur tapis (`summary.indoor = "tapis"`). Le 5 déc. : 150 pas/min et 213 m de dérive GPS
+  en 20 min.
+- **Ce qui change pour une course sur tapis.**
+  - La dérive GPS est retirée : distance, allure, tracé, tours et courbe d'allure.
+  - Le pouls « en mouvement » est celui de toute la séance.
+- **Chiffres de la machine.** Dans la fiche séance, on peut prendre une photo de l'écran du tapis (photothèque ou
+  appareil photo).
+  - Le texte est lu sur le téléphone (Vision) ; la photo n'est pas gardée.
+  - Les valeurs lues (temps, distance, allure ou vitesse, calories, pente) sont toujours montrées pour vérification
+    avant d'être enregistrées. Deux valeurs sur trois suffisent : la troisième est calculée.
+  - Elles sont enregistrées dans l'annotation `machine`, puis la séance est ré-analysée.
+  - Distance et allure de la machine remplacent alors le GPS. Efficacité et VDOT sont calculés avec la vitesse
+    moyenne et le pouls moyen ; sans pente, la vitesse compte 3 % de moins, car il n'y a pas d'air à pousser.
+  - Une course faite dehors peut aussi recevoir ces chiffres (« Sur tapis ? »).
+- **En direct.** Après 3 min, si le GPS a couvert moins de 150 m sur les 3 dernières minutes et que le pouls est
+  ≥ 110, le guidage passe en mode tapis :
+  - les cibles sont données en vitesse de tapis (« Tapis 12,8–13,3 km/h ») ;
+  - la voix dit « tapis à 12,9 » au lieu de l'allure ;
+  - la mesure affichée est le pouls, et « GPS indisponible » n'est plus signalé.

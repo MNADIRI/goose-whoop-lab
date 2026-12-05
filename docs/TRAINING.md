@@ -308,3 +308,35 @@ counter) but not validated against a foot pod, so it informs no decision.
 | Execution of the blocks | plan + series | key-session credit, cardiac cost, level from work blocks, next day |
 | HRR at 1 min (runs ending ≥ 130 bpm) | strap after the stop | recovery score; « Dernière séance » heart channel (z ≤ −1.5 vs previous runs), positive when z ≥ +1 |
 | Decoupling (Pa:HR) | GPS + HR | volume growth (long run ≤ 5 % for +15 %) |
+
+## 14. Bilan de la semaine (`weekly.rs`, `weekly-2`)
+
+Le résumé du samedi au vendredi (carte Indicateurs, notification du vendredi à 19 h) ajoute un bilan. Chaque phrase
+s'appuie sur un chiffre de la semaine ; ce qui n'a pas été mesuré n'est pas dit.
+
+- **Sport**
+  - Sorties, kilomètres et temps de course, comparés à la semaine précédente, plus les autres séances.
+  - Part du plan suivie et séances clés faites.
+  - Séances courues trop vite, d'après les exécutions du plan : le footing le plus éloigné de sa cible est cité en
+    premier.
+  - Part du temps en zone haute.
+  - Évolution du VDOT et temps estimé sur 20 km.
+  - Jours de charge d'affilée.
+- **Récupération**
+  - Score moyen et nombre de jours verts, jaunes et rouges.
+  - VFC et pouls de repos comparés aux normales personnelles.
+  - Conclusion : si VFC basse et pouls haut vont ensemble, la charge n'est pas absorbée ; si un seul des deux
+    signaux est là, la charge passe mais sans marge.
+- **Sommeil**
+  - Durée moyenne et dette par rapport à 8 h, nuits sous 6 h.
+  - Efficacité.
+  - Régularité de l'heure de lever.
+- **Semaine prochaine** (`training.next_week`)
+  - Minutes de course prévues et variation, séances clés, minutes d'intensité, phase.
+  - Pourquoi : plan suivi et charge sûre (on progresse), plan peu suivi (le volume ne monte pas), fatigue (contrôlée
+    chaque matin), allures trop rapides (plafond de pouls).
+  - Séances déplacées et gardes de la semaine.
+- **Conseils** : 4 au plus, par priorité. Sommeil d'abord si la dette atteint 5 h ou plus, puis fatigue, allures
+  faciles, jour off, régularité, photo du tapis manquante, placement du renforcement.
+
+La notification ajoute une ligne « → Semaine prochaine : … ».

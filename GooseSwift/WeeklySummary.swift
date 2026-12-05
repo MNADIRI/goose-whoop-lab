@@ -102,7 +102,51 @@ struct FormeWeeklyCard: View {
         }
       }
       .padding(.top, 12)
+      let rv = store.summary["review"] as? [String: Any] ?? [:]
+      let blocks: [(String, String, [String])] = [
+        ("Sport", "figure.run", rv["sport"] as? [String] ?? []),
+        ("Récupération", "heart.text.square", rv["recovery"] as? [String] ?? []),
+        ("Sommeil", "moon.zzz", rv["sleep"] as? [String] ?? []),
+      ].filter { !$0.2.isEmpty }
+      if !blocks.isEmpty {
+        SectionTitle(title: "Bilan de la semaine", subtitle: "D'après tes séances et tes données de nuit")
+        FrostCard(radius: 36, padding: 20, spacing: 16) {
+          ForEach(blocks, id: \.0) { b in block(b.0, b.1, b.2) }
+        }
+        .padding(.top, 12)
+      }
+      let next = (rv["next_week"] as? [String: Any])?["lines"] as? [String] ?? []
+      let advice = rv["advice"] as? [String] ?? []
+      if !next.isEmpty || !advice.isEmpty {
+        SectionTitle(title: "Semaine prochaine", subtitle: "Comment le plan s'adapte, et quoi faire")
+        FrostCard(radius: 36, padding: 20, spacing: 16) {
+          if !next.isEmpty { block("Le plan", "calendar", next) }
+          if !advice.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+              Label("Conseils", systemImage: "lightbulb").font(Forme.sans(14, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+              ForEach(Array(advice.enumerated()), id: \.offset) { i, a in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                  Text("\(i + 1)").font(Forme.sans(12, .bold, relativeTo: .caption)).monospacedDigit().foregroundStyle(Forme.muted)
+                  Text(a).font(Forme.sans(14, .regular, relativeTo: .subheadline)).foregroundStyle(Forme.ink2).fixedSize(horizontal: false, vertical: true)
+                }
+              }
+            }
+          }
+        }
+        .padding(.top, 12)
+      }
     }
+  }
+
+  private func block(_ title: String, _ icon: String, _ lines: [String]) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label(title, systemImage: icon).font(Forme.sans(14, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+      ForEach(Array(lines.enumerated()), id: \.offset) { _, l in
+        Text(l).font(Forme.sans(14, .regular, relativeTo: .subheadline)).foregroundStyle(Forme.ink2).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
   }
 
   private func stat(_ label: String, _ value: String, _ unit: String, _ delta: String?) -> some View {

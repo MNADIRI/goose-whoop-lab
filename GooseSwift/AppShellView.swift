@@ -95,24 +95,28 @@ struct AppShellView: View {
       // back from the background: the live sheet reopens with the views if the session is still
       // running; a session that ended meanwhile is in the Sport list instead
       if router.liveSessionOpen, !["active", "ending"].contains(model.sport.state) { router.liveSessionOpen = false }
-      healthStore.refreshPacketInputsIfNeeded()
-      model.labResults.refresh()
+      // the packet-derived inputs (15-40 s, 5 Dec) only feed the technical screens, which refresh
+      // them when they open: no longer at every launch
+      model.labResults.refreshIfOlder(than: 120)
       TrainingHistoryImport.run { model.labResults.refresh(force: true) }
       TrainingDutiesImport.run { model.labResults.refresh(force: true) }
     }
     .onReceive(model.ble.$lastHistoricalSyncCompletedAt.compactMap { $0 }) { _ in
-      healthStore.refreshPacketInputsAfterCapture()
       if UIApplication.shared.applicationState != .background {
         model.labResults.refresh(force: true)
-      } else if model.ble.historicalPacketCount >= GooseBLEClient.catchUpThresholdPackets {
-        // hours of history arrived while the app was in the background: analyse them before it is opened
-        WhoopLabResultsStore.scheduleBackgroundAnalysis()
+      } else {
+        // the analysis follows the strap all day and night (widget and screens ready at opening)
+        model.labResults.refreshInBackgroundIfDue()
+        if model.ble.historicalPacketCount >= GooseBLEClient.catchUpThresholdPackets {
+          // hours of history at once: also as a processing task, which has no CPU limit
+          WhoopLabResultsStore.scheduleBackgroundAnalysis()
+        }
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-      healthStore.refreshPacketInputsIfNeeded()
       healthStore.refreshHeartRateTimeline()
-      model.labResults.refresh(force: true)
+      // usually analysed minutes ago in the background; the sync on opening triggers the next one
+      model.labResults.refreshIfOlder(than: 120)
     }
   }
 

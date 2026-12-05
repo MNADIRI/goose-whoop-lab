@@ -36,7 +36,7 @@ struct HomeDashboardView: View {
     .scrollClipDisabled()
     .refreshable { labResults.refresh(force: true) }
     .onAppear {
-      labResults.refresh()
+      labResults.refreshIfOlder(than: 120)
       model.recordUIAction("page.opened", detail: "Home")
     }
     .gooseScreenBackground()

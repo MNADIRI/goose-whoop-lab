@@ -140,7 +140,10 @@ pub fn ingest(conn: &Connection) -> GooseResult<IngestStats> {
         cursor
     };
     let mut stats = IngestStats { cursor, ..Default::default() };
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE: the write lock is taken (and waited for, busy_timeout) before the read. A deferred
+    // transaction that reads then writes fails at once with "database is locked" when another
+    // connection committed in between (5 Dec: analysis failed at every app opening during the sync)
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     {
         let mut st = tx.prepare(
             "SELECT rowid, frame_id, payload_hex, header_crc_valid, payload_crc_valid FROM decoded_frames

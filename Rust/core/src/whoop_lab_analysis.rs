@@ -96,7 +96,8 @@ fn f32_at(payload: &[u8], offset: usize) -> Option<f32> {
 pub fn sync_biometric_table(conn: &Connection) -> GooseResult<usize> {
     ensure_tables(conn)?;
     // Read the cursor, rows and high watermark in one snapshot; no concurrent insert can be skipped.
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE: write lock first (see whoop5_store::ingest), so a concurrent sync makes it wait, not fail
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let cursor: i64 = conn
         .query_row("SELECT value FROM whoop_lab_state WHERE key = 'decoded_rowid'", [], |r| r.get::<_, String>(0))
         .optional()?

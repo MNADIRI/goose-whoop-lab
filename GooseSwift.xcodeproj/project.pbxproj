@@ -97,6 +97,7 @@
 		A51C0000000000000000AA03 /* FormeTrainingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA04 /* FormeTrainingView.swift */; };
 		A51C0000000000000000AA05 /* FormeRunViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA06 /* FormeRunViews.swift */; };
 		A51C0000000000000000AA07 /* SportGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA08 /* SportGuide.swift */; };
+		A51C0000000000000000AA0E /* TreadmillConsole.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA0F /* TreadmillConsole.swift */; };
 		A51C0000000000000000AA09 /* SportGuideAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA0A /* SportGuideAttributes.swift */; };
 		A51C0000000000000000AA0B /* SportGuideAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA0A /* SportGuideAttributes.swift */; };
 		A51C0000000000000000AA0C /* SportGuideLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A51C0000000000000000AA0D /* SportGuideLiveActivity.swift */; };
@@ -263,6 +264,7 @@
 		A51C0000000000000000AA04 /* FormeTrainingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeTrainingView.swift; sourceTree = "<group>"; };
 		A51C0000000000000000AA06 /* FormeRunViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeRunViews.swift; sourceTree = "<group>"; };
 		A51C0000000000000000AA08 /* SportGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportGuide.swift; sourceTree = "<group>"; };
+		A51C0000000000000000AA0F /* TreadmillConsole.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TreadmillConsole.swift; sourceTree = "<group>"; };
 		A51C0000000000000000AA0A /* SportGuideAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportGuideAttributes.swift; sourceTree = "<group>"; };
 		A51C0000000000000000AA0D /* SportGuideLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportGuideLiveActivity.swift; sourceTree = "<group>"; };
 		D20000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GooseBLEClient+SyncRecovery.swift"; sourceTree = "<group>"; };
@@ -544,6 +546,7 @@
 				A51C0000000000000000AA04 /* FormeTrainingView.swift */,
 				A51C0000000000000000AA06 /* FormeRunViews.swift */,
 				A51C0000000000000000AA08 /* SportGuide.swift */,
+				A51C0000000000000000AA0F /* TreadmillConsole.swift */,
 				A51C0000000000000000AA0A /* SportGuideAttributes.swift */,
 				D20000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift */,
 				D20000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift */,
@@ -872,6 +875,7 @@
 				A51C0000000000000000AA03 /* FormeTrainingView.swift in Sources */,
 				A51C0000000000000000AA05 /* FormeRunViews.swift in Sources */,
 				A51C0000000000000000AA07 /* SportGuide.swift in Sources */,
+				A51C0000000000000000AA0E /* TreadmillConsole.swift in Sources */,
 				A51C0000000000000000AA09 /* SportGuideAttributes.swift in Sources */,
 				D10000000000005EC0FE0000 /* GooseBLEClient+SyncRecovery.swift in Sources */,
 				D10000000000000000000047 /* GooseBLEClient+HistoricalCommands.swift in Sources */,

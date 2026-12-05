@@ -255,7 +255,7 @@ Sauna rule (`sport::heat`): minutes with aux 1 ≥ 38 °C, aux 1 ≥ skin + 1 °
 5 such minutes (gaps ≤ 2 min), median heart rate over them ≥ awake rest + 20 bpm, and no charge /
 battery-pack event within 10 min. Bounds: back from the first hot minute while aux 1 rises ≥ 1 °C/min
 (entry), forward to the last minute before it falls ≥ 1 °C/min (exit). Checked on every recovered
-R18 minute (9–15 Nov): the sauna is found, the charging spell is rejected by its heart rate alone. A
+R18 minute (9–15 Nov): the sauna is found, the charging spell is rejected by its heart rate alone. Since 5 Dec, 4 hot minutes are enough after a steep entry (outer sensor +8 °C in 8 min with 3 minutes at ≥ 1 °C/min): a 10-minute sauna peaking at 38.5 °C had only 4 (docs/SPORT.md). A
 hot bath or a steam room gives the same picture and is reported as a sauna.
 
 ## 5. On-strap history (sync)

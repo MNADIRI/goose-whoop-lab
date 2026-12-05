@@ -88,6 +88,10 @@ struct SportSession: Identifiable, Hashable {
   let skinAbove38Min: Int?
   let hrStart: Double?
   let skinSeries: [(Date, Double)]
+  /// run on a treadmill (no GPS displacement, or the machine's figures given)
+  let indoor: Bool
+  /// treadmill console figures given by the athlete (summary.machine)
+  let machine: J?
 
   init(_ d: [String: Any]) {
     id = d["id"] as? String ?? ""
@@ -129,13 +133,15 @@ struct SportSession: Identifiable, Hashable {
     outerMaxC = heat["outer_max_c"] as? Double
     skinAbove38Min = heat["skin_above_38_min"] as? Int
     hrStart = s["hr_start"] as? Double
+    indoor = (s["indoor"] as? String) != nil
+    machine = (s["machine"] as? [String: Any]).map { J($0) }
     skinSeries = (s["temp_series"] as? [[Any]] ?? []).compactMap { p in
       guard p.count >= 2, let t = (p[0] as? Int).map(Double.init) ?? (p[0] as? Double), let v = p[1] as? Double else { return nil }
       return (Date(timeIntervalSince1970: t), v)
     }
   }
 
-  static func == (a: SportSession, b: SportSession) -> Bool { a.id == b.id && a.labelStatus == b.labelStatus && a.label == b.label && a.rpe == b.rpe && a.segments == b.segments }
+  static func == (a: SportSession, b: SportSession) -> Bool { a.id == b.id && a.labelStatus == b.labelStatus && a.label == b.label && a.rpe == b.rpe && a.segments == b.segments && a.indoor == b.indoor && a.gpsDistanceM == b.gpsDistanceM }
   func hash(into h: inout Hasher) { h.combine(id) }
 
   var type: String { label ?? predicted ?? "autre" }

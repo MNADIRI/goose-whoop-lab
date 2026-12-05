@@ -20,6 +20,18 @@ const HOT_SKIN_C: f64 = 35.5;
 /// entry / exit: the outer sensor moves faster than this (degC per minute)
 const RAMP_C_PER_MIN: f64 = 1.0;
 const MIN_HOT_MIN: usize = 5;
+/// a short or mild sauna (5 Dec: 10 min, outer sensor peaking at 38.5 degC, 4 hot minutes) is kept
+/// when the strap was seen heating from outside on the way in: the outer sensor climbing at least
+/// ENTRY_RISE_C over the ENTRY_WINDOW_MIN minutes before the first hot one, with ENTRY_STEEP_MIN
+/// minutes at >= RAMP_C_PER_MIN. Worn normally it never moves that fast (exercise: +1.5 degC in 6 min)
+const MIN_HOT_MIN_WITH_ENTRY: usize = 4;
+const ENTRY_WINDOW_MIN: usize = 8;
+const ENTRY_RISE_C: f64 = 8.0;
+const ENTRY_STEEP_MIN: usize = 3;
+/// the top of the way in, where the outer sensor nears the room's heat, rises slower than the ramp
+const ENTRY_SLOPE_C_PER_MIN: f64 = 0.5;
+/// worn normally the outer sensor is 2-5 degC below the skin
+const WORN_GAP_C: f64 = 4.0;
 const MAX_GAP_MIN: i64 = 2;
 /// median heart rate over the hot minutes, above the awake resting heart rate
 const HR_RISE_BPM: f64 = 20.0;
@@ -93,12 +105,24 @@ pub fn detect(mins: &[TempMinute], rest_hr: f64, charging: &[i64]) -> Vec<Sauna>
     let mut out = Vec::new();
     for (a, b) in blocks {
         let hot: Vec<&&TempMinute> = mins[a..=b].iter().filter(|m| m.hot()).collect();
-        if hot.len() < MIN_HOT_MIN {
+        // the way in: steep minutes and total rise of the outer sensor before the first hot minute
+        let w0 = a.saturating_sub(ENTRY_WINDOW_MIN);
+        let steep = (w0 + 1..=a).filter(|i| slope(*i).is_some_and(|d| d >= RAMP_C_PER_MIN)).count();
+        let low = mins[w0..a].iter().filter_map(|m| m.aux1).fold(f64::NAN, f64::min);
+        let entry = steep >= ENTRY_STEEP_MIN && mins[a].aux1.is_some_and(|v| v - low >= ENTRY_RISE_C);
+        if hot.len() < MIN_HOT_MIN && !(entry && hot.len() >= MIN_HOT_MIN_WITH_ENTRY) {
             continue;
         }
-        // entry: back to the minute before the steep rise; exit: the minute before the steep fall
+        // entry: back over the slower top of the rise, then to the minute before the steep rise;
+        // exit: the minute before the steep fall
         let mut s = a;
-        while s > 0 && slope(s).is_some_and(|d| d >= RAMP_C_PER_MIN) {
+        while s > 0 && slope(s).is_some_and(|d| (ENTRY_SLOPE_C_PER_MIN..RAMP_C_PER_MIN).contains(&d)) {
+            s -= 1;
+        }
+        // ... while the strap is still near its worn gradient: coming in from the cold (3 Dec, outer
+        // sensor at 16 degC after a winter run) it warms at >= 1 degC/min well before the sauna
+        let worn = |m: &TempMinute| matches!((m.aux1, m.skin), (Some(a), Some(k)) if a >= k - WORN_GAP_C);
+        while s > 0 && slope(s).is_some_and(|d| d >= RAMP_C_PER_MIN) && worn(mins[s]) {
             s -= 1;
         }
         let mut e = b;
@@ -142,7 +166,7 @@ pub fn detect(mins: &[TempMinute], rest_hr: f64, charging: &[i64]) -> Vec<Sauna>
                 "profile": {"rest_hr": round(rest_hr, 0)},
                 "hr_series": inside.iter().filter_map(|m| m.hr.map(|h| json!([m.t, round(h, 0)]))).collect::<Vec<_>>(),
                 "temp_series": inside.iter().map(|m| json!([m.t, m.skin.map(|v| round(v, 2)), m.aux1.map(|v| round(v, 1))])).collect::<Vec<_>>(),
-                "method": "R18 outer sensor >= 37.5 degC and >= skin (>= 35.5 degC) for >= 5 min, heart rate >= rest + 20 bpm, no charging",
+                "method": "R18 outer sensor >= 37.5 degC and >= skin (>= 35.5 degC) for >= 5 min (4 after a steep entry), heart rate >= rest + 20 bpm, no charging",
             }),
         });
     }
@@ -277,6 +301,28 @@ mod tests {
     }
 
     #[test]
+    fn detects_the_short_5_dec_sauna_by_its_entry() {
+        // 5 Dec 11:03-11:18 (skin, aux 1, aux 2, HR): 4 hot minutes only, after a +12 degC entry
+        let rows: [(f64, f64, f64, f64); 16] = [
+            (30.38, 24.72, 27.35, 125.0), (30.67, 25.64, 27.87, 125.0), (32.26, 28.39, 29.51, 106.0), (33.83, 31.01, 31.61, 106.0),
+            (35.04, 33.03, 33.41, 107.0), (35.97, 34.63, 34.71, 112.0), (36.94, 36.01, 35.93, 116.0), (37.29, 37.02, 36.76, 111.0),
+            (37.55, 37.63, 37.2, 118.0), (37.79, 38.03, 37.43, 113.0), (38.05, 38.33, 37.81, 117.0), (38.26, 38.5, 38.03, 125.0),
+            (37.9, 37.44, 37.71, 134.0), (37.12, 35.74, 36.42, 130.0), (36.62, 34.56, 35.45, 127.0), (36.3, 33.99, 34.94, 129.0),
+        ];
+        let t0 = 1_796_464_980;
+        let mins: Vec<TempMinute> = rows.iter().enumerate().map(|(i, r)| m(t0 + 60 * i as i64, r.0, r.1, r.2, r.3)).collect();
+        let s = detect(&mins, 52.0, &[]);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].summary["heat"]["hot_minutes"], 4);
+        // entry at 11:04 (the rise starts at 11:05), exit after 11:14
+        assert_eq!((s[0].start - t0) / 60, 1, "{:?}", s[0].summary);
+        assert_eq!((s[0].end - t0) / 60, 12);
+        // the same 4 minutes without the way in (strap put on hot): not a session
+        let flat: Vec<TempMinute> = mins.iter().enumerate().map(|(i, x)| { let mut x = *x; if i < 8 { x.aux1 = Some(37.0) } x }).collect();
+        assert!(detect(&flat, 52.0, &[]).is_empty());
+    }
+
+    #[test]
     fn charging_and_resting_heart_rate_are_not_a_sauna() {
         let t0 = 1_794_591_420;
         // heart rate at rest: rejected even without the charging events
@@ -343,5 +389,19 @@ mod tests {
         println!("{} minutes, {} charge events, saunas {} (without charge events {})", mins.len(), charging.len(), found.len(), without_events.len());
         assert_eq!(found.len(), 1);
         assert_eq!(without_events.len(), 1, "the charging spell is rejected by its heart rate alone");
+    }
+
+    /// the phone's database (GOOSE_DB, a copy): every sauna the detector finds over its history
+    #[test]
+    #[ignore]
+    fn real_db_scan() {
+        let Ok(path) = std::env::var("GOOSE_DB") else { return };
+        let c = Connection::open(path).unwrap();
+        let (a, b): (i64, i64) = c.query_row("SELECT MIN(ts), MAX(ts) FROM whoop5_r18", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let mins = load_minutes(&c, a, b + 1).unwrap();
+        let charging = charge_events(&c, a, b + 1).unwrap();
+        for s in detect(&mins, 52.0, &charging) {
+            println!("sauna {} {} min {}", s.start, s.summary["duration_min"], s.summary["heat"]);
+        }
     }
 }

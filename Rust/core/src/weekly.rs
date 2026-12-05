@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-pub const ALGORITHM_VERSION: &str = "weekly-1";
+pub const ALGORITHM_VERSION: &str = "weekly-2";
+/// sleep need used across the app (training readiness, smart wake)
+const SLEEP_NEED_MIN: f64 = 480.0;
 const DAY: i64 = 86_400;
 /// a day counts for calories and steps only when the strap was worn most of it (today: so far)
 pub(crate) const MIN_COVERAGE_H: f64 = 12.0;
@@ -100,10 +102,15 @@ fn r(v: Option<f64>, d: i32) -> Value {
 
 #[derive(Debug, Clone)]
 struct Session {
+    id: String,
     kind: String,
     start: i64,
     minutes: f64,
     reps: Option<f64>,
+    /// runs: distance (GPS, estimate, or the treadmill's figures)
+    km: Option<f64>,
+    /// a treadmill run without the machine's figures
+    indoor_unknown: bool,
 }
 
 fn sessions(conn: &Connection, from: i64, to: i64) -> GooseResult<Vec<Session>> {
@@ -112,19 +119,22 @@ fn sessions(conn: &Connection, from: i64, to: i64) -> GooseResult<Vec<Session>> 
         return Ok(Vec::new());
     }
     let mut st = conn.prepare(
-        "SELECT COALESCE(label_type, predicted_type, 'séance'), start_ts, COALESCE(end_ts, start_ts), summary_json FROM sport_sessions
+        "SELECT COALESCE(label_type, predicted_type, 'séance'), start_ts, COALESCE(end_ts, start_ts), summary_json, id FROM sport_sessions
          WHERE start_ts >= ?1 AND start_ts < ?2 AND status != 'discarded' AND status != 'active' AND label_status != 'rejected' ORDER BY start_ts",
     )?;
-    let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?)))?;
+    let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?)))?;
     let mut out = Vec::new();
     for row in rows {
-        let (kind, s, e, summary) = row?;
+        let (kind, s, e, summary, id) = row?;
         if kind == "aucune" {
             continue;
         }
         let summary: Value = summary.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or(Value::Null);
         let minutes = summary["duration_min"].as_f64().unwrap_or((e - s) as f64 / 60.0);
-        out.push(Session { kind, start: s, minutes, reps: summary["reps"].as_f64() });
+        let m = &summary["metrics"]["gps"];
+        let km = m["distance_est_m"].as_f64().or(m["distance_m"].as_f64()).or(summary["gps"]["distance_m"].as_f64()).map(|v| v / 1000.0);
+        let indoor_unknown = summary["indoor"].is_string() && summary["machine"].is_null();
+        out.push(Session { id, kind, start: s, minutes, reps: summary["reps"].as_f64(), km: if indoor_unknown { None } else { km }, indoor_unknown });
     }
     Ok(out)
 }
@@ -278,7 +288,11 @@ pub fn summary(args: &SummaryArgs) -> GooseResult<Value> {
     let cur = week(&days, &cur_s, start, end, today);
     let prev = week(&days, &prev_s, start - 7, start, today);
     let lbl = label(start, end);
-    let (title, body) = text(&cur, &prev, &lbl);
+    let (title, mut body) = text(&cur, &prev, &lbl);
+    let rv = review(&Ctx { cur: &cur, prev: &prev, days: &days, start, end, today, sess: &cur_s, prev_sess: &prev_s, analysis: &args.analysis });
+    if let Some(n) = rv["next_week"]["headline"].as_str() {
+        body.push_str(&format!("\n→ {n}"));
+    }
     // Friday 19:00 local: when the notification is due
     let notify_at = (end - 1) * DAY - off + 19 * 3600;
     Ok(json!({
@@ -286,9 +300,248 @@ pub fn summary(args: &SummaryArgs) -> GooseResult<Value> {
         "week": {"start": date_key(start), "end": date_key(end - 1), "label": lbl, "complete": complete, "start_ts": start * DAY - off, "end_ts": end * DAY - off},
         "current": cur,
         "previous": prev,
-        "sessions": cur_s.iter().map(|s| json!({"type": s.kind, "start_ts": s.start, "minutes": s.minutes.round()})).collect::<Vec<_>>(),
+        "sessions": cur_s.iter().map(|s| json!({"type": s.kind, "start_ts": s.start, "minutes": s.minutes.round(), "km": r(s.km, 2)})).collect::<Vec<_>>(),
+        "review": rv,
         "notification": {"title": title, "body": body, "at": notify_at, "id": format!("weekly-{}", date_key(end - 1))},
     }))
+}
+
+// ------------------------------------------------------------------ conclusions
+
+struct Ctx<'a> {
+    cur: &'a Value,
+    prev: &'a Value,
+    days: &'a BTreeMap<String, &'a Value>,
+    start: i64,
+    end: i64,
+    today: i64,
+    sess: &'a [Session],
+    prev_sess: &'a [Session],
+    /// the whole daily analysis: `training` is the plan (training_plan.rs) computed with it
+    analysis: &'a Value,
+}
+
+/// 4.27 -> "4,3" (French decimal comma)
+fn fr(v: f64, d: usize) -> String {
+    format!("{v:.d$}").replace('.', ",")
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n > 1 { many } else { one })
+}
+
+/// Conclusions of the week from the athlete's own data: training (sessions, plan followed, how the
+/// runs were executed, level), recovery (score, HRV and resting heart rate against the personal
+/// baselines) and sleep (duration against the 8 h need, debt, regularity); then how the plan
+/// changes next week and why, and at most four pieces of advice, most important first. Every
+/// sentence is backed by a figure of the week; nothing is said about what was not measured.
+fn review(c: &Ctx) -> Value {
+    let t = &c.analysis["training"];
+    let mut sport: Vec<String> = Vec::new();
+    let mut recovery: Vec<String> = Vec::new();
+    let mut sleep: Vec<String> = Vec::new();
+    let mut advice: Vec<(u8, String)> = Vec::new();
+
+    // ---- training
+    let runs: Vec<&Session> = c.sess.iter().filter(|s| s.kind == "course").collect();
+    let prev_runs = c.prev_sess.iter().filter(|s| s.kind == "course").count();
+    let count = |k: &str| c.sess.iter().filter(|s| s.kind == k).count();
+    let km: f64 = runs.iter().filter_map(|s| s.km).sum();
+    let run_min: f64 = runs.iter().map(|s| s.minutes).sum();
+    let prev_km: f64 = c.prev_sess.iter().filter(|s| s.kind == "course").filter_map(|s| s.km).sum();
+    if runs.is_empty() {
+        sport.push("Aucune course enregistrée cette semaine.".into());
+    } else {
+        let d = if prev_runs > 0 && prev_km > 0.5 { format!(" ({:+.0} % vs la semaine d'avant)", 100.0 * (km - prev_km) / prev_km) } else { String::new() };
+        sport.push(format!("{} · {} km · {} de course{d}.", plural(runs.len(), "sortie", "sorties"), fr(km, 1), dur(run_min)));
+    }
+    let others: Vec<String> = [("musculation", "renforcement", "renforcements"), ("tennis", "tennis", "tennis"), ("sauna", "sauna", "saunas")]
+        .iter().filter(|(k, _, _)| count(k) > 0).map(|(k, one, many)| plural(count(k), one, many)).collect();
+    if !others.is_empty() {
+        sport.push(format!("En plus : {}.", others.join(", ")));
+    }
+    let ws = &t["week"]["summary"];
+    if let (Some(done), Some(planned)) = (ws["done_run_min"].as_f64(), ws["planned_run_min"].as_f64()) {
+        if planned > 0.0 {
+            let keys = match (ws["key_done"].as_i64(), ws["key_planned"].as_i64()) { (Some(a), Some(b)) if b > 0 => format!(", {a}/{b} séances clés"), _ => String::new() };
+            sport.push(format!("Plan de la semaine suivi à {:.0} % ({:.0} / {:.0} min de course{keys}).", 100.0 * done / planned, done, planned));
+        }
+    }
+    // how the runs were executed against their prescription
+    let ex = &t["executions"];
+    let mine: Vec<&Value> = c.sess.iter().filter_map(|s| ex.get(&s.id)).collect();
+    let fast: Vec<&&Value> = mine.iter().filter(|e| e["verdict"] == "too_fast").collect();
+    let easy_fast: Vec<&&Value> = fast.iter().filter(|e| e["key"] != true).copied().collect();
+    if !mine.is_empty() {
+        if fast.is_empty() {
+            sport.push(format!("Allures respectées sur les {} séances du plan.", mine.len()));
+        } else {
+            // the easy runs first: an easy run gone fast is what costs recovery
+            let pool: &Vec<&&Value> = if easy_fast.is_empty() { &fast } else { &easy_fast };
+            let worst = pool.iter().max_by(|a, b| a["fast_pct"].as_f64().partial_cmp(&b["fast_pct"].as_f64()).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+            let hr = match (worst["work_hr"].as_f64(), worst["hr_band"][1].as_f64()) { (Some(h), Some(hi)) => format!(", pouls {h:.0} pour un plafond de {hi:.0}"), _ => String::new() };
+            sport.push(format!("{} sur {} courue{} trop vite ({} : {:.0} % du temps au-dessus de la cible{hr}).",
+                plural(fast.len(), "séance", "séances"), mine.len(), if fast.len() > 1 { "s" } else { "" }, worst["session"].as_str().unwrap_or("séance").to_lowercase(), worst["fast_pct"].as_f64().unwrap_or(0.0)));
+        }
+    }
+    if let Some(high) = ws["intensity"]["high_pct"].as_f64() {
+        if high > 25.0 && run_min >= 40.0 {
+            sport.push(format!("{high:.0} % du temps de course en zone haute : beaucoup pour une phase de {}.", t["week"]["phase_name"].as_str().unwrap_or("préparation").to_lowercase()));
+            advice.push((2, "Courir lentement les jours faciles : c'est là que se construit l'endurance du 20 km. Fie-toi au plafond de pouls, pas à l'allure.".into()));
+        }
+    }
+    if !easy_fast.is_empty() && !advice.iter().any(|a| a.0 == 2) {
+        let cap = easy_fast.iter().filter_map(|e| e["hr_band"][1].as_f64()).fold(f64::NAN, f64::min);
+        advice.push((2, if cap.is_finite() { format!("Footings sous {cap:.0} bpm, même si l'allure paraît lente : un footing trop rapide fatigue sans faire progresser plus.") } else { "Footings vraiment faciles : un footing trop rapide fatigue sans faire progresser plus.".into() }));
+    }
+    // level over the week (the plan's VDOT trace)
+    let wk = |date: &str| -> bool { (date_key(c.start).as_str()..=date_key(c.end - 1).as_str()).contains(&date) };
+    let trace: Vec<&Value> = t["fitness"]["trace"].as_array().into_iter().flatten().filter(|p| p["date"].as_str().is_some_and(wk)).collect();
+    let before = t["fitness"]["trace"].as_array().into_iter().flatten().filter(|p| p["date"].as_str().is_some_and(|d| d < date_key(c.start).as_str())).next_back();
+    if let Some(v1) = trace.last().and_then(|p| p["vdot"].as_f64()) {
+        let v0 = before.and_then(|p| p["vdot"].as_f64()).or(trace.first().and_then(|p| p["vdot"].as_f64())).unwrap_or(v1);
+        let pred = t["predictions"].as_array().into_iter().flatten().find(|p| p["name"] == "20 km").and_then(|p| p["time_s"].as_f64());
+        let p = pred.map(|s| format!(", 20 km estimé en {}", hms(s))).unwrap_or_default();
+        let trend = if v1 - v0 >= 0.5 { "en hausse" } else if v0 - v1 >= 0.5 { "en baisse" } else { "stable" };
+        sport.push(format!("Niveau {trend} : VDOT {} → {}{p}.", fr(v0, 1), fr(v1, 1)));
+    }
+    let load = &t["load"];
+    if let Some(days) = load["consecutive_load_days"].as_i64().filter(|d| *d >= 10) {
+        sport.push(format!("{days} jours d'affilée avec de la charge, sans vrai jour off."));
+        advice.push((3, "Un vrai jour off par semaine (marche seulement) : c'est pendant le repos que l'organisme s'adapte.".into()));
+    }
+    if runs.iter().any(|s| s.indoor_unknown) {
+        advice.push((5, "Course sur tapis sans les chiffres de la machine : ajoute la photo de l'écran pour qu'elle compte dans ton niveau.".into()));
+    }
+
+    // ---- recovery
+    let days_in = |f: &dyn Fn(&Value) -> Option<f64>| -> Vec<f64> {
+        (c.start..c.end.min(c.today + 1)).filter_map(|d| c.days.get(&date_key(d)).and_then(|v| f(v))).collect()
+    };
+    let bands: Vec<String> = (c.start..c.end.min(c.today + 1)).filter_map(|d| c.days.get(&date_key(d)).and_then(|v| v["indices"]["recovery"]["band"].as_str().map(String::from))).collect();
+    if let Some(rm) = c.cur["recovery"]["mean"].as_f64() {
+        let d = c.prev["recovery"]["mean"].as_f64().map(|p| format!(" ({:+.0} vs la semaine d'avant)", rm - p)).unwrap_or_default();
+        let n = |b: &str| bands.iter().filter(|x| x.as_str() == b).count();
+        let split = if bands.is_empty() { String::new() } else { format!(" : {} vert{}, {} jaune{}, {} rouge{}", n("green"), if n("green") > 1 { "s" } else { "" }, n("yellow"), if n("yellow") > 1 { "s" } else { "" }, n("red"), if n("red") > 1 { "s" } else { "" }) };
+        recovery.push(format!("Récupération moyenne {rm:.0}/100{d}{split}."));
+    }
+    // personal baselines of the last night of the week
+    let last_night = (c.start..c.end.min(c.today + 1)).rev().filter_map(|d| c.days.get(&date_key(d))).find(|v| v["night"]["available"] == true);
+    let base = |k: &str| last_night.and_then(|v| v["night"]["baselines"][k]["baseline"].as_f64());
+    let hrv = c.cur["hrv"]["mean_ms"].as_f64();
+    let rhr = c.cur["resting_hr"]["mean_bpm"].as_f64();
+    let mut strained = 0;
+    if let (Some(h), Some(b)) = (hrv, base("hrv_rmssd")) {
+        let pct = 100.0 * (h - b) / b;
+        if pct <= -5.0 { strained += 1; }
+        recovery.push(format!("VFC nocturne {} ms, {} ta normale ({b:.0} ms).", fr(h, 0), if pct.abs() < 5.0 { "dans".to_string() } else if pct < 0.0 { format!("{:.0} % sous", -pct) } else { format!("{pct:.0} % au-dessus de") }));
+    }
+    if let (Some(h), Some(b)) = (rhr, base("resting_hr")) {
+        if h - b >= 2.0 { strained += 1; }
+        recovery.push(format!("Pouls de repos {} bpm (normale {}).", fr(h, 1), fr(b, 1)));
+    }
+    let conclusion = match strained {
+        2 => "VFC basse et pouls de repos haut ensemble : l'organisme n'a pas fini d'absorber la charge.",
+        1 => "Un signal de fatigue sur deux : charge encaissée, mais sans marge.",
+        _ if hrv.is_some() => "Les marqueurs nocturnes sont dans ta normale : la charge est bien absorbée.",
+        _ => "",
+    };
+    if !conclusion.is_empty() { recovery.push(conclusion.into()); }
+    if strained >= 1 {
+        advice.push((1, "Les matins où la VFC reste basse, le plan raccourcit la séance : suis-le, et garde l'intensité pour les jours au vert.".into()));
+    }
+
+    // ---- sleep
+    let asleep = days_in(&|v| (v["night"]["available"] == true && v["night"]["sleep_duration_status"] != "INCOMPLETE_LOWER_BOUND").then(|| v["night"]["asleep_min"].as_f64()).flatten());
+    if !asleep.is_empty() {
+        let mean = asleep.iter().sum::<f64>() / asleep.len() as f64;
+        let debt: f64 = asleep.iter().map(|m| (SLEEP_NEED_MIN - m).max(0.0)).sum::<f64>() / 60.0;
+        let short = asleep.iter().filter(|m| **m < 360.0).count();
+        let d = c.prev["sleep"]["mean_min"].as_f64().map(|p| format!(" ({:+.0} min vs la semaine d'avant)", mean - p)).unwrap_or_default();
+        sleep.push(format!("{} de sommeil en moyenne sur {}{d}.", dur(mean), plural(asleep.len(), "nuit", "nuits")));
+        if debt >= 1.0 {
+            sleep.push(format!("Dette de {} h sur la semaine par rapport à 8 h par nuit{}.", fr(debt, 0), if short > 0 { format!(", dont {} sous 6 h", plural(short, "nuit", "nuits")) } else { String::new() }));
+        }
+        if debt >= 5.0 {
+            advice.push((0, "Priorité au sommeil : 30 à 45 min plus tôt au lit, surtout la veille des séances clés et après les gardes. C'est le levier de récupération le plus fort.".into()));
+        }
+    }
+    let eff = days_in(&|v| (v["night"]["available"] == true).then(|| v["night"]["efficiency_pct"].as_f64()).flatten());
+    if !eff.is_empty() {
+        let e = eff.iter().sum::<f64>() / eff.len() as f64;
+        sleep.push(format!("Efficacité {e:.0} % : {}.", if e >= 90.0 { "sommeil continu, peu d'éveils" } else if e >= 85.0 { "correcte" } else { "beaucoup de temps éveillé au lit" }));
+    }
+    if let Some(sd) = c.analysis["sleep_regularity"]["wake_sd_min"].as_f64() {
+        if sd >= 45.0 {
+            sleep.push(format!("Heures de lever très variables (écart type {}), en partie liées aux gardes.", dur(sd)));
+            if !advice.iter().any(|a| a.0 == 0) {
+                advice.push((4, "Hors gardes, garde une heure de lever fixe (± 30 min), même le week-end : l'horloge interne règle la qualité du sommeil.".into()));
+            }
+        }
+    }
+
+    // ---- next week
+    let nw = &t["next_week"];
+    let mut next: Vec<String> = Vec::new();
+    let mut headline: Option<String> = None;
+    if nw.is_object() {
+        let planned = nw["dose"]["run_min"].as_f64().or(nw["summary"]["planned_run_min"].as_f64()).unwrap_or(0.0);
+        let this = t["week"]["dose"]["run_min"].as_f64().or(ws["planned_run_min"].as_f64()).unwrap_or(0.0);
+        let phase = nw["phase_name"].as_str().unwrap_or("");
+        let weeks_out = nw["weeks_out"].as_i64();
+        let change = if this > 0.0 { 100.0 * (planned - this) / this } else { 0.0 };
+        let keys = nw["summary"]["key_planned"].as_i64().unwrap_or(0);
+        let hard = nw["dose"]["hard_min"].as_f64();
+        let kind = if nw["recovery_week"] == true { "semaine allégée".to_string() } else if nw["test_week"] == true { "semaine de test".to_string() } else if change >= 3.0 { format!("{:+.0} % de course", change) } else if change <= -3.0 { format!("{:.0} % de course", change) } else { "volume maintenu".to_string() };
+        headline = Some(format!("Semaine prochaine : {} min de course, {} ({kind}).", planned.round(), plural(keys as usize, "séance clé", "séances clés")));
+        next.push(format!("{}{} : {:.0} min de course prévues ({kind}), {}{}.",
+            if phase.is_empty() { "Semaine prochaine".to_string() } else { format!("Phase {phase}") },
+            weeks_out.map(|w| format!(", {w} semaines avant le 20 km")).unwrap_or_default(),
+            planned, plural(keys as usize, "séance clé", "séances clés"),
+            hard.map(|h| format!(" dont {h:.0} min d'intensité")).unwrap_or_default()));
+        // why: what this week's data changed
+        let compliance = ws["compliance_pct"].as_f64();
+        let mut why: Vec<String> = Vec::new();
+        if nw["recovery_week"] == true {
+            why.push(nw["deload_reason"].as_str().or(t["week"]["deload_reason"].as_str()).map(String::from).unwrap_or_else(|| "semaine de récupération du cycle : l'organisme assimile les semaines de charge".into()));
+        } else if change >= 3.0 {
+            if let Some(cp) = compliance.filter(|v| *v >= 85.0) { why.push(format!("plan suivi à {cp:.0} %")); }
+            if let Some(a) = load["acwr"].as_f64().filter(|a| (0.8..=1.3).contains(a)) { why.push(format!("charge dans la zone sûre (rapport aigu/chronique {})", fr(a, 2))); }
+        } else if let Some(cp) = compliance.filter(|v| *v < 85.0) {
+            why.push(format!("plan suivi à {cp:.0} % : le volume n'augmente pas avant d'être tenu"));
+        }
+        if strained >= 1 { why.push("les signaux de fatigue de la semaine restent surveillés chaque matin".into()); }
+        if !easy_fast.is_empty() || !fast.is_empty() { why.push("les allures restent plafonnées par le pouls tant que les footings partent trop vite".into()); }
+        if !why.is_empty() {
+            let mut w = why.join(" ; ");
+            if let Some(f) = w.get(0..1) { w = f.to_uppercase() + &w[1..]; }
+            next.push(format!("{w}."));
+        }
+        let moved: Vec<String> = nw["duty_notes"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+        next.extend(moved);
+        let duties: Vec<String> = nw["days"].as_array().into_iter().flatten().filter_map(|d| {
+            let k = d["duty"]["kind"].as_str()?;
+            matches!(k, "night" | "weekend_day" | "astreinte").then(|| format!("{} {}", d["label"].as_str().unwrap_or(""), d["duty"]["label"].as_str().unwrap_or("garde").to_lowercase()))
+        }).collect();
+        if !duties.is_empty() {
+            next.push(format!("Gardes : {}. Les séances sont placées autour, et le lendemain d'une nuit de garde la séance s'adapte au sommeil que tu auras eu.", duties.join(", ")));
+        }
+        if count("musculation") > 0 && keys > 0 {
+            advice.push((6, "Renforcement des jambes au moins 24 h avant une séance clé, jamais la veille.".into()));
+        }
+    }
+    advice.sort_by_key(|a| a.0);
+    let advice: Vec<String> = advice.into_iter().map(|a| a.1).take(4).collect();
+    json!({
+        "sport": sport, "recovery": recovery, "sleep": sleep,
+        "next_week": {"headline": headline, "lines": next},
+        "advice": advice,
+    })
+}
+
+fn hms(s: f64) -> String {
+    let t = s.round() as i64;
+    format!("{}:{:02}:{:02}", t / 3600, t % 3600 / 60, t % 60)
 }
 
 #[cfg(test)]
@@ -369,5 +622,50 @@ mod tests {
         assert!(body.starts_with("3 séances (+2) · 1 h 56 · 2 muscu, 1 sauna"), "{body}");
         assert!(body.contains("10\u{202f}100 kcal dont 2\u{202f}900 actives"), "{body}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// the phone's analysis (GOOSE_FORME_JSON) and database copy (GOOSE_DB): the review as the app shows it
+    #[test]
+    #[ignore]
+    fn real_review() {
+        let (Ok(j), Ok(db)) = (std::env::var("GOOSE_FORME_JSON"), std::env::var("GOOSE_DB")) else { return };
+        let analysis: Value = serde_json::from_str(&std::fs::read_to_string(j).unwrap()).unwrap();
+        let now = std::env::var("GOOSE_NOW").ok().and_then(|v| v.parse().ok());
+        let v = summary(&SummaryArgs { database_path: db, analysis, utc_offset_seconds: 3600, now_unix: now, weeks_back: 0 }).unwrap();
+        println!("{}\n{}", v["notification"]["title"], v["notification"]["body"].as_str().unwrap());
+        println!("{}", serde_json::to_string_pretty(&v["review"]).unwrap());
+    }
+
+    #[test]
+    fn review_speaks_from_the_week() {
+        let mk = |date: &str, asleep: f64, hrv: f64, rhr: f64, band: &str| json!({"date": date,
+            "day": {"coverage_h": 20.0, "energy": {"total_kcal": 3000.0, "active_kcal": 900.0}, "steps": 10000.0},
+            "night": {"available": true, "asleep_min": asleep, "efficiency_pct": 91.0, "hrv_night": {"rmssd_ms": hrv}, "resting_hr_bpm": rhr,
+                      "baselines": {"hrv_rmssd": {"baseline": 50.0}, "resting_hr": {"baseline": 44.6}}},
+            "indices": {"recovery": {"score": 50.0, "band": band}}});
+        let days: Vec<Value> = (0..7).map(|i| mk(&format!("2026-11-{:02}", 28 + i).replace("2026-11-31", "2026-12-01").replace("2026-11-32", "2026-12-02").replace("2026-11-33", "2026-12-03").replace("2026-11-34", "2026-12-04"), 390.0, 44.0, 47.0, "yellow")).collect();
+        let analysis = json!({"days": days, "sleep_regularity": {"wake_sd_min": 81.0}, "training": {
+            "week": {"summary": {"done_run_min": 98.0, "planned_run_min": 104.0, "key_done": 2, "key_planned": 2, "compliance_pct": 94.0, "intensity": {"high_pct": 43.0}}, "phase_name": "Fondation", "dose": {"run_min": 104.0}},
+            "executions": {"sp-1": {"verdict": "too_fast", "key": false, "session": "Footing", "fast_pct": 88.0, "work_hr": 170.0, "hr_band": [133.0, 148.0]}},
+            "load": {"acwr": 1.05, "consecutive_load_days": 25},
+            "next_week": {"phase_name": "Fondation", "weeks_out": 24, "dose": {"run_min": 127.0, "hard_min": 8.0}, "summary": {"key_planned": 2}, "days": [{"label": "Dim.", "duty": {"kind": "weekend_day", "label": "Garde de jour de week-end"}}]}}});
+        let mins: Vec<Value> = vec![];
+        let _ = mins;
+        let dmap: BTreeMap<String, &Value> = analysis["days"].as_array().unwrap().iter().map(|d| (d["date"].as_str().unwrap().to_string(), d)).collect();
+        let (start, end, _) = week_bounds(1_796_481_700, 3600, 0);
+        let sess = vec![Session { id: "sp-1".into(), kind: "course".into(), start: 0, minutes: 24.0, reps: None, km: Some(4.95), indoor_unknown: false },
+                        Session { id: "sp-2".into(), kind: "course".into(), start: 0, minutes: 20.0, reps: None, km: None, indoor_unknown: true }];
+        let cur = week(&dmap, &sess, start, end, end);
+        let prev = week(&dmap, &[], start - 7, start, end);
+        let rv = review(&Ctx { cur: &cur, prev: &prev, days: &dmap, start, end, today: end, sess: &sess, prev_sess: &[], analysis: &analysis });
+        let all = rv.to_string();
+        assert!(all.contains("1 séance sur 1 courue trop vite"), "{all}");
+        assert!(all.contains("Plan de la semaine suivi à 94 %"), "{all}");
+        assert!(all.contains("12 % sous ta normale"), "{all}");
+        assert!(all.contains("+22 % de course"), "{all}");
+        assert!(all.contains("Dim. garde de jour de week-end"), "{all}");
+        let advice = rv["advice"].as_array().unwrap();
+        assert!(advice.len() <= 4 && advice[0].as_str().unwrap().starts_with("Priorité au sommeil"), "{advice:?}");
+        assert!(advice.iter().any(|a| a.as_str().unwrap().contains("148 bpm") || a.as_str().unwrap().contains("Courir lentement")), "{advice:?}");
     }
 }

@@ -123,7 +123,7 @@ struct FormeSessionView: View {
     let st = strain(s)
     return AuraCard(family: .effort, radius: 44, padding: 24, height: 300) {
       HStack {
-        Text(kind == .course ? "Course à pied" : kind.title).font(Forme.sans(20, .regular, relativeTo: .title3)).tracking(-0.2)
+        Text(kind == .course ? (s.indoor ? "Course sur tapis" : "Course à pied") : kind.title).font(Forme.sans(20, .regular, relativeTo: .title3)).tracking(-0.2)
         Spacer()
         VeilPill(text: statusWord(s), ink: Forme.Family.effort.pillInk)
       }
@@ -212,6 +212,10 @@ struct FormeSessionView: View {
   }
 
   @ViewBuilder private func runSections(_ s: SportSession, _ m: J) -> some View {
+    if s.indoor {
+      SectionTitle(title: "Course sur tapis", subtitle: "Distance et allure de la machine")
+      TreadmillCard(session: s, sport: sport).padding(.top, 12)
+    }
     if m["route"].arr.count >= 4 {
       SectionTitle(title: "Parcours", subtitle: "Couleur selon l'allure")
       RunRouteCard(route: m["route"].arr).padding(.top, 12)
@@ -235,8 +239,12 @@ struct FormeSessionView: View {
       BestEffortsRow(best: m["best"].dict).padding(.top, 12)
     }
     if m["gps"]["available"].b == true || m["cadence"]["mean_spm"].exists {
-      SectionTitle(title: "Chiffres", subtitle: "GPS du téléphone et capteurs du bracelet")
+      SectionTitle(title: "Chiffres", subtitle: s.indoor ? "Capteurs du bracelet" : "GPS du téléphone et capteurs du bracelet")
       RunNumbersCard(m: m).padding(.top, 12)
+    }
+    if !s.indoor, s.status == "ended" {
+      SectionTitle(title: "Sur tapis ?", subtitle: "Les chiffres de la machine remplacent le GPS")
+      TreadmillCard(session: s, sport: sport).padding(.top, 12)
     }
   }
 

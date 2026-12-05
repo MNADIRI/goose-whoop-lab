@@ -89,6 +89,11 @@ enum GuideFormat {
     if t < 600 { return "\(t / 60) min \(String(format: "%02d", t % 60))" }
     return "\(Int((Double(t) / 60).rounded())) min"
   }
+  /// treadmill speed of a pace: 281 s/km -> "12,8"
+  static func speed(_ pace: Double) -> String {
+    String(format: "%.1f", 3600 / pace).replacingOccurrences(of: ".", with: ",")
+  }
+  static func speedRange(_ lo: Double, _ hi: Double) -> String { "\(speed(hi))–\(speed(lo)) km/h" }
   static func km(_ m: Double) -> String {
     m >= 1000 ? String(format: "%.2f km", m / 1000).replacingOccurrences(of: ".", with: ",") : "\(Int(m.rounded())) m"
   }
@@ -121,6 +126,10 @@ final class SportGuideRunner: ObservableObject {
   private var paceStatus: String?
   private var hrStatus: String?
   private var paceSamples: [(Date, Double)] = []
+  /// running without moving: a treadmill. Targets are then given as belt speeds (km/h), the heart
+  /// rate is the live measure and the GPS is not reported missing.
+  @Published private(set) var indoor = false
+  private var indoorChecked = Date.distantPast
 
   private init() {}
 
@@ -173,6 +182,8 @@ final class SportGuideRunner: ObservableObject {
     paceStatus = nil
     hrStatus = nil
     paceSamples = []
+    indoor = false
+    indoorChecked = .distantPast
     lastPublished = nil
     SportLiveActivity.shared.start(sessionID: id, sport: kind, title: title, state: makeState(Date()))
     timer?.invalidate()
@@ -236,6 +247,7 @@ final class SportGuideRunner: ObservableObject {
     guard sessionID != nil else { return }
     let now = Date()
     samplePace(now)
+    updateIndoor(now)
     if let p = projection {
       let pos = p.position(at: now)
       if pos != position {
@@ -271,7 +283,7 @@ final class SportGuideRunner: ObservableObject {
       if ph.short {
         SportVoiceCoach.shared.beep()
       } else if !ph.say.isEmpty {
-        SportVoiceCoach.shared.say(ph.say, replacing: true)
+        SportVoiceCoach.shared.say(spoken(ph), replacing: true)
       }
     case .finished:
       guard !spoken.contains("finished") else { return }
@@ -282,6 +294,35 @@ final class SportGuideRunner: ObservableObject {
     case .before:
       break
     }
+  }
+
+  /// On a treadmill the pace said is the belt's speed: "à 4'40 au kilomètre" -> "tapis à 12,9".
+  private func spoken(_ ph: GuidePhase) -> String {
+    guard indoor, let lo = ph.paceLo, let hi = ph.paceHi,
+          let r = ph.say.range(of: #"à [^,.]* au kilomètre"#, options: .regularExpression) else { return ph.say }
+    return ph.say.replacingCharacters(in: r, with: "tapis à \(GuideFormat.speed((lo + hi) / 2))")
+  }
+
+  /// A run that does not move: after 3 min, less than 150 m covered by the GPS in the last 3 min (or no
+  /// fix at all) while the heart works. Re-checked every 15 s, so a long red light outdoors only
+  /// changes the display until the run moves on.
+  private func updateIndoor(_ now: Date) {
+    guard kind == .course, let start = sessionStart, now.timeIntervalSince(start) >= 180,
+          now.timeIntervalSince(indoorChecked) >= 15 else { return }
+    indoorChecked = now
+    let recent = (tracker?.locations ?? []).filter { now.timeIntervalSince($0.timestamp) <= 180 && $0.horizontalAccuracy >= 0 && $0.horizontalAccuracy <= 65 }
+    var path = 0.0
+    for (a, b) in zip(recent, recent.dropFirst()) { path += b.distance(from: a) }
+    let still = recent.count < 5 || path < 150
+    let working = (freshHR ?? 0) >= 110
+    let was = indoor
+    if still, working { indoor = true } else if !still { indoor = false }
+    guard indoor != was else { return }
+    if indoor, !spoken.contains("indoor") {
+      spoken.insert("indoor")
+      SportVoiceCoach.shared.say("Course sur tapis : je te donne les vitesses en kilomètres heure.")
+    }
+    publish(now, force: true)
   }
 
   // MARK: measures
@@ -346,7 +387,15 @@ final class SportGuideRunner: ObservableObject {
         st.target = ph.cue
         st.next = i + 1 < p.phases.count ? p.phases[i + 1].nextText : "Fin du plan"
         let since = now.timeIntervalSince(p.phaseStart(i))
-        if running, ph.paceLo != nil, !ph.short, ph.kind != "recovery" {
+        if running, indoor, let lo = ph.paceLo, let hi = ph.paceHi, !ph.short {
+          st.target = "Tapis \(GuideFormat.speedRange(lo, hi))"
+          if let hr {
+            st.metricLabel = "Pouls"
+            st.metricValue = "\(hr)"
+            st.metricUnit = "bpm"
+            st.metricStatus = hrVerdict(ph, since: since, hr: hr)
+          }
+        } else if running, ph.paceLo != nil, !ph.short, ph.kind != "recovery" {
           st.metricLabel = "Allure"
           if gpsFresh, let pace = tracker?.currentPaceSecondsPerKilometer {
             st.metricValue = GuideFormat.pace(pace)
@@ -375,7 +424,7 @@ final class SportGuideRunner: ObservableObject {
     }
     if st.metricLabel == nil {
       // free session (or between phases): the most useful live measure of the sport
-      if running, gpsFresh, let pace = tracker?.currentPaceSecondsPerKilometer {
+      if running, !indoor, gpsFresh, let pace = tracker?.currentPaceSecondsPerKilometer {
         st.metricLabel = "Allure"
         st.metricValue = GuideFormat.pace(pace)
         st.metricUnit = "/km"
@@ -392,9 +441,10 @@ final class SportGuideRunner: ObservableObject {
         st.metricValue = "\(strokes)"
       }
     }
-    if running, distance >= 50 { secondary.insert(GuideFormat.km(distance), at: 0) }
+    if running, !indoor, distance >= 50 { secondary.insert(GuideFormat.km(distance), at: 0) }
+    if running, indoor { secondary.insert("Tapis", at: 0) }
     st.secondary = secondary.isEmpty ? nil : Array(secondary.prefix(2))
-    if running, tracker?.isActive == true, !gpsFresh {
+    if running, !indoor, tracker?.isActive == true, !gpsFresh {
       st.sensor = "GPS indisponible"
     } else if ble?.connectionState != "ready" {
       st.sensor = "Bracelet déconnecté"

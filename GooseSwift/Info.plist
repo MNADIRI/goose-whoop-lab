@@ -39,6 +39,8 @@
 	<string>mn health uses Bluetooth to connect to your owned WHOOP strap and read a local hello response.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>mn health uses Bluetooth to connect to your owned WHOOP strap and read a local hello response.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>mn health uses the camera to read a treadmill's console (time, distance, pace) after an indoor run. The photo is read on the phone and not kept.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>mn health reads Apple Health body mass only to prefill your local profile weight.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

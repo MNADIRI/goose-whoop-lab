@@ -143,3 +143,30 @@ Les écrans sont pourtant restés sur le 29 jusqu'à l'ouverture de l'app : l'an
 - **Limites.** Il faut le Mac allumé, l'iPhone joignable et Xcode connecté à l'identifiant Apple (il s'est déconnecté
   deux fois). Seul le programme développeur payant (profils d'un an, ou TestFlight avec builds de 90 jours) supprime la
   contrainte.
+
+## Analyse continue et ouverture lente (5 déc.)
+
+**Constat (journal du 4→5 déc.)**
+- La synchro avec le bracelet a tourné toute la nuit, toutes les 10 min, en 8 à 14 s chacune.
+- L'analyse, elle, n'a pas tourné entre 21:00 et l'ouverture de 09:49. Nuit, écrans et widget sont donc restés sur
+  la veille.
+- À l'ouverture :
+  - l'analyse a d'abord échoué sur « database is locked » ;
+  - elle a ensuite été relancée 5 à 6 fois en 2 min (3 à 11 s chacune) ;
+  - le rafraîchissement des entrées techniques a tourné en parallèle : 15 à 40 s, dont
+    `recovery_sensor_daily_rollup` 13 à 17 s.
+
+**Corrections**
+- **Analyse en arrière-plan après chaque synchro.**
+  - Fréquence : toutes les 15 min de 04:00 à 12:00 (la nuit est prête au réveil), toutes les 45 min le reste du temps.
+  - Jamais sous 10 % de batterie hors charge.
+  - L'app reste éveillée 8 s de plus pour que le widget soit reconstruit à partir de la nouvelle analyse.
+  - `refreshInBackgroundIfDue` ; le gros rattrapage garde aussi sa tâche de fond.
+- **Verrous de la base.** L'ingestion des trames, la copie R18 et la note RPE prennent le verrou d'écriture d'emblée
+  (`BEGIN IMMEDIATE`). Une transaction lancée en lecture puis passée en écriture échouait aussitôt quand la synchro
+  venait d'écrire : désormais elle attend (5 s au plus).
+- **Ouverture.**
+  - L'analyse n'est relancée que si la dernière date de plus de 2 min.
+  - Les demandes qui arrivent pendant une analyse sont regroupées en une seule relance.
+  - Les entrées techniques (paquets) ne tournent plus à chaque ouverture : seuls les écrans techniques les
+    utilisent, et ils les rafraîchissent eux-mêmes.

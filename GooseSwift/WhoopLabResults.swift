@@ -224,6 +224,8 @@ final class WhoopLabResultsStore: ObservableObject {
   @Published private(set) var isRunning = false
   private var lastRunAt: Date?
   private var retryScheduled = false
+  /// a forced refresh asked while one was running (new history arrived meanwhile): one more run after it
+  private var rerun = false
   private var waiters: [() -> Void] = []
   /// diagnostic log (set by the app model): duration, days, failures
   var log: ((String) -> Void)?
@@ -269,7 +271,10 @@ final class WhoopLabResultsStore: ObservableObject {
     }
     #endif
     if let done { waiters.append(done) }
-    guard !isRunning else { return }
+    guard !isRunning else {
+      if force { rerun = true }
+      return
+    }
     if !force, let lastRunAt, Date().timeIntervalSince(lastRunAt) < 20 { return finish() }
     isRunning = true
     let args = Self.arguments()
@@ -310,9 +315,51 @@ final class WhoopLabResultsStore: ObservableObject {
   }
 
   private func finish() {
+    if rerun, !isRunning {
+      // one coalesced run for every request that arrived during the previous one
+      rerun = false
+      refresh(force: true)
+      return
+    }
     let w = waiters
     waiters.removeAll()
     w.forEach { $0() }
+  }
+
+  /// Automatic refresh (app back in front, a screen appearing): skipped while the shown analysis is
+  /// younger than `maxAge`. The analysis now follows the strap in the background, so at an opening it
+  /// is usually minutes old and the screens show it at once instead of recomputing (5 Dec: five
+  /// analyses of 3-11 s in the first two minutes after opening, competing with the sync).
+  func refreshIfOlder(than maxAge: TimeInterval) {
+    if let lastRunAt, Date().timeIntervalSince(lastRunAt) < maxAge { return }
+    refresh(force: true)
+  }
+
+  /// After a history sync while the app is in the background (every 10 min all night: Bluetooth keeps
+  /// the app running). Before 5 Dec the analysis waited for the next opening: the night, the widget
+  /// and the morning screens were stale until then and took a minute to catch up. Now it runs every
+  /// 15 min in the morning (04:00-12:00, so the night is ready when you wake up) and every 45 min
+  /// otherwise, not below 10 % battery on battery power.
+  func refreshInBackgroundIfDue() {
+    let now = Date()
+    let hour = Calendar.current.component(.hour, from: now)
+    let spacing: TimeInterval = (4..<12).contains(hour) ? 15 * 60 : 45 * 60
+    if let lastRunAt, now.timeIntervalSince(lastRunAt) < spacing { return }
+    UIDevice.current.isBatteryMonitoringEnabled = true
+    let level = UIDevice.current.batteryLevel
+    if UIDevice.current.batteryState == .unplugged, level >= 0, level < 0.10 { return }
+    // the widget snapshot is rebuilt from the new analysis a moment later: stay awake for it
+    var bg = UIBackgroundTaskIdentifier.invalid
+    bg = UIApplication.shared.beginBackgroundTask(withName: "whoop-lab.analysis.widget") {
+      UIApplication.shared.endBackgroundTask(bg)
+      bg = .invalid
+    }
+    log?("background analysis after sync")
+    refresh(force: true) {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+        if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) }
+      }
+    }
   }
 
   /// A failed analysis (interrupted, database busy during a catch-up) retries silently a minute later.

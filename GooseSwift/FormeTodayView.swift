@@ -40,7 +40,7 @@ struct FormeTodayView: View {
     }
     .formeScreen()
     .onAppear {
-      labResults.refresh()
+      labResults.refreshIfOlder(than: 120)
       model.smartWake.refreshPlan()
       model.recordUIAction("page.opened", detail: "Aujourd'hui")
     }
