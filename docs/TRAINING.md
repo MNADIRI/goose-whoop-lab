@@ -340,3 +340,10 @@ s'appuie sur un chiffre de la semaine ; ce qui n'a pas été mesuré n'est pas d
   faciles, jour off, régularité, photo du tapis manquante, placement du renforcement.
 
 La notification ajoute une ligne « → Semaine prochaine : … ».
+
+## 15. A session already run stays on its day (5 Dec 2026)
+
+On 5 Dec the treadmill run had been started from the plan as "Sortie longue (raccourcie)". Its photo gave the level a new measure (VDOT 45.2 → 44.9). That rebuilt the current week (new paces). The rebuild placed the sessions as if from today. Saturday was already run and so no longer free, so Sunday's long run (Sunday being a weekend duty) found no slot and was dropped. Saturday then showed the default "Footing facile", as if the session run were not the one planned.
+
+- **A day run from the plan shows the prescribed session** (`apply_prescriptions`). It shows the session stored with the run (`sport_prescriptions`), whatever the week later became. Strength on the same day stays.
+- **A mid-week rebuild keeps the days already lived.** It places the sessions around the rota as on the week's first day (`placed_from`, stored with the week), so the moves and notes stay the same. Only the days still to come get the new paces and volume.

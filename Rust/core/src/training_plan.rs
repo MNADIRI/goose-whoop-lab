@@ -2000,6 +2000,27 @@ fn apply_moves(week: &mut Value, mon: i64, moves: &[Value], actuals: &std::colle
     }
 }
 
+/// A day whose run was started from the plan shows the session that was actually prescribed and
+/// done, not what the day became later: the week is rebuilt when the level or the volume moves (a
+/// new run gives new paces), and the rebuild must not rewrite a session already run. Other sessions
+/// of the day (strength) stay.
+fn apply_prescriptions(week: &mut Value, mon: i64, actuals: &std::collections::BTreeMap<i64, Actual>) {
+    let Some(ds) = week["days"].as_array_mut() else { return };
+    for (d, day) in ds.iter_mut().enumerate() {
+        let Some(a) = actuals.get(&(mon + d as i64)) else { continue };
+        let mut done: Vec<Value> = Vec::new();
+        for r in &a.runs {
+            let p = &r["prescription"];
+            if p.is_object() && !done.iter().any(|x| x["title"] == p["title"]) { done.push(p.clone()) }
+        }
+        if done.is_empty() { continue }
+        let planned = day["sessions"].as_array().cloned().unwrap_or_default();
+        if planned.iter().filter(|x| x["run"] == true).map(|x| &x["title"]).eq(done.iter().map(|x| &x["title"])) { continue }
+        done.extend(planned.into_iter().filter(|x| x["run"] != true && x["kind"] != "rest"));
+        day["sessions"] = json!(done);
+    }
+}
+
 /// Day statuses, what was really done, and the week's summary.
 fn annotate_week(week: &mut Value, mon: i64, today: i64, start_dn: i64, actuals: &std::collections::BTreeMap<i64, Actual>, days: &[Value]) {
     let by_key = |k: &str| days.iter().find(|d| d["date"] == k);
@@ -2301,7 +2322,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let load_weeks = (0..w_idx.max(0)).filter(|w| w % 4 != 3).count() as i32;
         target_from(start_min * (if s.ambitious { 1.10_f64 } else { 1.07 }).powi(load_weeks), w_idx, w_out)
     };
-    let week_json = |mon: i64, w_out: i64, w_idx: i64, target_override: Option<f64>, recovery_override: Option<bool>| -> Value {
+    let week_json = |mon: i64, w_out: i64, w_idx: i64, target_override: Option<f64>, recovery_override: Option<bool>, ff: i64| -> Value {
         let (t, planned_recovery) = target_of(w_idx, w_out);
         let recovery = recovery_override.unwrap_or(planned_recovery);
         let target = target_override.unwrap_or(t);
@@ -2323,11 +2344,11 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let days = build_week(&sw, &ctx, &pw);
         let mut days_json: Vec<Value> = days.iter().enumerate().map(|(d, list)| json!({"date": key_of(mon + d as i64), "weekday": d + 1, "label": WD[d], "sessions": list})).collect();
         let dose = intensity_envelope(&mut days_json, &pw.easy, !matches!(ph_, "taper" | "race"));
-        let duty_notes = place_around_duties(&mut days_json, mon, &duties, first_free, &pw);
+        let duty_notes = place_around_duties(&mut days_json, mon, &duties, ff, &pw);
         json!({
             "start": key_of(mon), "phase": ctx.phase, "phase_name": phase_name(ctx.phase), "weeks_out": ctx.weeks_out, "index": w_idx,
             "recovery_week": recovery, "target_min": target, "rev": s.rev, "version": PLAN_VERSION, "vdot": train_vdot(w_idx as f64).map(|v| round(v, 1)),
-            "runs": sw.runs_per_week, "test_week": ctx.test_week, "duty_notes": duty_notes, "dose": dose,
+            "runs": sw.runs_per_week, "test_week": ctx.test_week, "duty_notes": duty_notes, "dose": dose, "placed_from": ff,
             "days": days_json,
         })
     };
@@ -2363,7 +2384,12 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
                 let (t, note) = volume_rule(t);
                 (if w["deload_reason"].is_string() || recovery == Some(true) { (t * 0.7).max(start_min * 0.6) } else { t }, note)
             } else { (w["target_min"].as_f64().unwrap_or(0.0), w["volume_note"].as_str().map(String::from)) };
-            let mut nw = week_json(week0, weeks_out, week_index, Some(target.round()), recovery);
+            // placed around the rota as on the week's first day (same moves, same notes), new paces and
+            // volume for the days to come; the days already lived keep what was announced
+            let mut nw = week_json(week0, weeks_out, week_index, Some(target.round()), recovery, w["placed_from"].as_i64().unwrap_or(week0));
+            for d in 0..7usize {
+                if week0 + (d as i64) < first_free && w["days"][d].is_object() { nw["days"][d] = w["days"][d].clone() }
+            }
             nw["deload_reason"] = w["deload_reason"].clone();
             nw["volume_note"] = json!(note);
             nw["basis_band"] = json!(band);
@@ -2412,7 +2438,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
                 target = (target.min(last_planned.unwrap_or(target)) * 0.7).max(start_min * 0.6);
                 note = None;
             }
-            let mut w = week_json(week0, weeks_out, week_index, Some(target.round()), deload_reason.is_some().then_some(true));
+            let mut w = week_json(week0, weeks_out, week_index, Some(target.round()), deload_reason.is_some().then_some(true), first_free);
             w["deload_reason"] = json!(deload_reason);
             w["volume_note"] = json!(note);
             w["basis_band"] = json!(band);
@@ -2424,12 +2450,14 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     };
     let mut moves = load_moves(i.conn)?;
     apply_moves(&mut week, week0, &moves, &actuals);
+    apply_prescriptions(&mut week, week0, &actuals);
     annotate_week(&mut week, week0, today, start_dn, &actuals, i.days);
     let mut prev = stored_week(i.conn, &key_of(week0 - 7))?.unwrap_or_else(|| json!({
         "start": key_of(week0 - 7), "phase_name": "Avant le plan", "index": week_index - 1, "recovery_week": false, "target_min": null,
         "days": (0..7).map(|d| json!({"date": key_of(week0 - 7 + d), "weekday": d + 1, "label": WD[d as usize], "sessions": []})).collect::<Vec<_>>(),
     }));
     apply_moves(&mut prev, week0 - 7, &moves, &actuals);
+    apply_prescriptions(&mut prev, week0 - 7, &actuals);
     annotate_week(&mut prev, week0 - 7, today, start_dn, &actuals, i.days);
     // how each recorded run followed its planned session
     let mut executions = serde_json::Map::new();
@@ -2443,7 +2471,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let yesterday_key = yesterday_exec.as_ref().map(|e| (e["in_pct"].as_f64().unwrap_or(100.0), e["verdict"] == "too_slow"));
     let yesterday_key_verdict = yesterday_exec.as_ref().and_then(|e| e["verdict"].as_str()).map(String::from);
     let yday_exec_cardio_hard = yesterday_exec.as_ref().is_some_and(|e| e["cardio"] == "hard");
-    let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None, None);
+    let mut next = week_json(week0 + 7, weeks_out - 1, week_index + 1, None, None, first_free);
     annotate_week(&mut next, week0 + 7, today, start_dn, &actuals, i.days);
 
     // ---- readiness inputs
@@ -2895,6 +2923,21 @@ mod tests {
             println!("  {} {}", d["date"], d["sessions"].as_array().unwrap().iter().map(|s| format!("{} [{}]", s["title"].as_str().unwrap(), s["minutes"])).collect::<Vec<_>>().join(" + "));
         }
         println!("{}", serde_json::to_string(&v["phases"]).unwrap());
+    }
+
+    #[test]
+    fn a_run_started_from_the_plan_keeps_its_session_on_the_day() {
+        // the week was rebuilt after the run (new level): Saturday's long run became an easy run
+        let long = json!({"title": "Sortie longue (raccourcie)", "kind": "long", "run": true, "key": true, "minutes": 20});
+        let mut week = json!({"days": [{"sessions": [{"title": "Footing facile", "kind": "easy", "run": true, "minutes": 20},
+                                                     {"title": "Renforcement général", "kind": "strength", "minutes": 45}]},
+                                       {"sessions": [{"title": "Repos", "kind": "rest"}]}]});
+        let mut actuals = std::collections::BTreeMap::new();
+        actuals.insert(10, Actual { run_min: 20.0, runs: vec![json!({"id": "a", "prescription": long}), json!({"id": "b", "prescription": null})], ..Default::default() });
+        apply_prescriptions(&mut week, 10, &actuals);
+        let titles: Vec<&str> = week["days"][0]["sessions"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Sortie longue (raccourcie)", "Renforcement général"]);
+        assert_eq!(week["days"][1]["sessions"][0]["title"], "Repos");
     }
 
     fn d_level(d: &Value) -> Option<String> {
