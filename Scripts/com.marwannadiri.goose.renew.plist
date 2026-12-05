@@ -1,21 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Copy to ~/Library/LaunchAgents/ with REPO_PATH replaced, then:
-     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marwannadiri.goose.renew.plist -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
 	<string>com.marwannadiri.goose.renew</string>
+	<key>LowPriorityIO</key>
+	<true/>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/zsh</string>
 		<string>REPO_PATH/Scripts/renew-ios-app.sh</string>
 	</array>
-	<key>StartInterval</key>
-	<integer>10800</integer>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>LowPriorityIO</key>
-	<true/>
+	<key>StartInterval</key>
+	<integer>60</integer>
 </dict>
 </plist>
