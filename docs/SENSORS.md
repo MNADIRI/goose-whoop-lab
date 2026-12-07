@@ -271,3 +271,12 @@ status 2960) appeared only while all live streams ran together.
 2. IMU: start-up sentinel handled at decode (done); accel/gyro scales now marked validated.
 3. Raw PPG: usable at rest (perfusion, waveform, two wavelengths, three photodiodes); in motion it
    needs IMU-based artefact removal; the strap's own R-R is the reference beat source.
+4. Step counter: the u16 counter wraps at 65 536; increments are taken modulo 65 536 and kept
+   below 300 per pair (`whoop5_records::step_increment`), so 65 530 → 4 counts 10 steps while a
+   reboot (40 000 → 3) is still rejected (analysis v18; before, a wrap lost that pair's steps).
+5. Wear and battery from the strap events (`wear.rs`, analysis v18): `day.wear` splits the day into
+   worn seconds, off-wrist periods (WRIST_OFF → WRIST_ON, closed by the next recorded second if the
+   ON is lost) and holes no event explains (sync pending, lost data); charging is reported apart
+   (the battery pack charges on the wrist). `strap_battery` gives %, pack voltage, the temperature
+   candidate of event 63 and the autonomy from the discharge slope since the last end of charge
+   (Profil › Appareil › Advanced). R18 byte 81 bits 0–1 stay unused: they are not a wear flag.

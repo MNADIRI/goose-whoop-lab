@@ -178,7 +178,7 @@ fn minutes(secs: &BTreeMap<i64, Sec>, imu_dyn: &BTreeMap<i64, f64>) -> Vec<Minut
         .map(|(m, v)| {
             let hr: Vec<f64> = v.iter().filter_map(|s| s.hr).collect();
             let dyn_: Vec<f64> = v.iter().filter_map(|s| s.dyn_g).collect();
-            let steps: i64 = v.windows(2).filter_map(|p| Some((p[1].steps? - p[0].steps?).rem_euclid(65536))).filter(|d| *d < 300).sum();
+            let steps: i64 = v.windows(2).filter_map(|p| crate::whoop5_records::step_increment(p[0].steps?, p[1].steps?)).sum();
             let cad: Vec<f64> = v.iter().filter(|s| matches!(s.activity.as_deref(), Some("walk") | Some("run"))).filter_map(|s| s.cadence_raw).map(|r| 60.0 * 196.6 / r).filter(|c| (40.0..260.0).contains(c)).collect();
             let gv: f64 = v.windows(2).filter_map(|p| Some(((p[1].grav?[0] - p[0].grav?[0]).powi(2) + (p[1].grav?[1] - p[0].grav?[1]).powi(2) + (p[1].grav?[2] - p[0].grav?[2]).powi(2)).sqrt())).sum();
             let n = v.len().max(1) as f64;

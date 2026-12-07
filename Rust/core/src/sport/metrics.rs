@@ -294,7 +294,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
         let x = ((h - ctx.rest) / reserve).clamp(0.0, 1.0);
         trimp += [0.5, 0.6, 0.7, 0.8, 0.9].iter().filter(|th| x >= **th).count() as f64 * dt / 60.0;
     }
-    let steps_total: i64 = strap.steps.windows(2).filter(|w| w[0].0 >= start && w[1].0 <= end).map(|w| w[1].1 - w[0].1).filter(|v| *v > 0 && *v < 300).sum();
+    let steps_total: i64 = strap.steps.windows(2).filter(|w| w[0].0 >= start && w[1].0 <= end).filter_map(|w| crate::whoop5_records::step_increment(w[0].1, w[1].1)).sum();
     let cad_vals: Vec<f64> = strap.cad.range(start..=end).map(|(_, v)| *v).filter(|v| if ctx.running { *v > 120.0 } else { *v > 40.0 }).collect();
     let cad_mean = mean(&cad_vals);
     let moving_speed = (moving_s > 60.0).then(|| moving_d / moving_s * 60.0); // m/min
@@ -308,7 +308,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     let coverage = if has_gps { (covered_s / dur).min(1.0) } else { 0.0 };
     let stride = match (moving_speed, cad_mean) { (Some(v), Some(c)) if c > 100.0 => Some(v / c), _ => None };
     let distance_est = if has_gps && coverage < 0.95 {
-        let covered_steps: i64 = strap.steps.windows(2).filter(|w| (w[0].0 as f64) >= t[0] && (w[1].0 as f64) <= *t.last().unwrap()).map(|w| w[1].1 - w[0].1).filter(|v| *v > 0 && *v < 300).sum();
+        let covered_steps: i64 = strap.steps.windows(2).filter(|w| (w[0].0 as f64) >= t[0] && (w[1].0 as f64) <= *t.last().unwrap()).filter_map(|w| crate::whoop5_records::step_increment(w[0].1, w[1].1)).sum();
         stride.map(|s| d.last().unwrap() + (steps_total - covered_steps).max(0) as f64 * s)
     } else { None };
     let mov_hr: Vec<f64> = if has_gps {

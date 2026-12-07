@@ -93,6 +93,19 @@ fn f32_at(p: &[u8], o: usize) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
+/// Largest plausible step-counter increment between two kept R18 records (the callers bound the
+/// time between them to <= 60 s; 300 steps is far above any running cadence over one second).
+pub const MAX_STEP_INCREMENT: i64 = 300;
+
+/// Steps between two readings of the cumulative u16 R18 step counter, or `None` when the pair is
+/// not a plausible increment. The counter wraps at 65 536: 65 530 -> 4 is 10 steps, which a plain
+/// difference (-65 526) used to drop. A reboot resets it to 0 from an arbitrary value (40 000 -> 3):
+/// modulo 65 536 that is 25 539, above the bound, so it is still rejected rather than counted.
+pub fn step_increment(prev: i64, next: i64) -> Option<i64> {
+    let d = (next - prev).rem_euclid(65_536);
+    (d > 0 && d < MAX_STEP_INCREMENT).then_some(d)
+}
+
 /// R-R words are 1/1024 s ticks; rounded to the nearest millisecond.
 pub fn rr_ticks_to_ms(ticks: u16) -> u32 {
     (u32::from(ticks) * 1000 + 512) / 1024
@@ -693,6 +706,16 @@ pub fn decode_payload(pl: &[u8]) -> Option<Record> {
 pub(crate) mod tests {
     use super::*;
     use crate::protocol::{build_v5_payload_frame, parse_frame, DeviceType};
+
+    #[test]
+    fn step_counter_wrap_is_counted_and_a_reboot_is_not() {
+        assert_eq!(step_increment(1000, 1003), Some(3));
+        assert_eq!(step_increment(65_530, 4), Some(10));
+        assert_eq!(step_increment(65_535, 0), Some(1));
+        assert_eq!(step_increment(40_000, 3), None);
+        assert_eq!(step_increment(1000, 1000), None);
+        assert_eq!(step_increment(1000, 1400), None);
+    }
 
     /// Builds a full frame from a payload template and returns the payload as parse_frame sees it.
     pub fn roundtrip(payload: &[u8]) -> Vec<u8> {

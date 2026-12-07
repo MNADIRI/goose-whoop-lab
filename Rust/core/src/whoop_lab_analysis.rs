@@ -22,11 +22,11 @@ use serde_json::{json, Value};
 use crate::baselines::{self, Baseline};
 use crate::hrv_qc::{self, Beat};
 use crate::health_indices::{self as hi, S1};
-use crate::{optical, training, whoop5_store};
+use crate::{optical, training, whoop5_records, whoop5_store};
 use crate::{protocol::parse_r18_history_fields, GooseError, GooseResult};
 
 pub const RESULTS_SCHEMA: &str = "whoop-lab.results.v2";
-const ALGORITHM_VERSION: &str = "17"; // 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
+const ALGORITHM_VERSION: &str = "18"; // 18: step counter wrap (65535 -> 0) counted, day.wear (off wrist / unrecorded from strap events); 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
 const DAY: i64 = 86_400;
 const EPOCH: i64 = 30;
 /// Awake rest windows: sedentary dynamic-acceleration cut-point and share of seconds below it.
@@ -1016,7 +1016,7 @@ fn cadence(s: &[Sample], extras: &std::collections::HashMap<i64, Extra>) -> Valu
         if secs.len() < 55 || w.len() < 40 {
             continue;
         }
-        let steps: i64 = secs.windows(2).map(|p| p[1].steps - p[0].steps).filter(|d| *d > 0 && *d < 300).sum();
+        let steps: i64 = secs.windows(2).filter_map(|p| whoop5_records::step_increment(p[0].steps, p[1].steps)).sum();
         let raws: Vec<f64> = w.iter().filter_map(|x| extras.get(&x.ts)).map(|e| f64::from(e.cadence_raw)).filter(|v| *v > 20.0).collect();
         if steps >= 40 {
             if let Some(r) = median(&raws) {
@@ -1046,9 +1046,8 @@ fn analyze_day(s: &[Sample], day_start: i64, now: i64, profile: &Profile, restin
     }
     let mut steps = 0i64;
     for w in s.windows(2) {
-        let d = w[1].steps - w[0].steps;
-        if d > 0 && d < 300 && w[1].ts - w[0].ts <= 60 {
-            steps += d;
+        if w[1].ts - w[0].ts <= 60 {
+            steps += whoop5_records::step_increment(w[0].steps, w[1].steps).unwrap_or(0);
         }
     }
     let age = profile.age.unwrap_or(30.0);
@@ -1095,7 +1094,7 @@ fn analyze_day(s: &[Sample], day_start: i64, now: i64, profile: &Profile, restin
         let (h0, h1) = (day_start + hour * 3600, day_start + (hour + 1) * 3600);
         let seg: Vec<&Sample> = s.iter().filter(|x| x.ts >= h0 && x.ts < h1).collect();
         if seg.len() > 60 {
-            let st: i64 = seg.windows(2).map(|w| w[1].steps - w[0].steps).filter(|d| *d > 0 && *d < 300).sum();
+            let st: i64 = seg.windows(2).filter_map(|w| whoop5_records::step_increment(w[0].steps, w[1].steps)).sum();
             hourly.insert(hour.to_string(), json!({
                 "hr": round(seg.iter().map(|x| x.hr).sum::<f64>() / seg.len() as f64, 1),
                 "steps": st,
@@ -1143,7 +1142,7 @@ fn training_block(s: &[Sample], rhr: f64, age: f64, profile: &Profile, extras: &
             sess["hr_recovery"] = training::hr_recovery(&triples, b);
             let part: Vec<&Sample> = s.iter().filter(|x| x.ts >= a && x.ts <= b).collect();
             let minutes = ((b - a) as f64 / 60.0).max(1.0);
-            let steps: i64 = part.windows(2).map(|p| p[1].steps - p[0].steps).filter(|d| *d > 0 && *d < 300).sum();
+            let steps: i64 = part.windows(2).filter_map(|p| whoop5_records::step_increment(p[0].steps, p[1].steps)).sum();
             let cad: Vec<f64> = part.iter().filter_map(|x| extras.get(&x.ts)).map(|e| f64::from(e.cadence_raw)).filter(|v| *v > 20.0).map(|r| 60.0 * 200.0 / r).collect();
             let dyns: Vec<f64> = part.iter().filter_map(|x| x.dyn_g).collect();
             let dm = mean(&dyns).unwrap_or(0.0);
@@ -1249,7 +1248,7 @@ fn provenance() -> Value {
         "night.respiration.ppg": p("R26 still bursts", "beat amplitude / baseline / interval modulations, 9-30 rpm, 2 of 3 agreeing", "breaths/min", "EXPERIMENTAL"),
         "day.respiration_rest": p("R26 still bursts after waking", "same as night.respiration.ppg", "breaths/min", "EXPERIMENTAL"),
         "night.optical": p("R26 compact optical windows", "burst reconstruction, 0.5-4 Hz band-pass, ACF pulse rate checked against R18 HR", "bpm / ADC code", "EXPERIMENTAL"),
-        "day.steps": p("R18 step counter", "sum of positive increments < 300/s", "steps", "DECODED_UNVALIDATED"),
+        "day.steps": p("R18 step counter", "sum of increments modulo 65536 (counter wrap), < 300 per pair, pairs <= 60 s apart", "steps", "DECODED_UNVALIDATED"),
         "day.edwards_trimp": p("R18 HR", "Edwards zones on %HRmax (Tanaka)", "a.u.", "EXPERIMENTAL"),
         "day.training": p("R18 HR + dynamic accel", "Karvonen %HRR, Edwards/Banister TRIMP, NOOP workout detector", "a.u.", "EXPERIMENTAL"),
         "day.stress": p("R18 HR, activity, dynamic accel", "HR elevation at rest vs 40 % HR reserve, 5-min buckets", "0-100", "EXPERIMENTAL"),
@@ -1260,6 +1259,8 @@ fn provenance() -> Value {
         "night.perfusion": p("R18 optical amplitude", "median over still sleep seconds, vs previous nights", "a.u.", "EXPERIMENTAL"),
         "night.environment_temp": p("R18 aux temperature 2", "night median, skin minus board gradient", "degC", "DECODED_UNVALIDATED"),
         "day.cadence": p("R18 step-period field", "60 x k / raw, k self-calibrated on the step counter", "steps/min", "EXPERIMENTAL"),
+        "day.wear": p("R18 recorded seconds + strap events WRIST_OFF/ON, charging", "off wrist = WRIST_OFF -> WRIST_ON (closed by the next recorded second if ON is lost); unrecorded = holes > 60 s no off-wrist period explains", "min", "EXPERIMENTAL"),
+        "strap_battery": p("strap events BATTERY_LEVEL / EXTENDED_BATTERY_INFORMATION / charging", "least-squares discharge slope since the last end of charge -> hours left", "% / mV / degC / h", "DECODED_UNVALIDATED"),
         "night.spo2": p("R18 byte 82 (on-strap SpO2)", "per-window median of the % values (70-100), status codes discarded", "%", "DECODED_UNVALIDATED"),
     })
 }
@@ -1349,6 +1350,9 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
             let day_samples = load_samples(&conn, d0, d1)?;
             let rhr = night["resting_hr_bpm"].as_f64();
             let mut day = analyze_day(&day_samples, d0, now, &options.profile, rhr, &extras, body.as_ref());
+            if let (true, Some(w)) = (day.is_object(), crate::wear::day_wear(&conn, d0, d1, now, &day_samples.iter().map(|x| x.ts).collect::<Vec<_>>())?) {
+                day["wear"] = w;
+            }
             if day.is_object() {
                 let after = night["wake_time"].as_i64().unwrap_or(d0);
                 day["rest_vitals"] = day_rest_vitals(&day_samples, after, &extras);
@@ -1456,6 +1460,7 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         "circadian": circadian,
         "layer_b_ingest": serde_json::to_value(&layer_b).unwrap_or(Value::Null),
         "optical_audit": crate::ppg::audit_db(&conn).unwrap_or(Value::Null),
+        "strap_battery": crate::wear::battery(&conn, now).unwrap_or(Value::Null),
         "provenance": provenance(),
         "device": {"records": total, "first": first, "last": last,
                    "coverage_pct": round(100.0 * total as f64 / ((last - first + 1) as f64).max(1.0), 1)},
