@@ -1,0 +1,38 @@
+# Compiles the iOS app (no signing) so a Swift error is caught here, before the Mac installs a
+# new commit (Scripts/renew-ios-app.sh builds new commits aside and keeps the installed app when
+# the build fails, but the error is only visible there).
+name: iOS build
+
+on:
+  pull_request:
+  push:
+    branches: [whoop-lab/personal-build]
+  workflow_dispatch:
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust target for iOS
+        run: rustup target add aarch64-apple-ios
+      - name: Xcode
+        run: xcodebuild -version
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild -project GooseSwift.xcodeproj -scheme GooseSwift \
+            -destination 'generic/platform=iOS' -configuration Debug \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build/xcodebuild.log | grep -E "error:|warning: .*StrapLab|BUILD (SUCCEEDED|FAILED)" || true
+          grep -q "BUILD SUCCEEDED" build/xcodebuild.log
+      - name: Errors
+        if: failure()
+        run: grep -E "error:" build/xcodebuild.log | head -100 || true
