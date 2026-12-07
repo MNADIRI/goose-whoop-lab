@@ -1305,7 +1305,7 @@ pub fn level_model(prior: Option<(i64, f64)>, obs: &[LevelObs], today: i64) -> (
         };
         let before = state.map(|s| s.1);
         state = Some((dn, v));
-        trace.push(json!({"date": key_of(dn), "vdot": round(v, 1), "obs": round(o.value, 1), "kind": o.kind, "note": o.note,
+        trace.push(json!({"date": key_of(dn), "vdot": round(v, 1), "obs": round(o.value, 1), "kind": o.kind, "note": o.note, "weight": round(o.weight, 2),
                           "delta": before.map(|b| round(v - b, 1))}));
     }
     (state.map(|(d, v)| detrain(v, today - d)), trace)

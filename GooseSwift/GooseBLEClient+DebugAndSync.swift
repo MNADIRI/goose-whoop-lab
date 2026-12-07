@@ -85,6 +85,9 @@ extension GooseBLEClient {
       responseBodyHex: Data(responseBody).hexString,
       source: pending.source
     )
+    if pending.source == StrapLabController.source {
+      Task { @MainActor in StrapLabController.shared.received(response) }
+    }
     debugCommandResponses.insert(response, at: 0)
     if debugCommandResponses.count > 50 {
       debugCommandResponses.removeLast(debugCommandResponses.count - 50)

@@ -266,6 +266,7 @@ extension GooseBLEClient: CBPeripheralDelegate {
     if fanOutNotifications {
       fanOutRawNotification(event)
     }
+    StrapLabTap.shared.observe(value)
 
     if handleStandardReadValue(value, characteristic: characteristic, capturedAt: capturedAt) {
       return

@@ -1445,10 +1445,13 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
     });
     let training = crate::training_plan::plan(&crate::training_plan::PlanInputs { conn: &conn, days: &days, now, off, age })
         .unwrap_or_else(|e| json!({"available": false, "error": e.to_string()}));
+    // one model of the athlete's state, in shadow mode next to the rules (Rust/core/src/state_model.rs)
+    let state_model = crate::state_model::analyze(&crate::state_model::observations(&days, &checkins, &training));
     Ok(json!({
         "schema": RESULTS_SCHEMA,
         "generated": now,
         "training": training,
+        "state_model": state_model,
         "first_day": days.first().map(|d| d["date"].clone()),
         "days": days,
         "load": load,
