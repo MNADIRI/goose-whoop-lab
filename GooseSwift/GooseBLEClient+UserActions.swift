@@ -279,7 +279,8 @@ extension GooseBLEClient {
   func startMovementHeartRateCapture() {
     record(source: "ui.debug", title: "movement_hr_capture.start.requested")
     writeSensorStreamCommands(
-      SensorStreamCommandKind.startMovementHeartRateCapture,
+      // + the lever the strap lab adopted for R-R in motion (none until the lab concludes)
+      SensorStreamCommandKind.startMovementHeartRateCapture + StrapLabController.adoptedCommands(on: true),
       requestedStatus: "Starting movement + HR capture"
     )
   }
@@ -287,7 +288,7 @@ extension GooseBLEClient {
   func stopMovementHeartRateCapture() {
     record(source: "ui.debug", title: "movement_hr_capture.stop.requested")
     writeSensorStreamCommands(
-      SensorStreamCommandKind.stopMovementHeartRateCapture,
+      StrapLabController.adoptedCommands(on: false) + SensorStreamCommandKind.stopMovementHeartRateCapture,
       requestedStatus: "Stopping movement + HR capture"
     )
   }

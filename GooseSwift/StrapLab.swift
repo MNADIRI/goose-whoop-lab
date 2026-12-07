@@ -22,6 +22,10 @@ import SwiftUI
 //    Never sent: firmware load (no image exists to load, and a wrong image is the one way to brick
 //    the strap), set/force_dp_type (no getter, so no way back to the original history format),
 //    force_trim / power cycle (delete stored data).
+//
+// 3. Autopilot (Marwan, 7 Dec: "arrange-toi pour que je n'aie rien à faire"): both run by themselves,
+//    see `autopilotTick`; the lever that gives R-R in motion is adopted with every movement capture.
+//    Scripts/renew-ios-app.sh copies Documents/strap_lab to the Mac (.lab-results/, git-ignored).
 
 // MARK: - Tap on the BLE stream (thread-safe, used only while an experiment window is open)
 
@@ -143,6 +147,17 @@ extension GooseBLEClient {
 
 // MARK: - Controller
 
+/// UserDefaults keys of the lab (outside the main-actor class: GooseBLEClient reads the adopted lever)
+enum StrapLabKey {
+  static let readDone = "strapLab.readDoneRevision"
+  static let keys = "strapLab.keys"
+  static let critical = "strapLab.allowCriticalWrites"
+  static let criticalBlocked = "strapLab.criticalBlocked"
+  static let promoted = "strapLab.promoted"
+  static let promotedOn = "strapLab.promotedOn"
+  static let promotedOff = "strapLab.promotedOff"
+}
+
 @MainActor
 final class StrapLabController: ObservableObject {
   static let shared = StrapLabController()
@@ -182,13 +197,31 @@ final class StrapLabController: ObservableObject {
   @Published private(set) var countdown = 0
   @Published private(set) var lines: [String] = []
   @Published private(set) var lastFile: URL?
-  @Published var allowCriticalWrites = false
+  /// Marwan's go-ahead of 7 Dec: on by default, switched off for good after a write that did not restore
+  @Published var allowCriticalWrites = UserDefaults.standard.object(forKey: StrapLabKey.critical) as? Bool ?? true {
+    didSet { UserDefaults.standard.set(allowCriticalWrites, forKey: StrapLabKey.critical) }
+  }
+  @Published private(set) var autopilot = ""
+  /// set by GooseAppModel: a recorded activity is running (its HR stream is on) / a health capture owns the streams
+  var activityActive: () -> Bool = { false }
+  var captureActive: () -> Bool = { false }
+  private var windows: [[String: Any]] = []
+  private var lastWindowEnd = Date.distantPast
+  private var lastProbe = Date.distantPast
+  private var bag = Set<AnyCancellable>()
 
   private weak var ble: GooseBLEClient?
   private var waiting: (seq: UInt8, cont: CheckedContinuation<GooseDebugCommandResponse?, Never>)?
   private var stopRequested = false
 
-  func attach(ble: GooseBLEClient) { self.ble = ble }
+  func attach(ble: GooseBLEClient) {
+    self.ble = ble
+    windows = loadWindows()
+    refreshAutopilotStatus()
+    Timer.publish(every: 30, tolerance: 5, on: .main, in: .common).autoconnect()
+      .sink { [weak self] _ in self?.autopilotTick() }
+      .store(in: &bag)
+  }
 
   /// every answer to a lab command (GooseBLEClient.completeDebugCommand, on the main actor)
   func received(_ r: GooseDebugCommandResponse) {
@@ -272,47 +305,67 @@ final class StrapLabController: ObservableObject {
   func runReadCampaign() {
     guard !running else { return }
     running = true
+    Task { @MainActor in await self.readCampaign(auto: false) }
+  }
+
+  /// `running` is already set by the caller.
+  private func readCampaign(auto: Bool) async {
     stopRequested = false
     lines = []
-    Task { @MainActor in
-      var answers: [Answer] = []
-      func log(_ a: Answer) {
-        answers.append(a)
-        if a.status == "ok" || answers.count % 10 == 0 {
-          self.lines.insert("\(a.command) \(a.title) [\(a.payload.prefix(12))] → \(a.result) \(a.body.prefix(40))\(a.ascii.isEmpty ? "" : " «\(a.ascii.prefix(40))»")", at: 0)
-        }
-        self.status = "\(answers.count) requêtes · \(answers.filter { $0.status == "ok" }.count) réponses OK"
+    if auto { autopilot = "Campagne de lecture en cours" }
+    var answers: [Answer] = []
+    var notSentInARow = 0
+    func log(_ a: Answer) {
+      answers.append(a)
+      // strap gone or a long sync: stop, the autopilot tries again later
+      notSentInARow = a.status == "not_sent" ? notSentInARow + 1 : 0
+      if notSentInARow >= 3 { self.stopRequested = true }
+      if a.status == "ok" || answers.count % 10 == 0 {
+        self.lines.insert("\(a.command) \(a.title) [\(a.payload.prefix(12))] → \(a.result) \(a.body.prefix(40))\(a.ascii.isEmpty ? "" : " «\(a.ascii.prefix(40))»")", at: 0)
       }
-      for (n, name) in Self.plainReads where !stopRequested {
-        for payload in [[], [1]] as [[UInt8]] {
-          log(await send(Probe(number: n, payload: payload, title: name)))
-        }
-      }
-      // 132: indexed research packets
-      for k in 0..<8 where !stopRequested {
-        log(await send(Probe(number: 132, payload: [1, UInt8(k)], title: "get_research_packet[\(k)]")))
-      }
-      // keyed reads: first learn how the firmware answers (empty, short, 32 zero bytes, revision + key)
-      for n in [121, 128] as [UInt8] where !stopRequested {
-        let t = n == 121 ? "get_device_config_value" : "get_feature_flag_value"
-        let zeros = [UInt8](repeating: 0, count: 32)
-        let ones = [UInt8](repeating: 0xff, count: 32)
-        let forms: [[UInt8]] = [[], [1], [1, 0], zeros, [1] + zeros, [1] + ones]
-        for payload in forms {
-          log(await send(Probe(number: n, payload: payload, title: "\(t) form")))
-        }
-        for name in Self.keyNames where !stopRequested {
-          for (label, key) in Self.keys(for: name) {
-            log(await send(Probe(number: n, payload: [1] + key, title: "\(t) \(label)"), timeout: 2.0))
-          }
-        }
-      }
-      let found = answers.filter { [121, 128].contains($0.command) && $0.status == "ok" && $0.title.contains(":") }
-      UserDefaults.standard.set(found.map { "\($0.command)|\($0.title)|\($0.payload)|\($0.body)" }, forKey: "strapLab.keys")
-      save(kind: "read", payload: ["answers": answers.map(Self.dict), "keys_found": found.count])
-      status = "Terminé : \(answers.count) requêtes, \(answers.filter { $0.status == "ok" }.count) réponses OK, \(found.count) clés trouvées"
-      running = false
+      self.status = "\(answers.count) requêtes · \(answers.filter { $0.status == "ok" }.count) réponses OK"
     }
+    for (n, name) in Self.plainReads where !stopRequested {
+      for payload in [[], [1]] as [[UInt8]] where !stopRequested {
+        log(await send(Probe(number: n, payload: payload, title: name)))
+      }
+    }
+    // 132: indexed research packets
+    for k in 0..<8 where !stopRequested {
+      log(await send(Probe(number: 132, payload: [1, UInt8(k)], title: "get_research_packet[\(k)]")))
+    }
+    // keyed reads: first learn how the firmware answers (empty, short, 32 zero bytes, revision + key)
+    var zeroKeyBody: [Int: String] = [:]
+    let zeros = [UInt8](repeating: 0, count: 32)
+    let ones = [UInt8](repeating: 0xff, count: 32)
+    for n in [121, 128] as [UInt8] where !stopRequested {
+      let t = n == 121 ? "get_device_config_value" : "get_feature_flag_value"
+      let forms: [[UInt8]] = [[], [1], [1, 0], zeros, [1] + zeros, [1] + ones]
+      for payload in forms where !stopRequested {
+        let a = await send(Probe(number: n, payload: payload, title: "\(t) form"))
+        if payload == [1] + zeros { zeroKeyBody[Int(n)] = a.body }
+        log(a)
+      }
+      for name in Self.keyNames where !stopRequested {
+        for (label, key) in Self.keys(for: name) where !stopRequested {
+          log(await send(Probe(number: n, payload: [1] + key, title: "\(t) \(label)"), timeout: 2.0))
+        }
+      }
+    }
+    // a key is real when the strap answers it with something else than what it answers an all-zero key
+    let found = answers.filter {
+      [121, 128].contains($0.command) && $0.status == "ok" && $0.title.contains(":")
+        && !$0.body.isEmpty && $0.body != zeroKeyBody[$0.command]
+    }
+    let complete = !stopRequested
+    if complete || !found.isEmpty {
+      UserDefaults.standard.set(found.prefix(12).map { "\($0.command)|\($0.title)|\($0.payload)|\($0.body)" }, forKey: StrapLabKey.keys)
+    }
+    if complete { UserDefaults.standard.set(Self.labRevision, forKey: StrapLabKey.readDone) }
+    save(kind: "read", payload: ["answers": answers.map(Self.dict), "keys_found": found.count, "complete": complete, "auto": auto, "lab_revision": Self.labRevision])
+    status = "\(complete ? "Terminé" : "Interrompu (reprise automatique)") : \(answers.count) requêtes, \(answers.filter { $0.status == "ok" }.count) réponses OK, \(found.count) clés trouvées"
+    running = false
+    refreshAutopilotStatus()
   }
 
   // MARK: 2. R-R in motion
@@ -337,8 +390,8 @@ final class StrapLabController: ObservableObject {
             off: [Probe(number: 139, payload: [1, 0], title: "labrador_filtered_off"), Probe(number: 124, payload: [1, 0], title: "labrador_generation_off")]),
     ]
     // level 2: every config / flag key the reading campaign found, written to 1 then back
-    if allowCriticalWrites {
-      for row in UserDefaults.standard.stringArray(forKey: "strapLab.keys") ?? [] {
+    if allowCriticalWrites, !UserDefaults.standard.bool(forKey: StrapLabKey.criticalBlocked) {
+      for row in UserDefaults.standard.stringArray(forKey: StrapLabKey.keys) ?? [] {
         let f = row.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         guard f.count == 4, let get = UInt8(f[0]), let payload = Self.bytes(f[2]), payload.count == 33 else { continue }
         let key = Array(payload.dropFirst())
@@ -367,7 +420,7 @@ final class StrapLabController: ObservableObject {
     return body
   }
 
-  static func bytes(_ hex: String) -> [UInt8]? {
+  nonisolated static func bytes(_ hex: String) -> [UInt8]? {
     guard hex.count % 2 == 0 else { return nil }
     var out: [UInt8] = []
     var i = hex.startIndex
@@ -393,36 +446,7 @@ final class StrapLabController: ObservableObject {
       if let control = list.first { list.append(control) } // control again at the end: drift check
       for (i, lever) in list.enumerated() where !stopRequested {
         status = "Expérience \(i + 1)/\(list.count) : \(lever.title)"
-        var on: [Answer] = []
-        for p in lever.on { on.append(await send(p)) }
-        prompt = "Reste immobile"
-        await countdownWindow(seconds: 15)
-        let still = StrapLabTap.shared.stop()
-        prompt = "Balance les bras ou marche sur place"
-        await countdownWindow(seconds: 40)
-        let moving = StrapLabTap.shared.stop()
-        prompt = nil
-        var off: [Answer] = []
-        for p in lever.off { off.append(await send(p)) }
-        let rrStill = still.rr.values.reduce(0, +), rrMove = moving.rr.values.reduce(0, +)
-        var restored = true
-        if let original = lever.original {
-          let back = off.last.flatMap { $0.status == "ok" ? Self.bytes($0.body) : nil }.map { Self.value(fromBody: $0, key: lever.key) }
-          restored = back == original
-          if !restored {
-            // second attempt, then say so: a reboot (cmd 29) brings the firmware defaults back
-            for p in lever.off { off.append(await send(p)) }
-            let again = off.last.flatMap { $0.status == "ok" ? Self.bytes($0.body) : nil }.map { Self.value(fromBody: $0, key: lever.key) }
-            restored = again == original
-            if !restored { lines.insert("ATTENTION : \(lever.title) non restauré, valeur lue \(again.map { Data($0).hexString } ?? "—")", at: 0) }
-          }
-        }
-        lines.insert("\(lever.title) : R-R immobile \(rrStill) / 15 s, en mouvement \(rrMove) / 40 s (\(moving.movingFrames) s de mouvement)\(on.contains { $0.status != "ok" } ? " · commande refusée" : "")", at: 0)
-        results.append([
-          "lever": lever.id, "title": lever.title, "level": lever.level,
-          "on": on.map(Self.dict), "off": off.map(Self.dict), "restored": restored,
-          "still": Self.dict(still), "moving": Self.dict(moving),
-        ])
+        results.append(await experiment(lever, stillSeconds: 15, movingSeconds: 40, prompted: true))
         try? await Task.sleep(nanoseconds: 2_000_000_000)
       }
       // full stop set, in the order that stops everything (docs/SENSORS.md §1), then the generic profile
@@ -435,6 +459,203 @@ final class StrapLabController: ObservableObject {
       prompt = nil
       running = false
     }
+  }
+
+  /// One lever: on, an optional still window, a movement window, off (and, for a config write, the
+  /// original value written back and read again).
+  private func experiment(_ lever: Lever, stillSeconds: Int, movingSeconds: Int, prompted: Bool) async -> [String: Any] {
+    var on: [Answer] = []
+    for p in lever.on { on.append(await send(p)) }
+    var still = StrapLabTap.Snapshot()
+    if stillSeconds > 0 {
+      if prompted { prompt = "Reste immobile" }
+      await countdownWindow(seconds: stillSeconds)
+      still = StrapLabTap.shared.stop()
+    }
+    if prompted { prompt = "Balance les bras ou marche sur place" }
+    await countdownWindow(seconds: movingSeconds)
+    let moving = StrapLabTap.shared.stop()
+    prompt = nil
+    var off: [Answer] = []
+    for p in lever.off { off.append(await send(p)) }
+    let rrStill = still.rr.values.reduce(0, +), rrMove = moving.rr.values.reduce(0, +)
+    var restored = true
+    if let original = lever.original {
+      let back = off.last.flatMap { $0.status == "ok" ? Self.bytes($0.body) : nil }.map { Self.value(fromBody: $0, key: lever.key) }
+      restored = back == original
+      if !restored {
+        // second attempt, then say so and write no other key: a reboot (cmd 29) brings the firmware defaults back
+        for p in lever.off { off.append(await send(p)) }
+        let again = off.last.flatMap { $0.status == "ok" ? Self.bytes($0.body) : nil }.map { Self.value(fromBody: $0, key: lever.key) }
+        restored = again == original
+        if !restored {
+          UserDefaults.standard.set(true, forKey: StrapLabKey.criticalBlocked)
+          lines.insert("ATTENTION : \(lever.title) non restauré, valeur lue \(again.map { Data($0).hexString } ?? "—")", at: 0)
+          ble?.record(level: .warn, source: "strap_lab", title: "write.not_restored", body: lever.title)
+        }
+      }
+    }
+    let valid = moving.imuFrames >= movingSeconds * 2 / 3 && moving.movingFrames >= movingSeconds / 2
+    lines.insert("\(lever.title) : R-R immobile \(rrStill) / \(stillSeconds) s, en mouvement \(rrMove) / \(movingSeconds) s (\(moving.movingFrames) s de mouvement)\(on.contains { $0.status != "ok" } ? " · commande refusée" : "")", at: 0)
+    return [
+      "lever": lever.id, "title": lever.title, "level": lever.level,
+      "at": ISO8601DateFormatter().string(from: Date()),
+      "on": on.map(Self.dict), "off": off.map(Self.dict), "restored": restored,
+      "still": Self.dict(still), "moving": Self.dict(moving),
+      "rr_moving": rrMove, "moving_s": moving.movingFrames, "valid": valid,
+    ]
+  }
+
+  // MARK: 3. Autopilot: nothing to press (Marwan, 7 Dec)
+  //
+  // - Reading campaign: once per lab revision, by day, when the strap is ready, idle and not syncing.
+  // - R-R in motion: one lever per minute of real movement. During a recorded activity the HR stream
+  //   is already on; otherwise a 12-s IMU probe every 15 min (by day) looks for movement first.
+  //   Three valid windows (≥ 30 s of measured movement) per lever, control included.
+  // - Conclusion: a lever giving ≥ 15 R-R per minute of movement and ≥ 3× the control is adopted:
+  //   it is switched on with every movement HR capture (activities, walks) and off with it.
+
+  /// bump to run the campaign and the R-R lab again on the next build
+  static let labRevision = 1
+  static let windowSeconds = 60
+  static let windowsPerLever = 3
+
+  private func autopilotTick() {
+    guard !running, let ble, ble.connectionState == "ready", !ble.isHistoricalSyncing else { return }
+    let hour = Calendar.current.component(.hour, from: Date())
+    let daytime = (8..<22).contains(hour)
+    if UserDefaults.standard.integer(forKey: StrapLabKey.readDone) < Self.labRevision {
+      guard daytime, !activityActive(), !captureActive() else { return }
+      running = true
+      Task { @MainActor in await self.readCampaign(auto: true) }
+      return
+    }
+    guard nextLever() != nil else { return }
+    if activityActive() {
+      guard Date().timeIntervalSince(lastWindowEnd) > 30 else { return }
+      running = true
+      Task { @MainActor in await self.motionWindow(ownsStreams: false) }
+    } else if daytime, !captureActive(), Date().timeIntervalSince(lastProbe) > 15 * 60 {
+      lastProbe = Date()
+      running = true
+      Task { @MainActor in await self.motionWindow(ownsStreams: true) }
+    }
+  }
+
+  /// `ownsStreams`: nothing else streams, so the lab switches HR on, checks that the arm moves (12 s),
+  /// and switches HR off at the end.
+  private func motionWindow(ownsStreams: Bool) async {
+    stopRequested = false
+    let needsIMU = !captureActive() // a full physiology capture already streams the IMU
+    if ownsStreams { _ = await send(Probe(number: 3, payload: [1], title: "realtime_hr_on")) }
+    if needsIMU { _ = await send(Probe(number: 106, payload: [1, 1], title: "imu_on")) }
+    var moving = true
+    if ownsStreams {
+      StrapLabTap.shared.start()
+      try? await Task.sleep(nanoseconds: 12_000_000_000)
+      let probe = StrapLabTap.shared.stop()
+      moving = probe.imuFrames >= 6 && Double(probe.movingFrames) >= 0.6 * Double(probe.imuFrames)
+    }
+    if moving, !stopRequested, let lever = nextLever() {
+      autopilot = "Mesure R-R en mouvement : \(lever.title)"
+      var r = await experiment(lever, stillSeconds: 0, movingSeconds: Self.windowSeconds, prompted: false)
+      r["during_activity"] = !ownsStreams
+      windows.append(r)
+      saveWindows()
+      if nextLever() == nil { conclude() }
+    }
+    if needsIMU { _ = await send(Probe(number: 106, payload: [1, 0], title: "imu_off")) }
+    if ownsStreams { _ = await send(Probe(number: 3, payload: [0], title: "realtime_hr_off")) }
+    lastWindowEnd = Date()
+    running = false
+    refreshAutopilotStatus()
+  }
+
+  private func validCounts() -> [String: Int] {
+    var c: [String: Int] = [:]
+    for w in windows where (w["valid"] as? Bool) == true {
+      if let id = w["lever"] as? String { c[id, default: 0] += 1 }
+    }
+    return c
+  }
+
+  /// the lever with the fewest valid windows; reversible commands before config writes
+  private func nextLever() -> Lever? {
+    let counts = validCounts()
+    let left = levers.filter { counts[$0.id, default: 0] < Self.windowsPerLever }
+    let tier = left.map { $0.level == 2 ? 2 : 1 }.min()
+    return left.filter { ($0.level == 2 ? 2 : 1) == tier }.min { counts[$0.id, default: 0] < counts[$1.id, default: 0] }
+  }
+
+  /// R-R per minute of measured movement, valid windows only
+  private func rate(_ id: String) -> Double {
+    var rr = 0, secs = 0
+    for w in windows where (w["valid"] as? Bool) == true && (w["lever"] as? String) == id {
+      rr += w["rr_moving"] as? Int ?? 0
+      secs += w["moving_s"] as? Int ?? 0
+    }
+    return secs > 0 ? Double(rr) * 60 / Double(secs) : 0
+  }
+
+  private func conclude() {
+    let control = rate("control")
+    var best: (lever: Lever, rate: Double)?
+    var rows: [[String: Any]] = []
+    for lever in levers {
+      let r = rate(lever.id)
+      rows.append(["lever": lever.id, "title": lever.title, "rr_per_moving_min": (r * 10).rounded() / 10])
+      if lever.id != "control", r >= 15, r >= 3 * control + 1, r > (best?.rate ?? 0) { best = (lever, r) }
+    }
+    let d = UserDefaults.standard
+    if let best {
+      func encode(_ probes: [Probe]) -> [String] { probes.map { "\($0.number)|\(Data($0.payload).hexString)|\($0.title)" } }
+      d.set(best.lever.title, forKey: StrapLabKey.promoted)
+      d.set(encode(best.lever.on), forKey: StrapLabKey.promotedOn)
+      d.set(encode(best.lever.off), forKey: StrapLabKey.promotedOff)
+      ble?.record(source: "strap_lab", title: "lever.adopted", body: "\(best.lever.id) \(Int(best.rate)) R-R/min vs control \(Int(control))")
+    }
+    save(kind: "rr-motion-summary", payload: ["levers": rows, "control_rr_per_moving_min": control, "adopted": best.map { $0.lever.id as Any } ?? NSNull(), "lab_revision": Self.labRevision])
+  }
+
+  /// the adopted lever, switched on and off with every movement HR capture (GooseBLEClient)
+  nonisolated static func adoptedCommands(on: Bool) -> [GooseBLEClient.SensorStreamCommandKind] {
+    (UserDefaults.standard.stringArray(forKey: on ? StrapLabKey.promotedOn : StrapLabKey.promotedOff) ?? []).compactMap { row in
+      let f = row.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+      guard f.count == 3, let n = UInt8(f[0]), let p = bytes(f[1]) else { return nil }
+      return GooseBLEClient.SensorStreamCommandKind(commandNumber: n, payload: p, name: f[2])
+    }
+  }
+
+  private var windowsURL: URL? {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("strap_lab/rr-motion-auto.json")
+  }
+
+  private func loadWindows() -> [[String: Any]] {
+    guard let url = windowsURL, let data = try? Data(contentsOf: url),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          (obj["lab_revision"] as? Int) == Self.labRevision else { return [] }
+    return obj["windows"] as? [[String: Any]] ?? []
+  }
+
+  private func saveWindows() {
+    guard let url = windowsURL else { return }
+    let obj: [String: Any] = ["schema": "strap_lab.v1", "kind": "rr-motion-auto", "lab_revision": Self.labRevision, "windows": windows]
+    guard JSONSerialization.isValidJSONObject(obj),
+          let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+  }
+
+  private func refreshAutopilotStatus() {
+    let d = UserDefaults.standard
+    let read = d.integer(forKey: StrapLabKey.readDone) >= Self.labRevision
+      ? "lecture faite (\((d.stringArray(forKey: StrapLabKey.keys) ?? []).count) clés)"
+      : "lecture en attente du bracelet"
+    let counts = validCounts()
+    let need = levers.count * Self.windowsPerLever
+    let done = levers.reduce(0) { $0 + min(counts[$1.id, default: 0], Self.windowsPerLever) }
+    let adopted = d.string(forKey: StrapLabKey.promoted).map { "levier adopté : \($0)" } ?? (done >= need ? "aucun levier ne donne de R-R en mouvement" : "R-R en mouvement : \(done)/\(need) mesures")
+    autopilot = "\(read) · \(adopted)"
   }
 
   private func countdownWindow(seconds: Int) async {
@@ -485,7 +706,13 @@ struct FormeStrapLabView: View {
   var body: some View {
     FormeScroll {
       DetailHeader(title: "Labo bracelet")
-      SectionTitle(title: "Campagne de lecture", subtitle: "Toutes les commandes de lecture jamais essayées, puis les clés de configuration et les drapeaux. Ne modifie rien. Environ 5 min, bracelet connecté.")
+      SectionTitle(title: "Pilote automatique", subtitle: "Rien à faire : la lecture se lance quand le bracelet est connecté, les mesures R-R se font pendant tes séances et tes marches, le levier qui marche est adopté tout seul.")
+      FrostCard(radius: 32, padding: 18, spacing: 8) {
+        Text(lab.autopilot).font(Forme.sans(14, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+      }
+      .padding(.top, 12)
+      SectionTitle(title: "Manuel : campagne de lecture", subtitle: "Toutes les commandes de lecture jamais essayées, puis les clés de configuration et les drapeaux. Ne modifie rien. Environ 5 min, bracelet connecté.")
+        .padding(.top, 20)
       FrostCard(radius: 32, padding: 18, spacing: 10) {
         button("Lancer la campagne de lecture", icon: "magnifyingglass") { lab.runReadCampaign() }
       }

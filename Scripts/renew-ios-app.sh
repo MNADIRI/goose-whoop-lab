@@ -13,6 +13,13 @@
 # - unplugged, renews over Wi-Fi when less than RENEW_DAYS days are left and the iPhone is reachable.
 # `--force` renews now.
 #
+# Also, so that nothing is left to do by hand (Marwan, 7 Dec 2026):
+# - every UPDATE_MIN minutes, new commits on the checked-out branch are built in a separate worktree
+#   ($STATE/src) and installed (USB or Wi-Fi); the checkout follows only once the build succeeded
+#   and when it has no local change, so a broken commit never blocks renewals. `--deploy` does it now.
+# - every RESULTS_MIN minutes, the strap lab results of the app (Documents/strap_lab) are copied to
+#   .lab-results/ in the repo (git-ignored), with the last build log when a build failed.
+#
 # Needs: Xcode signed in to the Apple ID (Xcode › Réglages › Comptes), the iPhone unlocked at
 # least once since boot. Log: ~/Library/Logs/goose-renew.log
 set -u
@@ -22,12 +29,17 @@ CORE_ID="${GOOSE_COREDEVICE_ID:-71048865-C5F2-5069-ADBF-80B691E67D5F}" # devicec
 RENEW_DAYS="${RENEW_DAYS:-3}"
 MIN_AGE_H="${MIN_AGE_H:-24}"
 RETRY_MIN="${RETRY_MIN:-15}"
+UPDATE_MIN="${UPDATE_MIN:-10}"
+RESULTS_MIN="${RESULTS_MIN:-30}"
+BUNDLE_ID="com.marwannadiri.goose"
 STATE="$HOME/Library/Caches/goose-renew"
 DD="$STATE/DerivedData"
 APP="$DD/Build/Products/Debug-iphoneos/GooseSwift.app"
 PROFILES="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 LOG="$HOME/Library/Logs/goose-renew.log"
 BUILD_LOG="$HOME/Library/Logs/goose-renew-build.log"   # last build only
+SRC="$STATE/src"                # worktree where new commits are built first
+RESULTS="$REPO/.lab-results"
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
 mkdir -p "$STATE"
 
@@ -98,6 +110,68 @@ renew() {
   notify "App renouvelée jusqu'au $(date -r $exp '+%d/%m à %H:%M')."
   return 0
 }
+
+# new commits on the checked-out branch: build them aside, install, then move the checkout
+maybe_update() {
+  [[ "${1:-}" == now ]] || (( $(now) - $(stamp last_fetch) >= UPDATE_MIN * 60 )) || return 0
+  set_stamp last_fetch
+  local branch target
+  branch=$(git -C "$REPO" symbolic-ref --short -q HEAD) || return 0
+  git -C "$REPO" fetch -q origin "$branch" >> "$LOG" 2>&1 || { log "update: fetch of $branch failed"; return 0 }
+  target=$(git -C "$REPO" rev-parse FETCH_HEAD)
+  [[ "$(stamp deployed_commit)" == "$target" ]] && return 0
+  [[ "${1:-}" != now && "$(stamp failed_commit)" == "$target" ]] && return 0  # broken: wait for the next commit
+  usb_plugged || reachable || return 0
+  if [[ -e "$SRC/.git" ]]; then
+    git -C "$SRC" checkout -q --detach "$target" >> "$LOG" 2>&1 || { log "update: checkout failed"; return 0 }
+  else
+    git -C "$REPO" worktree prune >> "$LOG" 2>&1
+    git -C "$REPO" worktree add -q --detach "$SRC" "$target" >> "$LOG" 2>&1 || { log "update: worktree failed"; return 0 }
+  fi
+  log "update: building $branch ${target:0:7}"
+  if ! xcodebuild -project "$SRC/GooseSwift.xcodeproj" -scheme GooseSwift -destination "id=$UDID" \
+       -derivedDataPath "$DD" -allowProvisioningUpdates -allowProvisioningDeviceRegistration build > "$BUILD_LOG" 2>&1; then
+    log "update: build of ${target:0:7} failed (see $BUILD_LOG)"
+    set_stamp failed_commit "$target"
+    mkdir -p "$RESULTS"
+    { print -r -- "commit $target"; grep -E "error:|BUILD FAILED" "$BUILD_LOG" | head -200 } > "$RESULTS/build-failed.log"
+    notify "Nouvelle version de mn health : la compilation a échoué, l'app actuelle est gardée."
+    return 0
+  fi
+  rm -f "$RESULTS/build-failed.log"
+  if ! xcrun devicectl device install app --device "$CORE_ID" "$APP" >> "$LOG" 2>&1; then
+    log "update: install failed (iPhone locked?), retried in $UPDATE_MIN min"
+    return 0
+  fi
+  xcrun devicectl device process launch --device "$CORE_ID" "$BUNDLE_ID" >> "$LOG" 2>&1 || true
+  set_stamp deployed_commit "$target"
+  if [[ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]]; then
+    git -C "$REPO" merge -q --ff-only "$target" >> "$LOG" 2>&1 || log "update: checkout not fast-forwarded"
+  else
+    log "update: checkout has local changes, left as is"
+  fi
+  log "update: ${target:0:7} installed"
+  notify "Nouvelle version de mn health installée."
+}
+
+# the strap lab files of the app, copied next to the repo
+maybe_pull_results() {
+  (( $(now) - $(stamp last_results) >= RESULTS_MIN * 60 )) || return 0
+  set_stamp last_results
+  usb_plugged || reachable || return 0
+  mkdir -p "$RESULTS"
+  xcrun devicectl device copy from --device "$CORE_ID" --domain-type appDataContainer \
+    --domain-identifier "$BUNDLE_ID" --source Documents/strap_lab --destination "$RESULTS" > "$STATE/results.log" 2>&1 \
+    && log "lab results copied to $RESULTS" || log "lab results: copy failed (see $STATE/results.log)"
+}
+
+if [[ "${1:-}" == "--deploy" ]]; then
+  maybe_update now
+  set_stamp last_results 0; maybe_pull_results
+  exit 0
+fi
+maybe_update
+maybe_pull_results
 
 created=$(profile_date CreationDate)
 expires=$(profile_date ExpirationDate)

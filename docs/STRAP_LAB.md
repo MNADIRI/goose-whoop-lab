@@ -3,6 +3,23 @@
 Écran : **Indicateurs → Labo bracelet** (`GooseSwift/StrapLab.swift`). Les résultats sont écrits dans
 `Documents/strap_lab/*.json` et se partagent depuis l'écran.
 
+## Pilote automatique : rien à faire
+
+- **Lecture** : lancée seule une fois par révision du labo (`labRevision`), de 8 h à 22 h, quand le bracelet est
+  connecté, sans synchronisation ni séance en cours. Interrompue (bracelet perdu), elle reprend plus tard.
+- **R-R en mouvement** : une mesure d'une minute par levier, pendant le mouvement réel. Pendant une séance
+  enregistrée, le flux FC est déjà allumé ; sinon, de 8 h à 22 h, une sonde IMU de 12 s toutes les 15 min
+  vérifie que le bras bouge. Trois mesures valides (≥ 30 s de mouvement mesuré) par levier, témoin compris ;
+  les leviers réversibles d'abord, puis les écritures de config (une clé à la fois, restaurée et relue ;
+  plus aucune écriture après un échec de restauration). Fichier cumulé `rr-motion-auto.json`.
+- **Conclusion** : un levier qui donne ≥ 15 R-R par minute de mouvement et ≥ 3 fois le témoin est **adopté** :
+  il s'allume et s'éteint avec chaque capture FC en mouvement (séances, marches). Résumé
+  `rr-motion-summary-<date>.json`.
+- **Mac** (`Scripts/renew-ios-app.sh`, toutes les minutes via launchd) : les nouveaux commits de la branche
+  sont compilés à part puis installés (USB ou Wi-Fi), et les fichiers du labo sont copiés dans
+  `.lab-results/` (ignoré par git), avec `build-failed.log` si une compilation échoue.
+- **GitHub Actions** (`.github/workflows/ios-build.yml`) : compile l'app sans signature à chaque PR.
+
 ## Campagne de lecture (`read-<date>.json`)
 
 Ne modifie rien sur le bracelet.
