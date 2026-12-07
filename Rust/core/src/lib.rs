@@ -56,6 +56,7 @@ pub mod debug_export;
 pub mod db_maintenance;
 pub mod interrupt;
 pub mod smart_wake;
+pub mod state_model;
 pub mod sport;
 pub mod training;
 pub mod training_plan;

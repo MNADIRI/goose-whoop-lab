@@ -327,6 +327,7 @@ final class GooseAppModel: ObservableObject {
     AppSigning.logExpiry(ble)
     WeeklySummaryStore.shared.attach(labResults: labResults)
     NightOpticsController.shared.attach(ble: ble)
+    StrapLabController.shared.attach(ble: ble)
     DatabaseMaintenance.shared.attach(ble: ble, sport: sport, smartWake: smartWake)
     HealthDataStore.diagnosticLog = { [weak ble] title, body in ble?.record(source: "health.packet_inputs", title: title, body: body) }
     // launched by iOS in the background (Bluetooth restore): no scene phase change will say so
@@ -344,6 +345,8 @@ final class GooseAppModel: ObservableObject {
       maxQueuedSamples: Self.whoopDataSignalPipelineMaxSamples
     )
     if GooseAppModel.current == nil { GooseAppModel.current = self }
+    StrapLabController.shared.activityActive = { [weak self] in self?.activeActivityPersistence != nil }
+    StrapLabController.shared.captureActive = { [weak self] in self?.activeHealthPacketCapture != nil }
     let heartRateSamplePipeline = self.heartRateSamplePipeline
     heartRateSamplePipeline.onHeartRateTimelineSnapshot = { [weak self] snapshot in
       Task { @MainActor in

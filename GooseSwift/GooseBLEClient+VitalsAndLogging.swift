@@ -97,6 +97,7 @@ extension GooseBLEClient {
     guard !validIntervals.isEmpty else {
       return
     }
+    StrapLabTap.shared.rr(count: validIntervals.count, source: source)
     liveSampleSink?(date, nil, validIntervals, source)
     sportLiveSampleSink?(date, nil, validIntervals, source)
 

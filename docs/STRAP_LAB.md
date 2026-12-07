@@ -1,0 +1,58 @@
+# Labo bracelet : commandes de lecture et R-R en mouvement
+
+Écran : **Indicateurs → Labo bracelet** (`GooseSwift/StrapLab.swift`). Les résultats sont écrits dans
+`Documents/strap_lab/*.json` et se partagent depuis l'écran.
+
+## Pilote automatique : rien à faire
+
+- **Lecture** : lancée seule une fois par révision du labo (`labRevision`), de 8 h à 22 h, quand le bracelet est
+  connecté, sans synchronisation ni séance en cours. Interrompue (bracelet perdu), elle reprend plus tard.
+- **R-R en mouvement** : une mesure d'une minute par levier, pendant le mouvement réel. Pendant une séance
+  enregistrée, le flux FC est déjà allumé ; sinon, de 8 h à 22 h, une sonde IMU de 12 s toutes les 15 min
+  vérifie que le bras bouge. Trois mesures valides (≥ 30 s de mouvement mesuré) par levier, témoin compris ;
+  les leviers réversibles d'abord, puis les écritures de config (une clé à la fois, restaurée et relue ;
+  plus aucune écriture après un échec de restauration). Fichier cumulé `rr-motion-auto.json`.
+- **Conclusion** : un levier qui donne ≥ 15 R-R par minute de mouvement et ≥ 3 fois le témoin est **adopté** :
+  il s'allume et s'éteint avec chaque capture FC en mouvement (séances, marches). Résumé
+  `rr-motion-summary-<date>.json`.
+- **Mac** (`Scripts/renew-ios-app.sh`, toutes les minutes via launchd) : les nouveaux commits de la branche
+  sont compilés à part puis installés (USB ou Wi-Fi), et les fichiers du labo sont copiés dans
+  `.lab-results/` (ignoré par git), avec `build-failed.log` si une compilation échoue.
+- **GitHub Actions** (`.github/workflows/ios-build.yml`) : compile l'app sans signature à chaque PR.
+
+## Campagne de lecture (`read-<date>.json`)
+
+Ne modifie rien sur le bracelet.
+
+1. Commandes simples jamais essayées ou mal connues : 1, 2, 7, 11, 26, 35, 40, 42, 44, 67, 76, 80, 84, 98, 132,
+   141, 145, 151, chacune sans données puis avec `[1]`.
+2. 132 avec `[1, k]` pour k = 0…7 (lecture indexée).
+3. 121 (configuration) et 128 (drapeaux) : formes de charge utile (vide, `[1]`, `[1,0]`, 32 zéros, `[1]`+zéros,
+   `[1]`+0xff), puis 64 noms de clés candidats, chacun en ASCII complété de zéros et en SHA-256, précédés de la
+   révision `01`.
+4. Les clés qui répondent SUCCESS sont gardées (`UserDefaults` `strapLab.keys`) pour le labo R-R.
+
+Chaque réponse garde : commande, charge utile, statut (réponse / délai), code résultat
+(0 échec, 1 succès, 2 en attente, 3 non supportée), corps en hexadécimal et en ASCII, durée.
+
+## R-R en mouvement (`rr-motion-<date>.json`)
+
+Le micrologiciel n'envoie aucun R-R quand le poignet bouge. Le labo essaie chaque levier réversible, mesure
+15 s immobile puis 40 s en bougeant les bras, compte les R-R reçus (paquet 40, profil HR générique) et le
+mouvement réel (écart type de l'accéléromètre R21, seuil 0,05 g), puis éteint le levier.
+
+| Levier | Allumer | Éteindre |
+| --- | --- | --- |
+| témoin (début et fin) | – | – |
+| profil HR générique 0x2A37 | 14 `[1]` | 14 `[0]` |
+| flux R10/R11 | 63 `[1,1]` | 63 `[1,0]` |
+| flux R7 | 16 `[1,1]` | 16 `[1,0]` |
+| données brutes | 81 `[1]` | 82 `[1]` |
+| labrador (filtré + brut) | 124 et 139 `[1,1]` | `[1,0]` |
+| clé de config trouvée (option « Écritures critiques ») | 119/120 `[1]`+clé+valeur inversée | valeur d'origine, puis relecture |
+
+Une écriture critique non restaurée est signalée « ATTENTION … non restauré » dans le journal et le fichier.
+Exclus volontairement : réécriture du micrologiciel (DFU), `set/force_dp_type`, `force_trim` : pas d'image du
+micrologiciel, risque de bloquer le capteur optique. En dernier recours, un redémarrage (29) remet l'état.
+
+Un levier est jugé utile si `rr` en mouvement > 0 avec `moving_frames` élevé, alors que le témoin donne 0.

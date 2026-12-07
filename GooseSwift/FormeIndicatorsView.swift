@@ -205,6 +205,8 @@ struct FormeIndicatorsView: View {
         link("Tendances", "Toutes tes nuits et journées", "chart.xyaxis.line", FormeRoute.trends)
         FormeDivider().padding(.horizontal, 12)
         link("Méthodes et sources", "Comment chaque valeur est calculée", "function", FormeRoute.methods)
+        FormeDivider().padding(.horizontal, 12)
+        link("Labo bracelet", "Commandes de lecture, R-R en mouvement", "testtube.2", FormeRoute.strapLab)
 
       }
       .padding(.top, 12)

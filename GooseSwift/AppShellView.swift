@@ -271,6 +271,7 @@ enum FormeRoute: Hashable {
   case methods
   case bodyComposition
   case optical
+  case strapLab
 }
 
 private struct FormeDestinations: ViewModifier {
@@ -300,6 +301,7 @@ private struct FormeDestinations: ViewModifier {
         case .methods: FormeMethodsView()
         case .bodyComposition: FormeBodyCompView(store: .shared)
         case .optical: FormeOpticalView(labResults: model.labResults)
+        case .strapLab: FormeStrapLabView(lab: StrapLabController.shared)
         }
   }
 }
