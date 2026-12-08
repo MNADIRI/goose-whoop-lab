@@ -510,13 +510,19 @@ final class SportController: ObservableObject {
   }
 
   /// Ends the running session; an outdoor GPS summary (distance, pace, elevation) is attached to it.
-  func stopManual(gps: [String: Double]? = nil) {
+  /// A stop the engine could not write (database busy with a history sync) is retried: 8 Dec, a
+  /// session closed by hand must never be left running or lost.
+  func stopManual(gps: [String: Double]? = nil, attempt: Int = 0) {
     // the last fixes go in before the stop, so the session analysis sees the whole track
-    if let points = tracker?.drainPoints(), !points.isEmpty {
+    if attempt == 0, let points = tracker?.drainPoints(), !points.isEmpty {
       call("sport.gps", ["points": points]) { _ in }
     }
-    lifecycle.send("stopped")
-    call("sport.manual", ["action": "stop"]) { [weak self] r in
+    if attempt == 0 { lifecycle.send("stopped") }
+    call("sport.manual", ["action": "stop"], failed: { [weak self] in
+      self?.ble?.record(level: .warn, source: "sport", title: "stop.retry", body: "attempt \(attempt + 1)")
+      guard attempt < 5 else { return }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self?.stopManual(gps: gps, attempt: attempt + 1) }
+    }) { [weak self] r in
       if let gps, let id = r["session_id"] as? String,
          let data = try? JSONSerialization.data(withJSONObject: gps), let text = String(data: data, encoding: .utf8) {
         self?.annotate("session", id, "gps", text)
@@ -604,13 +610,13 @@ final class SportController: ObservableObject {
     }
   }
 
-  private func call(_ method: String, _ extra: [String: Any], _ done: @escaping @MainActor ([String: Any]) -> Void) {
+  private func call(_ method: String, _ extra: [String: Any], failed: (@MainActor () -> Void)? = nil, _ done: @escaping @MainActor ([String: Any]) -> Void) {
     var args = extra
     args["database_path"] = HealthDataStore.defaultDatabasePath()
     queue.async {
       let r = try? GooseRustBridge().request(method: method, args: args)
       Task { @MainActor in
-        if let r { done(r) }
+        if let r { done(r) } else { failed?() }
       }
     }
   }
