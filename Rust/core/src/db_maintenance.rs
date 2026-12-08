@@ -192,14 +192,51 @@ pub fn maintain(args: &MaintainArgs) -> GooseResult<Value> {
         }
     }
 
+    // archived R18 rows keep their values but drop the frame id (90 B) and the unmapped bytes (66 B):
+    // half of the table, both in whoop-lab/archive; a cursor on ts skips the rows already done
+    let slimmable = table_exists(&c, "whoop5_r18")? && c.prepare("SELECT frame_id, unmapped_hex FROM whoop5_r18 LIMIT 0").is_ok();
+    if let (Some(through), true) = (args.archived_through, slimmable) {
+        let from: i64 = c.query_row("SELECT value FROM db_maintenance_state WHERE key = 'slim_ts'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let ids: Vec<(i64, i64)> = c
+            .prepare("SELECT rowid, ts FROM whoop5_r18 WHERE ts >= ?1 AND ts < ?2 ORDER BY ts LIMIT ?3")?
+            .query_map(params![from, through, max], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut n = 0i64;
+        {
+            // one transaction per run: one journal write, not one per row
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut up = tx.prepare_cached("UPDATE whoop5_r18 SET frame_id = '', unmapped_hex = NULL WHERE rowid = ?1 AND (frame_id != '' OR unmapped_hex IS NOT NULL)")?;
+                for (id, _) in &ids {
+                    n += up.execute([id])? as i64;
+                }
+            }
+            tx.commit()?;
+        }
+        if let Some((_, ts)) = ids.last() {
+            c.execute("INSERT OR REPLACE INTO db_maintenance_state (key, value) VALUES ('slim_ts', ?1)", [ts.to_string()])?;
+        }
+        let pending: i64 = c.query_row("SELECT value FROM db_maintenance_state WHERE key = 'slimmed_rows'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        c.execute("INSERT OR REPLACE INTO db_maintenance_state (key, value) VALUES ('slimmed_rows', ?1)", [(pending + n).to_string()])?;
+        backlog |= ids.len() as i64 == max;
+        out.insert("whoop5_r18_slimmed".into(), json!(n));
+    }
+
     // give space back
     let mode = args.vacuum.as_deref().unwrap_or("none");
     let auto_vacuum: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
     let free_before: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
     let page: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let mut vacuumed = "none";
+    // shrunk rows leave half-empty pages that only a full VACUUM gives back
+    let slimmed: i64 = if table_exists(&c, "db_maintenance_state")? {
+        c.query_row("SELECT value FROM db_maintenance_state WHERE key = 'slimmed_rows'", [], |r| r.get::<_, String>(0)).optional()?.and_then(|v| v.parse().ok()).unwrap_or(0)
+    } else {
+        0
+    };
     if mode == "full" && !backlog {
         c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+        c.execute("INSERT OR REPLACE INTO db_maintenance_state (key, value) VALUES ('slimmed_rows', '0')", [])?;
         vacuumed = "full";
     } else if mode != "none" && auto_vacuum == 2 && free_before > 0 {
         // a few thousand pages per run (~16 MB at 4 KiB): bounded work
@@ -213,7 +250,7 @@ pub fn maintain(args: &MaintainArgs) -> GooseResult<Value> {
         "deleted": out, "backlog": backlog, "vacuum": vacuumed, "auto_vacuum": auto_vacuum,
         "file_bytes": pages * page, "free_bytes": free * page,
         // a full VACUUM is due once the backlog is gone and the file still holds much free space
-        "full_vacuum_due": auto_vacuum != 2 && !backlog && free * page > 200_000_000,
+        "full_vacuum_due": !backlog && ((auto_vacuum != 2 && free * page > 200_000_000) || (vacuumed != "full" && slimmed > 300_000)),
     }))
 }
 
@@ -382,5 +419,46 @@ mod tests {
         assert!(oldest() >= now - 35 * DAY && oldest() < now - 34 * DAY, "{r}");
         let bio: i64 = Connection::open(&db).unwrap().query_row("SELECT MIN(ts) FROM whoop_lab_biometric", [], |r| r.get(0)).unwrap();
         assert!(bio >= now - 35 * DAY);
+    }
+
+    #[test]
+    fn archived_r18_rows_are_slimmed_once_and_a_vacuum_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("s.sqlite");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE whoop5_r18 (ts INTEGER NOT NULL, record_index INTEGER NOT NULL, frame_id TEXT NOT NULL, hr INTEGER, unmapped_hex TEXT, PRIMARY KEY (ts, record_index));").unwrap();
+        let now = 1_795_000_000;
+        c.execute_batch("BEGIN").unwrap();
+        {
+            let mut ins = c.prepare("INSERT INTO whoop5_r18 VALUES (?1, ?2, 'ios.frame.id', 60, 'd500db00')").unwrap();
+            for k in 0..40_000i64 {
+                ins.execute(params![now - 20 * DAY + k, k]).unwrap();
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+        drop(c);
+        let mut a = args(&db, now);
+        a.archived_through = Some(now - 20 * DAY + 35_000);
+        a.max_rows = Some(20_000);
+        let r = maintain(&a).unwrap();
+        assert_eq!(r["deleted"]["whoop5_r18_slimmed"], 20_000, "{r}");
+        let r = maintain(&a).unwrap();
+        assert_eq!(r["deleted"]["whoop5_r18_slimmed"], 15_000, "{r}");
+        let c = Connection::open(&db).unwrap();
+        let (slim, kept): (i64, i64) = c.query_row("SELECT SUM(frame_id = '' AND unmapped_hex IS NULL), SUM(frame_id != '') FROM whoop5_r18", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((slim, kept), (35_000, 5_000));
+        let hr: i64 = c.query_row("SELECT SUM(hr) FROM whoop5_r18", [], |r| r.get(0)).unwrap();
+        assert_eq!(hr, 60 * 40_000);
+        // 300 000 slimmed rows since the last VACUUM make one due
+        c.execute("UPDATE db_maintenance_state SET value = '300001' WHERE key = 'slimmed_rows'", []).unwrap();
+        drop(c);
+        // nothing left to slim: the cursor skips what was done
+        let r = maintain(&a).unwrap();
+        assert_eq!(r["deleted"]["whoop5_r18_slimmed"], 0, "{r}");
+        assert_eq!(r["full_vacuum_due"], true, "{r}");
+        a.vacuum = Some("full".into());
+        let r = maintain(&a).unwrap();
+        assert_eq!(r["vacuum"], "full");
+        assert_eq!(r["full_vacuum_due"], false, "{r}");
     }
 }

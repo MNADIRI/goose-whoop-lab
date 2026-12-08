@@ -97,6 +97,10 @@ les 25 Go venaient des caches de compilation (code sorti d'iCloud vers `~/Develo
   (synchronisations tardives). `db.maintain` reçoit la fin de la suite ininterrompue de jours écrits deux fois et
   ne retire du téléphone que ce qui est à la fois archivé et plus vieux que 35 jours (les moteurs lisent au plus
   30 jours de 1 Hz).
+- **Lignes R18 allégées** : une fois archivées (7 jours), elles perdent l'identifiant de trame (90 octets) et les
+  octets non décodés (66 octets), soit la moitié des 342 octets d'une ligne ; les valeurs restent. Un VACUUM complet
+  (tâche de fond pendant la charge) rend la place après 300 000 lignes allégées. Attendu : base ~0,9 Go au lieu
+  de 1,7 Go, puis ~16 Mo par jour au lieu de 30, plafonnée par la fenêtre de 35 jours.
 - **Analyses** : un jour dont les données 1 Hz ont quitté le téléphone garde son résultat enregistré
   (`whoop_lab_analysis`), il n'est plus recalculé sur place ; le recalcul de l'historique se fait sur le Mac à
   partir de l'archive.
