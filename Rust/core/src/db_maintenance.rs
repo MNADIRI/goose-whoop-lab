@@ -41,7 +41,22 @@ pub struct MaintainArgs {
     /// "none" | "incremental" (give back free pages) | "full" (one-time VACUUM, switches to incremental)
     #[serde(default)]
     pub vacuum: Option<String>,
+    /// raw_evidence rows up to this rowid are in whoop-lab/raw (WhoopLabAutoExport); younger ones are
+    /// kept past `raw_keep_hours`, up to `raw_max_hours`. None: no export folder, plain retention.
+    #[serde(default)]
+    pub raw_exported_rowid: Option<i64>,
+    #[serde(default)]
+    pub raw_max_hours: Option<i64>,
+    /// Every 1 Hz row before this time is in whoop-lab/archive (daily files, written and read back):
+    /// those older than `hot_days` leave the phone. None: kept forever.
+    #[serde(default)]
+    pub archived_through: Option<i64>,
+    #[serde(default)]
+    pub hot_days: Option<i64>,
 }
+
+/// 1 Hz and other per-record tables that whoop-lab/archive holds day by day
+pub const ARCHIVED_TABLES: [&str; 6] = ["whoop5_r18", "whoop_lab_biometric", "whoop5_r26", "whoop5_r20_slot", "whoop5_r21", "whoop5_events"];
 
 fn table_exists(c: &Connection, t: &str) -> GooseResult<bool> {
     Ok(c.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", [t], |_| Ok(true)).optional()?.unwrap_or(false))
@@ -126,7 +141,14 @@ pub fn maintain(args: &MaintainArgs) -> GooseResult<Value> {
         out.insert("decoded_live_frames".into(), json!(n_live));
     }
     if table_exists(&c, "raw_evidence")? {
-        let below = first_rowid_at(&c, "raw_evidence", "captured_at", &iso(now - args.raw_keep_hours.unwrap_or(12).max(1) * 3600))?;
+        let mut below = first_rowid_at(&c, "raw_evidence", "captured_at", &iso(now - args.raw_keep_hours.unwrap_or(12).max(1) * 3600))?;
+        if let Some(exported) = args.raw_exported_rowid {
+            // not exported yet: kept, but never past raw_max_hours (the phone must not fill up)
+            let hard = first_rowid_at(&c, "raw_evidence", "captured_at", &iso(now - args.raw_max_hours.unwrap_or(168).max(12) * 3600))?;
+            let plain = below;
+            below = below.min(exported + 1).max(hard);
+            out.insert("raw_held_unexported".into(), json!((plain - below).max(0)));
+        }
         let n = delete_below(&c, "raw_evidence", below, max)?;
         backlog |= n == max;
         out.insert("raw_evidence".into(), json!(n));
@@ -155,6 +177,18 @@ pub fn maintain(args: &MaintainArgs) -> GooseResult<Value> {
             let n = c.execute(sql, params![month, max])? as i64;
             backlog |= n == max;
             out.insert(table.into(), json!(n));
+        }
+    }
+
+    // archived days beyond the hot window (the engines read at most 30 days of 1 Hz data back)
+    if let Some(through) = args.archived_through {
+        let cutoff = through.min(now - args.hot_days.unwrap_or(35).max(31) * DAY);
+        for table in ARCHIVED_TABLES {
+            if table_exists(&c, table)? {
+                let n = c.execute(&format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE ts < ?1 LIMIT ?2)"), params![cutoff, max])? as i64;
+                backlog |= n == max;
+                out.insert(table.into(), json!(n));
+            }
         }
     }
 
@@ -209,7 +243,7 @@ mod tests {
         // whoop_lab has consumed the 60 oldest frames only
         c.execute("INSERT INTO whoop_lab_state VALUES ('decoded_rowid', '60')", []).unwrap();
         drop(c);
-        let r = maintain(&MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: Some(49), max_rows: Some(1000), vacuum: None }).unwrap();
+        let r = maintain(&MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: Some(49), max_rows: Some(1000), vacuum: None, raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None }).unwrap();
         let c = Connection::open(&db).unwrap();
         let left: i64 = c.query_row("SELECT COUNT(*) FROM decoded_frames", [], |r| r.get(0)).unwrap();
         // older than 48 h: frames 1..=51 (rowids); all consumed (<= 60) -> deleted, 49 left
@@ -220,7 +254,7 @@ mod tests {
         c.execute("UPDATE whoop_lab_state SET value = '0'", []).unwrap();
         c.execute("INSERT INTO decoded_frames VALUES ('old', 'e', ?1, 'aa', 36, 1, 1, 8)", [iso(now - 90 * 3600)]).unwrap();
         drop(c);
-        let r = maintain(&MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: None, max_rows: Some(1000), vacuum: None }).unwrap();
+        let r = maintain(&MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: None, max_rows: Some(1000), vacuum: None, raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None }).unwrap();
         assert_eq!(r["deleted"]["decoded_frames"], 0, "{r}");
     }
 
@@ -238,7 +272,7 @@ mod tests {
             c.execute("INSERT INTO decoded_frames VALUES (?1, ?2, ?3, ?4)", params![format!("f{k}"), iso(now - k * 1800), if k % 2 == 0 { 43 } else { 47 }, if k % 2 == 0 { 1244 } else { 124 }]).unwrap();
         }
         drop(c);
-        let a = MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: Some(6), raw_keep_hours: None, max_rows: Some(1000), vacuum: None };
+        let a = MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: Some(6), raw_keep_hours: None, max_rows: Some(1000), vacuum: None, raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None };
         let r = maintain(&a).unwrap();
         let c = Connection::open(&db).unwrap();
         let live: i64 = c.query_row("SELECT COUNT(*) FROM decoded_frames WHERE packet_type = 43", [], |r| r.get(0)).unwrap();
@@ -263,7 +297,7 @@ mod tests {
             c.execute("INSERT INTO raw_evidence VALUES (?1, ?2, ?3)", params![format!("e{k}"), iso(now - 10 * DAY + k), "ab".repeat(2000)]).unwrap();
         }
         drop(c);
-        let args = |v: &str| MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: None, max_rows: Some(200), vacuum: Some(v.into()) };
+        let args = |v: &str| MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: Some(48), live_keep_hours: None, raw_keep_hours: None, max_rows: Some(200), vacuum: Some(v.into()), raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None };
         let r = maintain(&args("full")).unwrap();
         assert_eq!(r["backlog"], true);
         assert_eq!(r["vacuum"], "none"); // not while a backlog remains
@@ -281,8 +315,72 @@ mod tests {
         let Ok(db) = std::env::var("GOOSE_MAINT_DB") else { return };
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            let r = maintain(&MaintainArgs { database_path: db.clone(), now_unix: Some(1_794_952_000), keep_hours: None, live_keep_hours: None, raw_keep_hours: None, max_rows: Some(10_000), vacuum: Some("incremental".into()) });
+            let r = maintain(&MaintainArgs { database_path: db.clone(), now_unix: Some(1_794_952_000), keep_hours: None, live_keep_hours: None, raw_keep_hours: None, max_rows: Some(10_000), vacuum: Some("incremental".into()), raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None });
             println!("{:.2} s {:?}", t.elapsed().as_secs_f64(), r.map(|v| v["deleted"].clone()));
         }
+    }
+
+    fn args(db: &std::path::Path, now: i64) -> MaintainArgs {
+        MaintainArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), keep_hours: None, live_keep_hours: None, raw_keep_hours: Some(12), max_rows: Some(100_000), vacuum: None, raw_exported_rowid: None, raw_max_hours: None, archived_through: None, hot_days: None }
+    }
+
+    #[test]
+    fn raw_bytes_wait_for_the_export_up_to_a_week() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("x.sqlite");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE raw_evidence (evidence_id TEXT PRIMARY KEY, captured_at TEXT NOT NULL, payload_hex TEXT NOT NULL);").unwrap();
+        let now = 1_795_000_000;
+        // 10 days, one row an hour (rowid 1 = oldest)
+        for k in (0..240).rev() {
+            c.execute("INSERT INTO raw_evidence VALUES (?1, ?2, 'aa')", params![format!("e{k}"), iso(now - k * 3600)]).unwrap();
+        }
+        drop(c);
+        let count = || Connection::open(&db).unwrap().query_row("SELECT COUNT(*) FROM raw_evidence", [], |r| r.get::<_, i64>(0)).unwrap();
+        // export stalled at rowid 100 (140 h ago): kept back to there, not to 12 h
+        let mut a = args(&db, now);
+        a.raw_exported_rowid = Some(100);
+        maintain(&a).unwrap();
+        assert_eq!(count(), 140);
+        // stalled since the start: a week at most
+        a.raw_exported_rowid = Some(0);
+        maintain(&a).unwrap();
+        assert_eq!(count(), 140); // rows older than 168 h were already gone
+        // exported: plain 12 h
+        a.raw_exported_rowid = Some(10_000);
+        maintain(&a).unwrap();
+        assert!((12..=13).contains(&count()));
+    }
+
+    #[test]
+    fn archived_days_leave_after_the_hot_window_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE whoop5_r18 (ts INTEGER NOT NULL, record_index INTEGER NOT NULL, hr INTEGER, PRIMARY KEY (ts, record_index));
+                         CREATE TABLE whoop_lab_biometric (ts INTEGER PRIMARY KEY, hr INTEGER NOT NULL);").unwrap();
+        let now = 1_795_000_000;
+        // 60 days, one row an hour
+        for k in 0..(60 * 24) {
+            let t = now - k * 3600;
+            c.execute("INSERT INTO whoop5_r18 VALUES (?1, ?2, 60)", params![t, k]).unwrap();
+            c.execute("INSERT INTO whoop_lab_biometric VALUES (?1, 60)", params![t]).unwrap();
+        }
+        drop(c);
+        let oldest = || Connection::open(&db).unwrap().query_row("SELECT MIN(ts) FROM whoop5_r18", [], |r| r.get::<_, i64>(0)).unwrap();
+        // no archive: nothing leaves
+        maintain(&args(&db, now)).unwrap();
+        assert!(oldest() <= now - 59 * DAY);
+        // archived up to 50 days ago: only rows before that go
+        let mut a = args(&db, now);
+        a.archived_through = Some(now - 50 * DAY);
+        maintain(&a).unwrap();
+        assert!(oldest() >= now - 50 * DAY && oldest() < now - 49 * DAY);
+        // archived up to yesterday: the 35-day hot window stays
+        a.archived_through = Some(now - DAY);
+        let r = maintain(&a).unwrap();
+        assert!(oldest() >= now - 35 * DAY && oldest() < now - 34 * DAY, "{r}");
+        let bio: i64 = Connection::open(&db).unwrap().query_row("SELECT MIN(ts) FROM whoop_lab_biometric", [], |r| r.get(0)).unwrap();
+        assert!(bio >= now - 35 * DAY);
     }
 }

@@ -436,7 +436,7 @@ extension GooseBLEClient {
       return true
     }
     // low-volume engines whose decisions must be checkable after the fact (a few lines an hour)
-    if ["sport", "night_optics", "db.maintenance", "smart_wake", "health.packet_inputs", "whoop_lab", "app.signing"].contains(source) {
+    if ["sport", "night_optics", "db.maintenance", "smart_wake", "health.packet_inputs", "whoop_lab", "whoop-lab", "strap_lab", "ble.strap_lab", "app.signing"].contains(source) {
       return true
     }
     if source == "ble.high_frequency_sync" {
@@ -531,7 +531,7 @@ extension GooseBLEClient {
       return true
     }
     // engines whose decisions must be checkable in the file afterwards (a few lines an hour)
-    if ["sport", "night_optics", "db.maintenance", "smart_wake", "health.packet_inputs", "whoop_lab", "app.signing"].contains(message.source) {
+    if ["sport", "night_optics", "db.maintenance", "smart_wake", "health.packet_inputs", "whoop_lab", "whoop-lab", "strap_lab", "ble.strap_lab", "app.signing"].contains(message.source) {
       return true
     }
     if message.source == "ble.high_frequency_sync" {

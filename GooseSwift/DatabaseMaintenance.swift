@@ -55,11 +55,14 @@ final class DatabaseMaintenance {
     guard !running else { return schedule(after: 60) }
     running = true
     let background = inBackground
-    let args: [String: Any] = [
+    var args: [String: Any] = [
       "database_path": HealthDataStore.defaultDatabasePath(),
       "max_rows": background ? 4_000 : 10_000,
       "vacuum": "incremental",
     ]
+    // raw bytes wait for whoop-lab/raw (a week at most); archived days leave after 35 days
+    if let raw = export?.rawExportedRowID { args["raw_exported_rowid"] = raw }
+    if let through = export?.archivedThrough { args["archived_through"] = through }
     queue.async { [weak self] in
       let started = Date()
       let r = try? GooseRustBridge().request(method: "db.maintain", args: args)
@@ -73,7 +76,7 @@ final class DatabaseMaintenance {
         if r?["full_vacuum_due"] as? Bool == true { self.scheduleProcessingTask() }
         if Date().timeIntervalSince(self.lastReport) > 6 * 3600 {
           self.lastReport = Date()
-          StorageReport.write(database: r ?? [:], to: self.export?.resolveFolder(), log: self.ble)
+          StorageReport.write(database: r ?? [:], export: self.export?.exportSummary ?? [:], to: self.export?.resolveFolder(), log: self.ble)
         }
         self.schedule(after: backlog ? (self.inBackground ? 180 : 30) : (self.inBackground ? 1200 : 600))
       }
@@ -118,12 +121,31 @@ final class DatabaseMaintenance {
   }
 }
 
-/// What the app keeps on the iPhone, every 6 h: <whoop-lab>/app/storage.json (and Documents/storage.json),
+/// Leftovers only, never data: files in tmp older than a day (copies of interrupted atomic writes,
+/// 4 × 11 MB of heart-rate-samples.json on 8 Dec) and the debug database slice after 3 days.
+private func tidy(_ fm: FileManager) -> Int {
+  var freed = 0
+  func remove(_ url: URL, olderThan age: TimeInterval) {
+    guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .totalFileAllocatedSizeKey]),
+          let d = v.contentModificationDate, Date().timeIntervalSince(d) > age else { return }
+    if (try? fm.removeItem(at: url)) != nil { freed += v.totalFileAllocatedSize ?? 0 }
+  }
+  for url in (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] {
+    remove(url, olderThan: 86_400)
+  }
+  if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+    remove(docs.appendingPathComponent("GooseSwift/slice.sqlite"), olderThan: 3 * 86_400)
+  }
+  return freed
+}
+
+/// What the app keeps on the iPhone, and how far whoop-lab has it, every 6 h: <whoop-lab>/app/storage.json (and Documents/storage.json),
 /// so storage is measured on the phone itself (Marwan, 7 Dec: one data folder, storage kept small).
 enum StorageReport {
-  static func write(database: [String: Any], to folder: URL?, log: GooseBLEClient?) {
+  static func write(database: [String: Any], export: [String: Any], to folder: URL?, log: GooseBLEClient?) {
     DispatchQueue.global(qos: .utility).async {
       let fm = FileManager.default
+      let freed = tidy(fm)
       var roots: [(String, URL)] = []
       if let u = fm.urls(for: .documentDirectory, in: .userDomainMask).first { roots.append(("Documents", u)) }
       if let u = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first { roots.append(("Library/Application Support", u)) }
@@ -147,9 +169,10 @@ enum StorageReport {
       let top = sizes.sorted { $0.value > $1.value }.prefix(40).map { ["path": $0.key, "mb": Double($0.value / 10_485) / 100] }
       var obj: [String: Any] = [
         "schema": "storage.v1", "generated_at": ISO8601DateFormatter().string(from: Date()),
-        "total_mb": Double(total / 10_485) / 100, "files": files, "largest": top,
+        "total_mb": Double(total / 10_485) / 100, "files": files, "largest": top, "tidied_mb": Double(freed / 10_485) / 100,
       ]
       for k in ["file_bytes", "free_bytes", "deleted", "backlog"] { if let v = database[k] { obj["database_\(k)"] = v } }
+      obj["export"] = export
       guard JSONSerialization.isValidJSONObject(obj),
             let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
       if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {

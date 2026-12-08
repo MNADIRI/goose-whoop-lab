@@ -77,3 +77,30 @@ The engines (sport, Smart Wake, night optics, database maintenance) now write to
 
 - `gooseswift://debug-export?hours=6`: time slice of the database in `Documents/GooseSwift/slice.sqlite`.
 - `gooseswift://debug-stats?hours=24`: volumes per packet type in `db-stats.json`.
+
+## Un seul dossier de données, un téléphone léger (8 déc.)
+
+Mesuré le 8 déc. : base de 1,72 Go, dont `whoop5_r18` 875 Mo (index compris) et `whoop_lab_biometric` 102 Mo,
+gardés depuis le 9 nov. ; tout le reste est borné. Côté Mac, whoop-lab ne contient que des données (~440 Mo) ;
+les 25 Go venaient des caches de compilation (code sorti d'iCloud vers `~/Developer/goose`).
+
+| Où | Quoi | Combien de temps |
+|---|---|---|
+| iPhone | 1 Hz et enregistrements (`whoop5_r18`, biometric, R26, R20, R21, événements) | 35 jours, **et seulement une fois archivés** |
+| iPhone | résultats par jour (`whoop_lab_days`), séances, check-ins | toujours (petits) |
+| iPhone | octets bruts (`raw_evidence`) | 12 h après leur export dans `whoop-lab/raw`, une semaine au plus si l'export est bloqué |
+| whoop-lab/raw | octets bruts, morceaux `.tsv.deflate` | toujours |
+| whoop-lab/archive/AAAA-MM/AAAA-MM-JJ | toutes les tables par enregistrement, CSV compressé (`zlib.decompress(b, -15)`) + `manifest.json` | toujours |
+| whoop-lab/app/storage.json | ce qu'occupe l'app sur l'iPhone, état de l'export et de l'archive | toutes les 6 h |
+
+- **Archive** (`WhoopLabAutoExport.archiveDays`) : un jour est écrit 36 h après sa fin, puis réécrit 7 jours après
+  (synchronisations tardives). `db.maintain` reçoit la fin de la suite ininterrompue de jours écrits deux fois et
+  ne retire du téléphone que ce qui est à la fois archivé et plus vieux que 35 jours (les moteurs lisent au plus
+  30 jours de 1 Hz).
+- **Analyses** : un jour dont les données 1 Hz ont quitté le téléphone garde son résultat enregistré
+  (`whoop_lab_analysis`), il n'est plus recalculé sur place ; le recalcul de l'historique se fait sur le Mac à
+  partir de l'archive.
+- **Export brut** : un export bloqué (coordination iCloud) est libéré après 15 min ; les journaux `whoop-lab`
+  et `strap_lab` sont toujours écrits.
+- **Restes** : fichiers de `tmp` de plus d'un jour (écritures atomiques interrompues) et `slice.sqlite` de débogage
+  après 3 jours.

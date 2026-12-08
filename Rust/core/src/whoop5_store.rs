@@ -531,10 +531,15 @@ pub fn export(args: &ExportArgs) -> GooseResult<Value> {
         }
         counts.insert("r21".into(), json!(sink.rows));
     }
-    for (name, sql) in [
+    let mut tables = vec![
         ("live_hr", "SELECT ts, time_word, frame_id, hr, rr_ms, decoder_version FROM whoop5_live_hr WHERE ts >= ?1 AND ts < ?2 ORDER BY ts"),
         ("events", "SELECT ts, subseconds, event_id, name, frame_id, data_hex, decoded_json, decoder_version FROM whoop5_events WHERE ts >= ?1 AND ts < ?2 ORDER BY ts"),
-    ] {
+    ];
+    // the 1 Hz series the day analyses read (whoop_lab_analysis), archived with the rest
+    if conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'whoop_lab_biometric'", [], |_| Ok(())).optional()?.is_some() {
+        tables.push(("biometric", "SELECT ts, hr, rr, gx, gy, gz, dyn, steps, activity, skin_centi, band FROM whoop_lab_biometric WHERE ts >= ?1 AND ts < ?2 ORDER BY ts"));
+    }
+    for (name, sql) in tables {
         let mut sink = Sink::new(dir, name, csv)?;
         let mut st = conn.prepare(sql)?;
         let names: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
