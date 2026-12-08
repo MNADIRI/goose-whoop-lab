@@ -44,7 +44,6 @@ mouvement réel (écart type de l'accéléromètre R21, seuil 0,05 g), puis éte
 | Levier | Allumer | Éteindre |
 | --- | --- | --- |
 | témoin (début et fin) | – | – |
-| profil HR générique 0x2A37 | 14 `[1]` | 14 `[0]` |
 | flux R10/R11 | 63 `[1,1]` | 63 `[1,0]` |
 | flux R7 | 16 `[1,1]` | 16 `[1,0]` |
 | données brutes | 81 `[1]` | 82 `[1]` |
@@ -54,5 +53,8 @@ mouvement réel (écart type de l'accéléromètre R21, seuil 0,05 g), puis éte
 Une écriture critique non restaurée est signalée « ATTENTION … non restauré » dans le journal et le fichier.
 Exclus volontairement : réécriture du micrologiciel (DFU), `set/force_dp_type`, `force_trim` : pas d'image du
 micrologiciel, risque de bloquer le capteur optique. En dernier recours, un redémarrage (29) remet l'état.
+
+Le profil HR générique 0x2A37 (cmd 14) n'est plus essayé : allumé pendant 4 sorties et une séance de
+musculation (1er–5 déc.), il n'a donné aucun R-R en mouvement (docs/SENSOR_TESTS.md).
 
 Un levier est jugé utile si `rr` en mouvement > 0 avec `moving_frames` élevé, alors que le témoin donne 0.

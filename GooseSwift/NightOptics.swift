@@ -66,7 +66,15 @@ final class NightOpticsController: ObservableObject {
     static let onUntil = "nightOptics.r20OnUntil"
     static let since = "nightOptics.since"
     static let mode = "nightOptics.mode"
+    static let revision = "nightOptics.revision"
   }
+
+  /// Test round. 2 (8 Dec): the first round (17-20 Nov) never recorded a night frame with the
+  /// working command pair: night 1 sent the record flag alone (no frame), night 3 (19 Nov) sent
+  /// nothing (no 107/153 answer in the export, no R20 frame from 20 Nov to 7 Dec). Whether the strap
+  /// samples its red + infrared SpO2 slots during sleep is still unanswered, so the 4 nights start
+  /// again from the next evening, in mode A (107 + 153).
+  static let testRevision = 2
 
   /// A until the report shows that mode-A windows bring no frame, then B (live optical mode too)
   private var mode: String {
@@ -83,9 +91,17 @@ final class NightOpticsController: ObservableObject {
   func attach(ble: GooseBLEClient) {
     self.ble = ble
     load()
+    if defaults.integer(forKey: Key.revision) < Self.testRevision, onUntil == nil {
+      windows = []
+      battery = []
+      nights = []
+      mode = "A"
+      defaults.set(Self.testRevision, forKey: Key.revision)
+    }
     if nights.isEmpty {
-      // 4 nights from tonight: with, without, with, without
-      let first = Self.nightKey(Int(Date().timeIntervalSince1970))
+      // 4 nights from the next evening (tonight when launched before noon or in the evening):
+      // with, without, with, without
+      let first = Self.nightKey(Int(Date().timeIntervalSince1970) + 12 * 3600)
       nights = (0..<4).map { Night(night: Self.addDays(first, $0), on: $0 % 2 == 0) }
       defaults.set(Int(Date().timeIntervalSince1970), forKey: Key.since)
       save()
@@ -205,7 +221,12 @@ final class NightOpticsController: ObservableObject {
         guard let self, let r else { return }
         self.next = r["next"] as? [[String: Any]] ?? []
         self.r20LastTs = r["r20_last_ts"] as? Int
-        self.status = r["reason"] as? String ?? ""
+        let reason = r["reason"] as? String ?? ""
+        // in the log: why a test night opened no window (19 Nov opened none and left no trace)
+        if reason != self.status, self.nights.contains(where: { $0.night == Self.nightKey(Int(Date().timeIntervalSince1970)) && $0.on }) {
+          self.ble?.record(source: "night_optics", title: "plan", body: "\(reason) next=\(self.next.count)")
+        }
+        self.status = reason
       }
     }
   }

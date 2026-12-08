@@ -26,7 +26,7 @@ use crate::{optical, training, whoop5_store};
 use crate::{protocol::parse_r18_history_fields, GooseError, GooseResult};
 
 pub const RESULTS_SCHEMA: &str = "whoop-lab.results.v2";
-const ALGORITHM_VERSION: &str = "17"; // 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
+const ALGORITHM_VERSION: &str = "18"; // 18: on-strap SpO2 windows spread over > 8 points dropped, isolated low windows kept apart; 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
 const DAY: i64 = 86_400;
 const EPOCH: i64 = 30;
 /// Awake rest windows: sedentary dynamic-acceleration cut-point and share of seconds below it.
@@ -582,6 +582,19 @@ fn to_s1(s: &[Sample], extras: &std::collections::HashMap<i64, Extra>) -> Vec<S1
 /// measurement on a fixed 20-minute clock (xx:16 / xx:36 / xx:56); each second of a window holds
 /// either a saturation in % or a status code (2, 8, 16, 32, 128, 144, 160, 168 ...). Outside the
 /// windows the byte is 0. Values 70..=100 are taken as SpO2 %, everything else as a status code.
+///
+/// Quality (27 nights, 9 Nov - 7 Dec, 404 windows with >= 10 s of saturation): clean windows spread
+/// over 2 points (p90 6); the low ones (< 93 %) after the night-mode fix of 11 Nov were single
+/// windows between neighbours at 95-100 %, half of them spread over 9-15 points or with the arm
+/// moving. So a window spread over more than `SPO2_MAX_SPREAD` points is unstable and dropped, and a
+/// low window whose neighbours (same night, <= 1 300 s away) are all >= 95 % is "isolated": kept in
+/// `isolated_low`, left out of the median, the minimum, the counts below 95 / 90 % and the series
+/// (the descriptive desaturation count reads the series).
+pub const SPO2_MAX_SPREAD: f64 = 8.0;
+const SPO2_LOW: f64 = 93.0;
+const SPO2_NORMAL: f64 = 95.0;
+const SPO2_NEIGHBOUR_S: i64 = 1300;
+
 pub fn spo2_summary(values: &[(i64, u8)]) -> Value {
     let mut windows: Vec<Vec<(i64, u8)>> = Vec::new();
     for &(t, v) in values.iter().filter(|(_, v)| *v != 0) {
@@ -590,28 +603,56 @@ pub fn spo2_summary(values: &[(i64, u8)]) -> Value {
             _ => windows.push(vec![(t, v)]),
         }
     }
+    let mut unstable = 0usize;
     let per_window: Vec<(i64, f64, usize)> = windows
         .iter()
         .filter_map(|w| {
             let vals: Vec<f64> = w.iter().map(|(_, v)| f64::from(*v)).filter(|v| (70.0..=100.0).contains(v)).collect();
             // a window counts when at least 10 of its ~30 seconds carry a saturation
-            (vals.len() >= 10).then(|| (w[0].0, median(&vals).unwrap(), vals.len()))
+            if vals.len() < 10 {
+                return None;
+            }
+            let spread = vals.iter().copied().fold(f64::MIN, f64::max) - vals.iter().copied().fold(f64::MAX, f64::min);
+            if spread > SPO2_MAX_SPREAD {
+                unstable += 1;
+                return None;
+            }
+            Some((w[0].0, median(&vals).unwrap(), vals.len()))
         })
         .collect();
-    if per_window.is_empty() {
-        return json!({"available": false, "windows": windows.len(), "status": "UNAVAILABLE"});
+    let isolated: Vec<bool> = per_window
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let near: Vec<f64> = [i.checked_sub(1), Some(i + 1)]
+                .into_iter()
+                .flatten()
+                .filter_map(|k| per_window.get(k))
+                .filter(|n| (n.0 - w.0).abs() <= SPO2_NEIGHBOUR_S)
+                .map(|n| n.1)
+                .collect();
+            w.1 < SPO2_LOW && !near.is_empty() && near.iter().all(|v| *v >= SPO2_NORMAL)
+        })
+        .collect();
+    let kept: Vec<&(i64, f64, usize)> = per_window.iter().zip(&isolated).filter(|(_, iso)| !**iso).map(|(w, _)| w).collect();
+    if kept.is_empty() {
+        return json!({"available": false, "windows": windows.len(), "unstable_windows": unstable, "status": "UNAVAILABLE"});
     }
-    let meds: Vec<f64> = per_window.iter().map(|w| w.1).collect();
+    let meds: Vec<f64> = kept.iter().map(|w| w.1).collect();
     json!({
         "available": true,
         "median_pct": round(median(&meds).unwrap(), 1),
         "min_window_pct": meds.iter().copied().fold(f64::INFINITY, f64::min),
         "windows": windows.len(),
-        "valid_windows": per_window.len(),
+        "valid_windows": kept.len(),
+        "unstable_windows": unstable,
+        "isolated_low_windows": isolated.iter().filter(|x| **x).count(),
+        "isolated_low": per_window.iter().zip(&isolated).filter(|(_, iso)| **iso).map(|(w, _)| json!([w.0, w.1, w.2])).collect::<Vec<_>>(),
         "windows_below_95": meds.iter().filter(|v| **v < 95.0).count(),
         "windows_below_90": meds.iter().filter(|v| **v < 90.0).count(),
-        "series": per_window.iter().map(|w| json!([w.0, w.1, w.2])).collect::<Vec<_>>(),
+        "series": kept.iter().map(|w| json!([w.0, w.1, w.2])).collect::<Vec<_>>(),
         "source": "computed on the strap (R18 byte 82), 30 s windows every 20 min during sleep",
+        "quality": "windows spread over > 8 points dropped; a low window between normal neighbours kept apart (isolated_low)",
         "status": "DECODED_UNVALIDATED",
     })
 }
@@ -1542,6 +1583,32 @@ mod tests {
         assert_eq!(s["windows"], 2);
         assert_eq!(s["valid_windows"], 1); // the second has only 6 saturation seconds
         assert_eq!(s["median_pct"], 99.0);
+    }
+
+    #[test]
+    fn spo2_drops_unstable_and_isolated_low_windows() {
+        // real shapes (27 nights): clean windows at 97-99 %, one unstable (spread 15 points, 1 Dec
+        // 04:07), one low window between normal neighbours (30 Nov 01:50, 90 %), and a corroborated
+        // low pair that stays (10-11 Nov, live stream on: 83 % then 85 %)
+        let w = |start: i64, vals: &[u8]| -> Vec<(i64, u8)> { vals.iter().enumerate().map(|(i, v)| (start + i as i64, *v)).collect() };
+        let mut v = Vec::new();
+        v.extend(w(0, &[98; 25]));
+        v.extend(w(1200, &[90; 16]));
+        v.extend(w(2400, &[99; 25]));
+        let mut unstable = vec![82u8; 10];
+        unstable.extend([97u8; 11]);
+        v.extend(w(3600, &unstable));
+        v.extend(w(4800, &[97; 25]));
+        v.extend(w(6000, &[83; 25]));
+        v.extend(w(7200, &[85; 20]));
+        let s = spo2_summary(&v);
+        assert_eq!(s["unstable_windows"], 1);
+        assert_eq!(s["isolated_low_windows"], 1);
+        assert_eq!(s["isolated_low"][0][1], 90.0);
+        assert_eq!(s["valid_windows"], 5);
+        assert_eq!(s["min_window_pct"], 83.0);
+        assert_eq!(s["windows_below_90"], 2);
+        assert_eq!(s["series"].as_array().unwrap().len(), 5);
     }
 
     #[test]

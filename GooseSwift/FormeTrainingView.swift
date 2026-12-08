@@ -1266,7 +1266,7 @@ struct TrainingSettingsSheet: View {
   @AppStorage(SportVoiceCoach.enabledKey) private var voiceOn = true
   @AppStorage(SportVoiceCoach.duckKey) private var duck = false
   @AppStorage(SportVoiceCoach.voiceKey) private var voiceID = ""
-  @AppStorage(SportController.standardHRKey) private var standardHR = true
+  @AppStorage(SportController.standardHRKey) private var standardHR = false
   private let voices = SportVoiceCoach.frenchVoices()
 
   var body: some View {
@@ -1316,7 +1316,7 @@ struct TrainingSettingsSheet: View {
         Section {
           Toggle("Profil cardio standard pendant les séances", isOn: $standardHR)
         } footer: {
-          Text("Pendant une séance, le bracelet diffuse aussi son pouls par le profil cardio Bluetooth standard : une seconde voie pour les intervalles entre battements, qu'il retient sur son flux habituel quand tu bouges. Le pouls est alors visible des appareils compatibles à proximité ; coupé à la fin de la séance. La part reçue s'affiche dans chaque séance.")
+          Text("Désactivé par défaut : essayé sur 4 sorties et une séance de musculation (1er–5 déc.), il n'a donné aucun intervalle entre battements en mouvement, comme le flux habituel. Le pouls reste visible des appareils compatibles à proximité tant qu'il est activé ; coupé à la fin de la séance.")
         }
         Section {
           Toggle("Détection automatique des séances", isOn: $autoDetect)

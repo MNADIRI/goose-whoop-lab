@@ -44,8 +44,13 @@ R-R count u8 @17 · R-R u16[] @18 (1/1024 s ticks) · byte 26 = 1 (flag).
   (cmd 14, the standard BLE broadcast 0x180D/0x2A37, a second path for R-R; off at the end; its R-R are
   dropped while packet 40 delivers R-R, so no beat is counted twice) and (b) asks for **2 min standing
   still after « Terminer »**, when R-R come back. Each session reports the share of beats received with
-  their R-R during the effort and the recovery (`rr_coverage_pct`, `rr_coverage_recovery_pct`). Whether
-  the generic profile carries R-R in motion is to be read on the first run with it. Not used: AFE writes
+  their R-R during the effort and the recovery (`rr_coverage_pct`, `rr_coverage_recovery_pct`).
+  **Result (8 Dec, docs/SENSOR_TESTS.md):** the generic profile gave 0 R-R in motion on the 3, 4 and
+  5 Dec runs (and 0.6 % in a strength session), like every other path: it is off by default since. The
+  live stream stops at « Terminer », so the recovery R-R now come from the strap history (R18), and
+  the recovery HRV window is the first 2 min with beats up to 8 min after the stop. Over 2.3 M R18
+  seconds awake, R-R come with 63 % of the seconds below 0.02 g of dynamic acceleration, 22 % at
+  0.05–0.1 g, 2 % at 0.2–0.5 g, and 0.0 % in the strap's walking and running classes. Not used: AFE writes
   (LED drive, TIA gain, bias), `set_dp_type`/`force_dp_type`, feature flags and device config (they change
   the measurement itself, not consented), raw optical R20 during runs (wrist PPG beats in motion need
   motion cancellation and would not reach HRV-grade intervals). For HRV in motion (DFA-α1, aerobic threshold),

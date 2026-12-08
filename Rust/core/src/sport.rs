@@ -26,7 +26,7 @@ use crate::GooseResult;
 pub mod heat;
 pub mod metrics;
 
-pub const ENGINE_VERSION: &str = "sport-5"; // 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
+pub const ENGINE_VERSION: &str = "sport-6"; // 6: recovery R-R from the strap history (R18) after the live stream stops, recovery HRV window found up to 8 min after the stop; 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
 pub const RULES_MODEL: &str = "rules-v1";
 pub const CLASSES: [&str; 4] = ["course", "tennis", "musculation", "autre"];
 /// Session feature vector (order is the contract with lab/sport/train.py and installed models).
@@ -1727,13 +1727,17 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
     // A session closed by hand is analysed at once, before its post-exercise minutes exist: analyse
     // it again once the strap has delivered them (heart-rate recovery at 1-2 min, recovery HRV).
     if !args.replay && next == "idle" {
-        let pending: Vec<(String, i64)> = conn
-            .prepare("SELECT id, end_ts FROM sport_sessions WHERE status = 'ended' AND end_ts BETWEEN ?1 AND ?2 AND COALESCE(analyzed_at, 0) < end_ts + ?3")?
-            .query_map(params![now - 6 * 3600, now - POST_BUFFER_S, POST_BUFFER_S], |r| Ok((r.get(0)?, r.get(1)?)))?
+        // Twice: once the first 3 minutes are synced (heart-rate recovery), then once the first 10
+        // are (the strap sends R-R only when the wrist is still, often a few minutes after a run).
+        let last = metrics::RECOVERY_SEARCH_END_S;
+        let pending: Vec<(String, i64, i64)> = conn
+            .prepare("SELECT id, end_ts, COALESCE(analyzed_at, 0) FROM sport_sessions WHERE status = 'ended' AND end_ts BETWEEN ?1 AND ?2 AND COALESCE(analyzed_at, 0) < end_ts + ?3")?
+            .query_map(params![now - 6 * 3600, now - POST_BUFFER_S, last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        for (id, end) in pending {
-            let post: i64 = conn.query_row("SELECT COUNT(*) FROM whoop5_r18 WHERE ts BETWEEN ?1 AND ?2 AND hr > 0", params![end + 60, end + POST_BUFFER_S], |r| r.get(0)).unwrap_or(0);
-            if post >= 90 {
+        for (id, end, analyzed) in pending {
+            let upto = if analyzed < end + POST_BUFFER_S { POST_BUFFER_S } else { last };
+            let post: i64 = conn.query_row("SELECT COUNT(*) FROM whoop5_r18 WHERE ts BETWEEN ?1 AND ?2 AND hr > 0", params![end + 60, end + upto], |r| r.get(0)).unwrap_or(0);
+            if post >= (upto - 60) * 3 / 4 {
                 analyze_session(&conn, &id, args.age)?;
                 if event.is_none() { event = Some("reanalyzed") }
             }
