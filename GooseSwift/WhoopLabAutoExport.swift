@@ -257,7 +257,7 @@ final class WhoopLabAutoExport: ObservableObject {
   }
 
   /// Writes through NSFileCoordinator so iCloud Drive picks the file up reliably.
-  nonisolated private static func coordinatedWrite(_ data: Data, to url: URL) throws {
+  nonisolated static func coordinatedWrite(_ data: Data, to url: URL) throws {
     var coordinationError: NSError?
     var writeError: Error?
     NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { target in

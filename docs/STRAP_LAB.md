@@ -1,7 +1,8 @@
 # Labo bracelet : commandes de lecture et R-R en mouvement
 
 Écran : **Indicateurs → Labo bracelet** (`GooseSwift/StrapLab.swift`). Les résultats sont écrits dans
-`Documents/strap_lab/*.json` et se partagent depuis l'écran.
+`Documents/strap_lab/*.json` et copiés aussitôt dans le dossier de données whoop-lab (iCloud Drive, celui de
+l'export brut), sous `strap_lab/`.
 
 ## Pilote automatique : rien à faire
 
@@ -16,8 +17,7 @@
   il s'allume et s'éteint avec chaque capture FC en mouvement (séances, marches). Résumé
   `rr-motion-summary-<date>.json`.
 - **Mac** (`Scripts/renew-ios-app.sh`, toutes les minutes via launchd) : les nouveaux commits de la branche
-  sont compilés à part puis installés (USB ou Wi-Fi), et les fichiers du labo sont copiés dans
-  `.lab-results/` (ignoré par git), avec `build-failed.log` si une compilation échoue.
+  sont compilés puis installés (USB ou Wi-Fi) ; un commit qui ne compile pas est annulé et l'app gardée.
 - **GitHub Actions** (`.github/workflows/ios-build.yml`) : compile l'app sans signature à chaque PR.
 
 ## Campagne de lecture (`read-<date>.json`)

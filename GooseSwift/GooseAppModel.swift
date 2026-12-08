@@ -327,8 +327,8 @@ final class GooseAppModel: ObservableObject {
     AppSigning.logExpiry(ble)
     WeeklySummaryStore.shared.attach(labResults: labResults)
     NightOpticsController.shared.attach(ble: ble)
-    StrapLabController.shared.attach(ble: ble)
-    DatabaseMaintenance.shared.attach(ble: ble, sport: sport, smartWake: smartWake)
+    StrapLabController.shared.attach(ble: ble, export: whoopLabExport)
+    DatabaseMaintenance.shared.attach(ble: ble, sport: sport, smartWake: smartWake, export: whoopLabExport)
     HealthDataStore.diagnosticLog = { [weak ble] title, body in ble?.record(source: "health.packet_inputs", title: title, body: body) }
     // launched by iOS in the background (Bluetooth restore): no scene phase change will say so
     AppForegroundState.set(background: UIApplication.shared.applicationState == .background)

@@ -25,7 +25,7 @@ import SwiftUI
 //
 // 3. Autopilot (Marwan, 7 Dec: "arrange-toi pour que je n'aie rien à faire"): both run by themselves,
 //    see `autopilotTick`; the lever that gives R-R in motion is adopted with every movement capture.
-//    Scripts/renew-ios-app.sh copies Documents/strap_lab to the Mac (.lab-results/, git-ignored).
+//    Every file is also written to the whoop-lab data folder (iCloud Drive), under strap_lab/.
 
 // MARK: - Tap on the BLE stream (thread-safe, used only while an experiment window is open)
 
@@ -209,13 +209,16 @@ final class StrapLabController: ObservableObject {
   private var lastWindowEnd = Date.distantPast
   private var lastProbe = Date.distantPast
   private var bag = Set<AnyCancellable>()
+  /// the whoop-lab folder (iCloud Drive) chosen for the raw export: lab files are copied to <folder>/strap_lab
+  private weak var export: WhoopLabAutoExport?
 
   private weak var ble: GooseBLEClient?
   private var waiting: (seq: UInt8, cont: CheckedContinuation<GooseDebugCommandResponse?, Never>)?
   private var stopRequested = false
 
-  func attach(ble: GooseBLEClient) {
+  func attach(ble: GooseBLEClient, export: WhoopLabAutoExport? = nil) {
     self.ble = ble
+    self.export = export
     windows = loadWindows()
     refreshAutopilotStatus()
     Timer.publish(every: 30, tolerance: 5, on: .main, in: .common).autoconnect()
@@ -644,6 +647,19 @@ final class StrapLabController: ObservableObject {
           let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return }
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? data.write(to: url, options: .atomic)
+    mirror(data, name: url.lastPathComponent)
+  }
+
+  /// Same file in whoop-lab/strap_lab, so every result lands in the one data folder without the Mac.
+  private func mirror(_ data: Data, name: String) {
+    guard let folder = export?.resolveFolder() else { return }
+    let dir = folder.appendingPathComponent("strap_lab", isDirectory: true)
+    DispatchQueue.global(qos: .utility).async {
+      guard folder.startAccessingSecurityScopedResource() else { return }
+      defer { folder.stopAccessingSecurityScopedResource() }
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      try? WhoopLabAutoExport.coordinatedWrite(data, to: dir.appendingPathComponent(name))
+    }
   }
 
   private func refreshAutopilotStatus() {
@@ -693,6 +709,7 @@ final class StrapLabController: ObservableObject {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     if (try? data.write(to: url, options: .atomic)) != nil {
       lastFile = url
+      mirror(data, name: url.lastPathComponent)
       ble?.record(source: "strap_lab", title: "saved", body: url.path)
     }
   }
