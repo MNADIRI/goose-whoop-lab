@@ -114,10 +114,15 @@ final class NightOpticsController: ObservableObject {
     let night = nights.first { $0.night == Self.nightKey(now) }
     let planEvery: TimeInterval = night?.on == true ? 60 : 600
     if Date().timeIntervalSince(lastPlanAt) > planEvery { plan() }
-    // frames still arriving well after the last OFF: the strap kept recording
-    let lastOff = windows.compactMap(\.off_at).max() ?? (defaults.object(forKey: Key.since) as? Int ?? now)
-    if onUntil == nil, let r = r20LastTs, r > lastOff + 300, pending == nil {
+    // frames still arriving well after the last OFF: the strap kept recording. Only during a test
+    // night: the sport sessions' optical stream (107/108) also writes R20 to the history, and on
+    // 9 Dec this check sent the OFF set (153, 108, 107) every 10 s from 06:26 on, cutting the
+    // session's optical stream; the forced OFF also counts as the last OFF so it cannot loop.
+    let forcedOff = defaults.integer(forKey: "nightOptics.forcedOffAt")
+    let lastOff = max(windows.compactMap(\.off_at).max() ?? (defaults.object(forKey: Key.since) as? Int ?? now), forcedOff)
+    if night != nil, onUntil == nil, let r = r20LastTs, r > lastOff + 300, pending == nil {
       ble?.record(level: .warn, source: "night_optics", title: "r20.still_recording", body: "last frame \(r), last off \(lastOff)")
+      defaults.set(now, forKey: "nightOptics.forcedOffAt")
       onUntil = now
       send(on: false)
       return
