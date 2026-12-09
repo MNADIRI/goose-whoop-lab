@@ -77,3 +77,10 @@ Un levier est jugé utile si `rr` en mouvement > 0 avec `moving_frames` élevé,
   placement des battements est bruité de quelques dizaines de ms. Le RMSSD au repos est plus haut que celui du bracelet
   (62–75 contre 55 ms). Il est utilisable pour la FC battement par battement et les tendances, pas pour une VFC fine
   pendant l'effort.
+- **Sélection par fenêtre (9 déc. 2026).** Six candidats par fenêtre de 8 s (pas de 4 s) : vert A (LED 1 → PD3), vert
+  B (LED 4 → PD4), A+B, chacun brut ou nettoyé par régression sur l'accéléromètre **et** le gyroscope. On garde celui
+  dont la part spectrale autour de la FC du bracelet (et de son harmonique) est la plus forte, normalisé, puis recollé
+  par recouvrement triangulaire. Le nettoyage n'est appliqué que quand il aide : appliqué partout, il dégradait les
+  passages immobiles. Le canal IR de contact (bloc 4) n'est **pas** utilisé comme régresseur : il porte lui aussi le
+  pouls et le retirait (battements plausibles à l'arrêt : 59 → 41 %). Rejeu du 12 nov. : 51 à 95 % de couverture par
+  minute. `physio.rr_optical.cleaned_windows_pct` donne la part des fenêtres où un candidat nettoyé a gagné.

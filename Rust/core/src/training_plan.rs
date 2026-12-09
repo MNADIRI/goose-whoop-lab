@@ -298,7 +298,7 @@ pub fn key_of(dn: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn dn_of_key(k: &str) -> Option<i64> {
+pub fn dn_of_key(k: &str) -> Option<i64> {
     let p: Vec<i64> = k.split('-').filter_map(|x| x.parse().ok()).collect();
     (p.len() == 3).then(|| days_from_civil(p[0], p[1], p[2]))
 }
@@ -1073,6 +1073,8 @@ fn load_actuals(conn: &Connection, from_dn: i64, off: i64, ph: &Physio) -> Goose
                                    "hrr60": m["physio"]["hrr60"], "hr_end": m["physio"]["hr_end"], "rmssd_recovery": m["physio"]["rmssd_recovery"],
                                    "cadence": m["cadence"]["mean_spm"], "elev_gain_m": m["gps"]["elev_gain_m"],
                                    "best": m["best"],
+                                   "dfa": {"vt1_hr": m["physio"]["dfa"]["vt1_hr"], "vt2_hr": m["physio"]["dfa"]["vt2_hr"], "reliable": m["physio"]["dfa"]["reliable"],
+                                           "verified": m["physio"]["dfa"]["verified"], "windows_valid": m["physio"]["dfa"]["windows_valid"]},
                                    "series": {"t": m["series"]["t"], "pace": m["series"]["pace"], "hr": m["series"]["hr"], "alt": m["series"]["alt"]}}));
             }
             Some("musculation") => a.strength = true,
@@ -2134,6 +2136,16 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         i.conn.execute("INSERT OR REPLACE INTO training_state (key, value) VALUES ('settings', ?1)", [serde_json::to_string(&st).unwrap_or_default()])?;
     }
     let ph = Physio { rest: rest_hr, hrmax, lthr };
+    // aerobic threshold from DFA-α1 (sport/dfa.rs): median of the last 5 runs where it was reliable
+    let vt1_runs: Vec<f64> = recent_runs.iter().rev().filter(|r| r["dfa"]["reliable"] == true).filter_map(|r| r["dfa"]["vt1_hr"].as_f64()).take(5).collect();
+    let vt1_hr = median(&vt1_runs).filter(|v| *v > 0.70 * lthr && *v < lthr);
+    let vt1_unverified: Vec<f64> = recent_runs.iter().rev().filter(|r| r["dfa"]["reliable"] != true).filter_map(|r| r["dfa"]["vt1_hr"].as_f64()).take(5).collect();
+    let aerobic_threshold = json!({
+        "hr": vt1_hr.map(|v| v.round()), "runs": vt1_runs.len(),
+        "unverified_hr": median(&vt1_unverified).map(|v| v.round()), "unverified_runs": vt1_unverified.len(),
+        "used_for_easy_zone": vt1_hr.is_some(),
+        "method": "DFA-α1 = 0.75 (HRVT1, Rogers 2021), median of the last 5 runs with verified beats; caps the top of the easy zone",
+    });
     // heart rate at equal speed, run by run, against the runs of the 6 previous weeks
     let all_runs: Vec<&Value> = actuals.values().flat_map(|a| a.runs.iter()).collect();
     let mut hr_resp = serde_json::Map::new();
@@ -2228,7 +2240,15 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let v = vdot?;
         Some(if s.ambitious { traj(w).map_or(v, |t| v.max(t.min(v + 2.0))) } else { v })
     };
-    let paces_for = |w: f64| { let tv = train_vdot(w).map(|v| round(v, 1)); paces(tv, lthr, hrmax, tv.map(|v| race_time(v, d_m) / s.distance_km), goal_pace) };
+    let paces_for = |w: f64| {
+        let tv = train_vdot(w).map(|v| round(v, 1));
+        let mut p = paces(tv, lthr, hrmax, tv.map(|v| race_time(v, d_m) / s.distance_km), goal_pace);
+        // endurance stays under the measured aerobic threshold
+        if let Some(v) = vt1_hr.filter(|v| *v >= p.easy.hr.0 + 3.0) {
+            p.easy.hr.1 = p.easy.hr.1.min(v.round());
+        }
+        p
+    };
     let p = paces_for(((week0 - plan_monday) / 7) as f64);
     let calibration = json!({
         "done": calibrated && !provisional, "provisional": provisional, "gps_runs": run_obs, "runs_needed": 3, "has_race": s.result.is_some(),
@@ -2712,6 +2732,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         "goal": goal,
         "fitness": fitness,
         "zones": zones_json,
+        "aerobic_threshold": aerobic_threshold,
         "predictions": predictions,
         "phase": {"id": phase, "name": phase_name(phase), "weeks_out": weeks_out, "week_index": week_index, "recovery_week": week["recovery_week"]},
         "phases": phases,
@@ -2889,6 +2910,7 @@ mod tests {
                 skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: n["asleep_min"].as_f64(), need_min: 480.0,
                 trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: None, morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
                 sleep_score: n["sleep_score"]["quality_score"].as_f64(), energy: ck.and_then(|c| c.0), legs: ck.and_then(|c| c.1),
+                vascular: None,
             }
         }).collect();
         let mut out = days.clone();

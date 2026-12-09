@@ -5,11 +5,19 @@
 //! (cmds 107 + 108, R20, 25 samples/s per channel) keeps running in motion, so the beats are taken
 //! from it here:
 //!
-//! 1. green channel (block 0 A, LED 1 → PD 3, the most pulsatile), inverted so systole is a peak,
-//!    high-passed (1.5 s moving mean) and lightly smoothed;
-//! 2. motion removed by least squares on the accelerometer (3 axes + their derivatives, 25 Hz,
+//! 1. both green paths (block 0 A: LED 1 → PD 3, block 0 B: LED 4 → PD 4), each relative to its
+//!    level, inverted so systole is a peak, high-passed (1.5 s moving mean) and lightly smoothed;
+//! 2. six candidates per 60 s piece: A, B, A + B, and each with the motion removed by least squares
+//!    on the IMU (accelerometer and gyroscope, 3 axes each, plus the accelerometer derivatives,
 //!    8 s windows, 50 % overlap), after finding the lag between the two clocks (±1 s);
-//! 3. beats picked one period at a time around the strap's own heart rate (packet 40 keeps an
+//! 3. per 8 s window (50 % overlap) the candidate whose spectrum is the most concentrated at the
+//!    strap's heart rate and its harmonic is kept (9 Dec 2026, walk of 12 Nov and windows of 9 Dec:
+//!    plausible intervals 20 → 29 % and 16 → 26 % of the beats in motion, 48 → 64 % still; the
+//!    regression alone damaged the pulse when the wrist was still, so it is now one candidate
+//!    among six instead of always applied). The infrared contact channel (block 4) is not used as
+//!    a motion reference: its near path pulses in phase with the green one and the regression
+//!    removed the pulse with the artefact (plausible intervals 59 → 41 % still);
+//! 4. beats picked one period at a time around the strap's own heart rate (packet 40 keeps an
 //!    accurate rate in motion): the highest local maximum in [0.75 T, 1.25 T] after the previous
 //!    beat on the slope of the pulse (steepest systolic upstroke), timed by parabolic interpolation (25 Hz → a few ms), kept when it stands out of the
 //!    local noise; a missing beat breaks the chain (no interval across it).
@@ -31,8 +39,10 @@ pub struct MotionBeats {
     pub rr: Vec<(f64, f64)>,
     pub expected_beats: f64,
     pub seconds: f64,
-    /// share of the signal variance removed by the accelerometer regression
+    /// share of the signal variance removed by the IMU regression (green A)
     pub motion_removed: f64,
+    /// share of the 8 s windows where a motion-cleaned candidate won
+    pub cleaned_windows: f64,
 }
 
 impl MotionBeats {
@@ -41,9 +51,10 @@ impl MotionBeats {
     }
 }
 
-/// Green samples (time, value) from live or history R20 frames (full frames, header and CRC
-/// included). Sample i of a frame is at ts + phase/32768 + i/25 (docs/SENSORS.md §4d).
-pub fn green_from_frames(frames: &[Vec<u8>]) -> Vec<(f64, f64)> {
+/// Green samples (time, path A, path B) from live or history R20 frames (full frames, header and
+/// CRC included). Sample i of a frame is at ts + phase/32768 + i/25 (docs/SENSORS.md §4d). Path B
+/// is NaN when the frame does not carry it.
+pub fn green_from_frames(frames: &[Vec<u8>]) -> Vec<(f64, f64, f64)> {
     use crate::whoop5_records::{decode_r20, HEADER_LEN};
     let mut out = Vec::new();
     for f in frames {
@@ -53,8 +64,10 @@ pub fn green_from_frames(frames: &[Vec<u8>]) -> Vec<(f64, f64)> {
         let Some(r) = decode_r20(&f[HEADER_LEN..f.len() - 4]) else { continue };
         let phase = f64::from(u16::from_le_bytes([f[19], f[20]])) / 32768.0;
         let Some(b) = r.blocks.first() else { continue };
+        let other = b.slots.get(1).map(|s| &s.samples);
         for (i, v) in b.slots[0].samples.iter().enumerate() {
-            out.push((r.ts as f64 + phase + i as f64 / FS, f64::from(*v)));
+            let vb = other.and_then(|o| o.get(i)).map_or(f64::NAN, |x| f64::from(*x));
+            out.push((r.ts as f64 + phase + i as f64 / FS, f64::from(*v), vb));
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -65,7 +78,7 @@ pub fn green_from_frames(frames: &[Vec<u8>]) -> Vec<(f64, f64)> {
 /// Green samples over [from, to): live frames kept by the sport engine (`sport_optical`) and R20
 /// stored from history or captures (`whoop5_r20_slot`, whole seconds: its sub-second phase is lost,
 /// the lag search of the motion step absorbs it).
-pub fn load_green(conn: &rusqlite::Connection, from: f64, to: f64) -> crate::GooseResult<Vec<(f64, f64)>> {
+pub fn load_green(conn: &rusqlite::Connection, from: f64, to: f64) -> crate::GooseResult<Vec<(f64, f64, f64)>> {
     use rusqlite::{params, OptionalExtension};
     let has = |name: &str| -> crate::GooseResult<bool> {
         Ok(conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", [name], |_| Ok(true)).optional()?.unwrap_or(false))
@@ -77,12 +90,17 @@ pub fn load_green(conn: &rusqlite::Connection, from: f64, to: f64) -> crate::Goo
         out = green_from_frames(&frames);
     }
     if out.is_empty() && has("whoop5_r20_slot")? {
-        let mut st = conn.prepare_cached("SELECT ts, samples FROM whoop5_r20_slot WHERE ts >= ?1 AND ts < ?2 AND block = 0 AND slot = 'a' ORDER BY ts")?;
-        let rows = st.query_map(params![from.floor() as i64, to.ceil() as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut st = conn.prepare_cached("SELECT ts, slot, samples FROM whoop5_r20_slot WHERE ts >= ?1 AND ts < ?2 AND block = 0 ORDER BY ts, slot")?;
+        let rows = st.query_map(params![from.floor() as i64, to.ceil() as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
+        let mut by: BTreeMap<i64, [Vec<f64>; 2]> = BTreeMap::new();
         for row in rows {
-            let (ts, b) = row?;
-            for (i, c) in b.chunks_exact(4).enumerate() {
-                out.push((ts as f64 + i as f64 / FS, f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]]))));
+            let (ts, slot, b) = row?;
+            let k = usize::from(slot != "a");
+            by.entry(ts).or_default()[k] = b.chunks_exact(4).map(|c| f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        }
+        for (ts, [a, b]) in by {
+            for (i, v) in a.iter().enumerate() {
+                out.push((ts as f64 + i as f64 / FS, *v, b.get(i).copied().unwrap_or(f64::NAN)));
             }
         }
     }
@@ -107,23 +125,25 @@ fn highpass(x: &[f64]) -> Vec<f64> {
     moving_mean(&d, 1)
 }
 
-/// accelerometer resampled on the optical sample times (mean of the IMU samples within ±20 ms)
-fn accel_at(imu: &Imu, times: &[f64]) -> Option<[Vec<f64>; 3]> {
+/// IMU resampled on the optical sample times (mean of the IMU samples within ±20 ms): accelerometer
+/// x, y, z then gyroscope x, y, z
+fn imu_at(imu: &Imu, times: &[f64]) -> Option<[Vec<f64>; 6]> {
     if imu.t.len() < 2 {
         return None;
     }
-    let mut out: [Vec<f64>; 3] = Default::default();
+    let mut out: [Vec<f64>; 6] = Default::default();
+    let chan = |c: usize, k: usize| if c < 3 { imu.a[c][k] } else { imu.g[c - 3].get(k).copied().unwrap_or(0.0) };
     let mut j = 0usize;
     for &t in times {
         while j < imu.t.len() && imu.t[j] < t - 0.02 {
             j += 1;
         }
         let mut k = j;
-        let mut s = [0.0; 3];
+        let mut s = [0.0; 6];
         let mut n = 0.0;
         while k < imu.t.len() && imu.t[k] <= t + 0.02 {
-            for a in 0..3 {
-                s[a] += imu.a[a][k];
+            for (c, v) in s.iter_mut().enumerate() {
+                *v += chan(c, k);
             }
             n += 1.0;
             k += 1;
@@ -134,19 +154,19 @@ fn accel_at(imu: &Imu, times: &[f64]) -> Option<[Vec<f64>; 3]> {
             if (imu.t[near] - t).abs() > 0.5 {
                 return None;
             }
-            for a in 0..3 {
-                out[a].push(imu.a[a][near]);
+            for (c, o) in out.iter_mut().enumerate() {
+                o.push(chan(c, near));
             }
         } else {
-            for a in 0..3 {
-                out[a].push(s[a] / n);
+            for (c, o) in out.iter_mut().enumerate() {
+                o.push(s[c] / n);
             }
         }
     }
     Some(out)
 }
 
-/// least squares y ≈ X b (columns of X), by the normal equations (≤ 7 columns)
+/// least squares y ≈ X b (columns of X), by the normal equations (≤ 12 columns)
 fn regress(y: &[f64], cols: &[&[f64]]) -> Option<Vec<f64>> {
     let k = cols.len();
     let mut a = vec![vec![0.0; k + 1]; k];
@@ -180,18 +200,21 @@ fn shifted(x: &[f64], lag: isize) -> Vec<f64> {
     (0..n).map(|i| x[(i - lag).clamp(0, n - 1) as usize]).collect()
 }
 
-/// Removes the part of `x` explained by the accelerometer (per 8 s window, overlap-added).
-/// Returns the cleaned signal and the share of variance removed.
-fn cancel_motion(x: &[f64], acc: &[Vec<f64>; 3]) -> (Vec<f64>, f64) {
+/// Removes the part of `x` explained by the IMU (per 8 s window, overlap-added): the six channels
+/// high-passed, plus the derivatives of the accelerometer. Returns the cleaned signal and the share
+/// of variance removed.
+fn cancel_motion(x: &[f64], imu: &[Vec<f64>; 6]) -> (Vec<f64>, f64) {
     let n = x.len();
     let win = (8.0 * FS) as usize;
     if n < win {
         return (x.to_vec(), 0.0);
     }
-    let base: Vec<Vec<f64>> = acc.iter().map(|a| highpass(a)).collect();
+    // a channel that never moves (gyroscope absent) adds nothing to the fit
+    let base: Vec<Vec<f64>> = imu.iter().map(|a| highpass(a)).filter(|a| a.iter().any(|v| v.abs() > 1e-9)).collect();
+    let n_acc = base.len().min(3);
     let run = |lag: isize| -> (Vec<f64>, f64) {
         let mut regs: Vec<Vec<f64>> = base.iter().map(|a| shifted(a, lag)).collect();
-        for a in 0..3 {
+        for a in 0..n_acc {
             let d: Vec<f64> = (0..n).map(|i| if i == 0 { 0.0 } else { regs[a][i] - regs[a][i - 1] }).collect();
             regs.push(d);
         }
@@ -296,10 +319,49 @@ fn pick(times: &[f64], y: &[f64], hr: &BTreeMap<i64, f64>, out: &mut MotionBeats
     }
 }
 
-/// Beats in motion over [from, to): optical samples, IMU, strap heart rate (bpm per second).
-pub fn motion_beats(green: &[(f64, f64)], imu: &Imu, hr: &BTreeMap<i64, f64>) -> MotionBeats {
+/// Power of `y` concentrated at the heart rate (± 0.15 Hz) and its first harmonic (± 0.2 Hz), as a
+/// share of the power between 0.5 and 5 Hz (Hann window, 0.025 Hz grid).
+fn hr_band_share(y: &[f64], f0: f64) -> f64 {
+    let n = y.len();
+    if n < 16 {
+        return 0.0;
+    }
+    let w: Vec<f64> = (0..n).map(|i| {
+        let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+        h * y[i]
+    }).collect();
+    let (mut band, mut total) = (0.0, 0.0);
+    let mut f = 0.5;
+    while f <= 5.0 {
+        let (mut re, mut im) = (0.0, 0.0);
+        let step = 2.0 * std::f64::consts::PI * f / FS;
+        for (i, v) in w.iter().enumerate() {
+            re += v * (step * i as f64).cos();
+            im -= v * (step * i as f64).sin();
+        }
+        let p = re * re + im * im;
+        total += p;
+        if (f - f0).abs() < 0.15 || (f - 2.0 * f0).abs() < 0.2 {
+            band += p;
+        }
+        f += 0.025;
+    }
+    if total > 0.0 { band / total } else { 0.0 }
+}
+
+/// level-relative signal (x / mean − 1), so both green paths and their sum share one scale
+fn relative(x: &[f64]) -> Vec<f64> {
+    let m = x.iter().sum::<f64>() / x.len().max(1) as f64;
+    if m.abs() > 1.0 { x.iter().map(|v| v / m - 1.0).collect() } else { x.iter().map(|v| v - m).collect() }
+}
+
+/// Beats in motion over [from, to): optical samples (time, green A, green B), IMU, strap heart rate
+/// (bpm per second).
+pub fn motion_beats(green: &[(f64, f64, f64)], imu: &Imu, hr: &BTreeMap<i64, f64>) -> MotionBeats {
     let mut out = MotionBeats::default();
-    let mut removed_w = 0.0;
+    let (mut removed_w, mut windows, mut cleaned) = (0.0, 0.0, 0.0);
+    let piece = (60.0 * FS) as usize;
+    let win = (8.0 * FS) as usize;
     let mut start = 0usize;
     while start < green.len() {
         let mut end = start + 1;
@@ -308,21 +370,80 @@ pub fn motion_beats(green: &[(f64, f64)], imu: &Imu, hr: &BTreeMap<i64, f64>) ->
         }
         let seg = &green[start..end];
         start = end;
-        if seg.len() < (10.0 * FS) as usize {
-            continue;
+        // 60 s pieces: the IMU then serves wherever it exists, and a short tail joins the last piece
+        let mut bounds: Vec<(usize, usize)> = (0..seg.len()).step_by(piece).map(|a| (a, (a + piece).min(seg.len()))).collect();
+        if bounds.len() > 1 && bounds.last().is_some_and(|(a, b)| b - a < (10.0 * FS) as usize) {
+            let (_, b) = bounds.pop().unwrap();
+            bounds.last_mut().unwrap().1 = b;
         }
-        let times: Vec<f64> = seg.iter().map(|s| s.0).collect();
-        let x: Vec<f64> = highpass(&seg.iter().map(|s| -s.1).collect::<Vec<_>>());
-        let (y, removed) = match accel_at(imu, &times) {
-            Some(acc) => cancel_motion(&x, &acc),
-            None => (x, 0.0),
-        };
-        out.seconds += seg.len() as f64 / FS;
-        removed_w += removed * seg.len() as f64 / FS;
-        pick(&times, &y, hr, &mut out);
+        for (a, b) in bounds {
+            let seg = &seg[a..b];
+            if seg.len() < (10.0 * FS) as usize {
+                continue;
+            }
+            let n = seg.len();
+            let times: Vec<f64> = seg.iter().map(|s| s.0).collect();
+            let ra = relative(&seg.iter().map(|s| s.1).collect::<Vec<_>>());
+            let has_b = seg.iter().all(|s| s.2.is_finite());
+            let mut cands: Vec<(bool, Vec<f64>)> = vec![(false, highpass(&ra.iter().map(|v| -v).collect::<Vec<_>>()))];
+            if has_b {
+                let rb = relative(&seg.iter().map(|s| s.2).collect::<Vec<_>>());
+                cands.push((false, highpass(&rb.iter().map(|v| -v).collect::<Vec<_>>())));
+                cands.push((false, highpass(&ra.iter().zip(&rb).map(|(x, y)| -(x + y)).collect::<Vec<_>>())));
+            }
+            if let Some(m) = imu_at(imu, &times) {
+                let k = cands.len();
+                for c in 0..k {
+                    let (y, removed) = cancel_motion(&cands[c].1, &m);
+                    if c == 0 {
+                        removed_w += removed * n as f64 / FS;
+                    }
+                    cands.push((true, y));
+                }
+            }
+            // per 8 s window, the candidate most concentrated at the strap's rate, scaled to unit
+            // power and overlap-added with triangular weights
+            let mut y = vec![0.0; n];
+            let mut wsum = vec![0.0; n];
+            let mut s0 = 0usize;
+            loop {
+                let e = (s0 + win).min(n);
+                let rates: Vec<f64> = (times[s0].floor() as i64..=times[e - 1].floor() as i64).filter_map(|t| hr.get(&t).copied()).filter(|h| (35.0..220.0).contains(h)).collect();
+                let best = if rates.is_empty() {
+                    0
+                } else {
+                    let f0 = rates.iter().sum::<f64>() / rates.len() as f64 / 60.0;
+                    (0..cands.len()).max_by(|&p, &q| hr_band_share(&cands[p].1[s0..e], f0).total_cmp(&hr_band_share(&cands[q].1[s0..e], f0))).unwrap_or(0)
+                };
+                windows += 1.0;
+                if cands[best].0 {
+                    cleaned += 1.0;
+                }
+                let part = &cands[best].1[s0..e];
+                let sd = (part.iter().map(|v| v * v).sum::<f64>() / part.len() as f64).sqrt().max(1e-12);
+                for i in s0..e {
+                    let pos = (i - s0) as f64 / (e - s0) as f64;
+                    let w = 1.0 - (2.0 * pos - 1.0).abs() + 1e-3;
+                    y[i] += w * cands[best].1[i] / sd;
+                    wsum[i] += w;
+                }
+                if e == n {
+                    break;
+                }
+                s0 += win / 2;
+            }
+            for i in 0..n {
+                y[i] /= wsum[i];
+            }
+            out.seconds += n as f64 / FS;
+            pick(&times, &y, hr, &mut out);
+        }
     }
     if out.seconds > 0.0 {
         out.motion_removed = removed_w / out.seconds;
+    }
+    if windows > 0.0 {
+        out.cleaned_windows = cleaned / windows;
     }
     out
 }
@@ -337,7 +458,10 @@ mod tests {
     fn ppg_motion_real() {
         let path = std::env::var("GOOSE_DB").expect("GOOSE_DB");
         let conn = rusqlite::Connection::open(path).unwrap();
-        let (from, to): (f64, f64) = conn.query_row("SELECT MIN(ts), MAX(ts) + 1 FROM whoop5_r20_slot", [], |r| Ok((r.get::<_, i64>(0)? as f64, r.get::<_, i64>(1)? as f64))).unwrap();
+        let (mut from, mut to): (f64, f64) = conn.query_row("SELECT MIN(ts), MAX(ts) + 1 FROM whoop5_r20_slot", [], |r| Ok((r.get::<_, i64>(0)? as f64, r.get::<_, i64>(1)? as f64))).unwrap();
+        // GOOSE_FROM / GOOSE_TO (unix seconds) narrow the replay to one capture
+        if let Some(v) = std::env::var("GOOSE_FROM").ok().and_then(|v| v.parse().ok()) { from = v; }
+        if let Some(v) = std::env::var("GOOSE_TO").ok().and_then(|v| v.parse().ok()) { to = v; }
         let green = load_green(&conn, from, to).unwrap();
         let mut imu = Imu::default();
         for r in crate::whoop5_store::load_r21(&conn, from, to).unwrap() {
@@ -363,7 +487,7 @@ mod tests {
         // per minute: optical beats vs the strap's own intervals
         let mut t = from;
         while t < to {
-            let g: Vec<(f64, f64)> = green.iter().copied().filter(|s| s.0 >= t && s.0 < t + 60.0).collect();
+            let g: Vec<(f64, f64, f64)> = green.iter().copied().filter(|s| s.0 >= t && s.0 < t + 60.0).collect();
             if g.len() > 500 {
                 let mb = motion_beats(&g, &imu, &hr);
                 let moving = {
@@ -398,7 +522,7 @@ mod tests {
             beats.iter().map(|b| { let d = t - b; if (-0.05..0.25).contains(&d) { (-(d - 0.05).powi(2) / 0.004).exp() } else { 0.0 } }).sum::<f64>()
         };
         let swing = |t: f64| (2.0 * std::f64::consts::PI * 1.4 * t).sin();
-        let green: Vec<(f64, f64)> = (0..n).map(|i| { let t = i as f64 / FS; (t0 + t, -(pulse(t) + 4.0 * swing(t - 0.12))) }).collect();
+        let green: Vec<(f64, f64, f64)> = (0..n).map(|i| { let t = i as f64 / FS; (t0 + t, 1000.0 - (pulse(t) + 4.0 * swing(t - 0.12)), f64::NAN) }).collect();
         let mut imu = Imu::default();
         for i in 0..(secs * 100.0) as usize {
             let t = i as f64 / 100.0;

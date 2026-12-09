@@ -2564,6 +2564,18 @@ fn handle_bridge_request_inner(request: BridgeRequest) -> BridgeResponse {
             .and_then(|args| crate::body_comp::delete(&args))
             .map(|value| bridge_ok(&request.request_id, value))
             .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "bp.trend" => request_args::<crate::blood_pressure::TrendArgs>(&request)
+            .and_then(|args| crate::blood_pressure::trend_db(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "bp.add_cuff" => request_args::<crate::blood_pressure::AddCuffArgs>(&request)
+            .and_then(|args| crate::blood_pressure::add_cuff(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
+        "bp.delete_cuff" => request_args::<crate::blood_pressure::DeleteCuffArgs>(&request)
+            .and_then(|args| crate::blood_pressure::delete_cuff(&args))
+            .map(|value| bridge_ok(&request.request_id, value))
+            .unwrap_or_else(|error| bridge_error(&request.request_id, "method_error", error)),
         "sport.backfill" => request_args::<crate::sport::BackfillArgs>(&request)
             .and_then(|args| crate::sport::backfill(&args))
             .map(|value| bridge_ok(&request.request_id, value))

@@ -535,6 +535,10 @@ final class GooseBLEClient: NSObject, ObservableObject {
     let syncIfNeeded: Bool
   }
 
+  /// command numbers whose OFF must not be sent right now (set by GooseAppModel: the optical stream
+  /// stays on at night and during sport sessions, 9 Dec)
+  static var opticalOffBlocked: () -> Set<UInt8> = { [] }
+
   struct SensorStreamCommandKind {
     let commandNumber: UInt8
     let payload: [UInt8]

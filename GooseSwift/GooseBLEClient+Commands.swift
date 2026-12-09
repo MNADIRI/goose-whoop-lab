@@ -369,6 +369,15 @@ extension GooseBLEClient {
     requestedStatus: String,
     updatePhysiologyStatus: Bool = true
   ) {
+    // optical stream kept on (night 21 h -> 10 h, sport sessions): its OFF commands are dropped here,
+    // whoever sends them (sport end, overnight guard, debug stop, ...); NightOptics closes the night by day
+    let keep = Self.opticalOffBlocked()
+    let dropped = commands.filter { keep.contains($0.commandNumber) && $0.payload.last == 0 }
+    let commands = commands.filter { !(keep.contains($0.commandNumber) && $0.payload.last == 0) }
+    if !dropped.isEmpty {
+      record(source: "ble.sensor", title: "optical.off.kept_on", body: dropped.map(\.name).joined(separator: ","))
+      if commands.isEmpty { return }
+    }
     guard !isHistoricalSyncing else {
       // sent as soon as the sync ends instead of being lost: a dropped "off" left the sensors running,
       // a dropped "on" left a session without heart rate (8 Dec audit)

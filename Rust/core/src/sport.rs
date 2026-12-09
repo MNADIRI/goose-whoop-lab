@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::dsp::{mean, median, percentile, round};
 use crate::GooseResult;
 
+pub mod dfa;
 pub mod heat;
 pub mod metrics;
 pub mod ppg_motion;

@@ -6,7 +6,9 @@ Rust: `Rust/core/src/health_indices.rs` (`recovery_v3`), `Rust/core/src/training
 
 ## 1. Recovery v3 (`indices.recovery`; v2 kept as `indices.recovery_v2`)
 
-Every signal is a z-score against the person's own history (previous ≤ 30 nights), never a population norm.
+Every signal is a z-score against the person's own history (previous ≤ 30 nights), never a population norm. From 7
+nights of history the z is robust (median and 1.4826 × MAD, analysis v20): one aberrant night no longer shifts the
+reference.
 
 | Signal | Weight | Direction | Literature |
 |---|---|---|---|
@@ -21,6 +23,15 @@ Every signal is a z-score against the person's own history (previous ≤ 30 nigh
 | Skin temperature above baseline (> 0.5 SD) | 0.03 | only upward deviations | Mishra 2020 |
 | HR recovery 60 s after the latest effort | 0.03 | higher = better | Lamberts 2011, Daanen 2012 |
 | Morning check-in: energy + legs (1–5) | 0.15 | ((e−3)+(l−3))/2 × 1.2 | Saw 2016, Hooper & Mackinnon 1995 |
+| Vascular: night diastolic delay adjusted on HR, respiration and HRV (`blood_pressure.rs`) | 0 (shadow) → 0.04 | longer = better | Vlachopoulos 2005 |
+
+**Validation on the person (`recovery_validation`, analysis v20).** The criterion is the morning check-in (energy +
+legs), the one signal the strap does not measure (Saw 2016). For each component: Pearson r between its z and the
+check-in over the days that have both, the components of each day being computed with the history up to that day only.
+From 30 paired days the weight is multiplied by 1 + 2 r n / (n + 60), bounded 0.5–1.5 (the day's own weights use only
+the days before it). The vascular component stays in shadow (weight 0, shown) until its partial r with the check-in,
+night HRV held constant, reaches 0.30 over ≥ 30 days; it then counts 0.04. The full report is `recovery_validation`
+at the top of the analysis. 8 check-ins on 8 Dec: nothing moves yet.
 
 Weighted mean of the available z (clamped ±3, weights renormalised), score = 100 / (1 + e^(−1.6 (z + 0.3))) so z = 0 → 62.
 Caps: early-warning "alert" → 33, "watch" → 60, < 5 h of sleep → 50, HRV ≤ −2 SD with resting HR ≥ +1 SD → 40. No score

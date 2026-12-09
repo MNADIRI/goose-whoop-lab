@@ -57,6 +57,7 @@
 			D1000000000000000BC00005 /* NightOptics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000BC00005 /* NightOptics.swift */; };
 			D1000000000000000BC00099 /* StrapLab.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000BC00099 /* StrapLab.swift */; };
 			D1000000000000000BC00006 /* DatabaseMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000BC00006 /* DatabaseMaintenance.swift */; };
+			D1000000000000000BC000B1 /* BloodPressure.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000BC000B1 /* BloodPressure.swift */; };
 			D1000000000000000BC00001 /* BodyComposition.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000BC00001 /* BodyComposition.swift */; };
 			D10000000000000000F11600 /* FormeIndicatorsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000F11600 /* FormeIndicatorsView.swift */; };
 			D10000000000000000F11700 /* FormeSessionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000F11700 /* FormeSessionViews.swift */; };
@@ -225,6 +226,7 @@
 			D2000000000000000BC00005 /* NightOptics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NightOptics.swift; sourceTree = "<group>"; };
 			D2000000000000000BC00099 /* StrapLab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StrapLab.swift; sourceTree = "<group>"; };
 			D2000000000000000BC00006 /* DatabaseMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseMaintenance.swift; sourceTree = "<group>"; };
+			D2000000000000000BC000B1 /* BloodPressure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BloodPressure.swift; sourceTree = "<group>"; };
 			D2000000000000000BC00001 /* BodyComposition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BodyComposition.swift; sourceTree = "<group>"; };
 			D20000000000000000F11600 /* FormeIndicatorsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeIndicatorsView.swift; sourceTree = "<group>"; };
 			D20000000000000000F11700 /* FormeSessionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormeSessionViews.swift; sourceTree = "<group>"; };
@@ -433,6 +435,7 @@
 				D2000000000000000BC00005 /* NightOptics.swift */,
 				D2000000000000000BC00099 /* StrapLab.swift */,
 				D2000000000000000BC00006 /* DatabaseMaintenance.swift */,
+				D2000000000000000BC000B1 /* BloodPressure.swift */,
 				D2000000000000000BC00001 /* BodyComposition.swift */,
 				D20000000000000000F11600 /* FormeIndicatorsView.swift */,
 				D20000000000000000F11700 /* FormeSessionViews.swift */,
@@ -764,6 +767,7 @@
 				D1000000000000000BC00005 /* NightOptics.swift in Sources */,
 				D1000000000000000BC00099 /* StrapLab.swift in Sources */,
 				D1000000000000000BC00006 /* DatabaseMaintenance.swift in Sources */,
+				D1000000000000000BC000B1 /* BloodPressure.swift in Sources */,
 				D1000000000000000BC00001 /* BodyComposition.swift in Sources */,
 				D10000000000000000F11600 /* FormeIndicatorsView.swift in Sources */,
 				D10000000000000000F11700 /* FormeSessionViews.swift in Sources */,

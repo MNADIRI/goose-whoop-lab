@@ -16,13 +16,16 @@ ont été faites en lecture seule, avec `lab/import_raw.py` et les décodeurs de
 | Lectures AFE 40, 42, 44 (17 nov.) | | réponse 3 (non supporté) | conclu |
 | R10/R11 en direct (63) | | réponse 3 aux 13 essais (9 nov. → 3 déc.) | conclu : refusé sous cette forme |
 | Mode optique de nuit bloqué par le flux FC en direct (audit du 11 nov.) | correctif `SmartWake.swift` | 27 nuits | **confirmé**, voir SpO₂ |
-| Fenêtres optiques de nuit, 4 nuits (17–20 nov.) | `NightOptics.swift`, `night_optics.rs` | 26 réponses à 153 la nuit 1, **aucune commande la nuit 3** | **incomplet** : relancé |
+| Fenêtres optiques de nuit, 4 nuits (17–20 nov.) | `NightOptics.swift`, `night_optics.rs` | 26 réponses à 153 la nuit 1, **aucune commande la nuit 3** | **incomplet** : pas encore relancé |
 | Profil cardio standard 0x2A37 pendant les séances (2 déc.) | `Sport.swift`, cmd 14 | 80 réponses OK, 4 sorties, 1 musculation | **conclu : inutile**, désactivé |
 | 2 min immobile après « Terminer » (2 déc.) | `FormeSessionViews.swift`, `sport/metrics.rs` | 4 sorties | **défaut trouvé**, corrigé |
 | VFC et perfusion par l'onde de pouls (27 nov.) | `ppg.rs` | | conclu : r = 0,90 avec les R-R |
 | SpO₂ du bracelet (octet 82) | `spo2_summary` | 404 fenêtres valides | filtre qualité ajouté |
 | Cadence (`cadence_raw`) et FC de repos du firmware | | 1 947 min de marche/course, 27 nuits | validés |
 | Labo bracelet : lectures + R-R en mouvement (7 déc.) | `StrapLab.swift` | pas encore exporté | en attente |
+| Flux optique continu la nuit (21 h → 10 h), 14 nuits, demande du 9 déc. | `NightOptics.swift` | à partir du 9 déc. au soir | en cours |
+| Campagne ECG / AFE : lectures 40/42/44, clés ECG, bascules 124/125/139 (9 déc.) | `StrapLab.swift` | automatique, de jour | en attente du bracelet |
+| Écriture optique 39/41/43 avec retour, balayage des commandes inconnues (9 déc.) | `StrapLab.swift` | automatique, de jour, après une synchro | en attente du bracelet |
 
 ## Conclusions
 
@@ -60,5 +63,12 @@ l'installation, commandes 107 + 153, mêmes sécurités ; la raison de chaque pl
 
 ## Reste à faire
 
-- Relire `strap_lab/` (lectures, R-R en mouvement) et les trames R20 de nuit dès que l'export reprend.
+- Relire `strap_lab/` (lectures, R-R en mouvement, `ecg-afe`) et les trames R20 de nuit dès que l'export reprend.
+- Flux optique de nuit, 3e série (9 déc., « jamais arrêté ni pendant la nuit ni pendant les séances ») :
+  - 107 + 153 (et 108 en mode B) allumés de 21 h à 10 h, renvoyés toutes les 5 min, une fenêtre « continuous » par
+    nuit dans le journal ; plus de nuit de référence ni de seuil de batterie.
+  - Tout arrêt de 107/153 la nuit, et de 107/108/153 pendant une séance, est refusé dans
+    `writeSensorStreamCommands` et dans le labo bracelet (`optical.off.kept_on` dans le journal), quel que soit
+    l'émetteur : fin de séance, garde de nuit, arrêt manuel.
+  - L'arrêt vient de `NightOptics` après 10 h, et jamais pendant une séance.
 - SpO₂ absolue : une nuit avec un oxymètre de doigt.

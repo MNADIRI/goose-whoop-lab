@@ -26,7 +26,7 @@ use crate::{optical, training, whoop5_records, whoop5_store};
 use crate::{protocol::parse_r18_history_fields, GooseError, GooseResult};
 
 pub const RESULTS_SCHEMA: &str = "whoop-lab.results.v2";
-const ALGORITHM_VERSION: &str = "19"; // 19: on-strap SpO2 windows spread over > 8 points dropped, isolated low windows kept apart; 18: step counter wrap (65535 -> 0) counted, day.wear (off wrist / unrecorded from strap events); 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
+const ALGORITHM_VERSION: &str = "20"; // 20: recovery-v3 robust z, vascular component (shadow until validated), N-of-1 weights vs the check-in, bp-2; 19: on-strap SpO2 windows spread over > 8 points dropped, isolated low windows kept apart; 18: step counter wrap (65535 -> 0) counted, day.wear (off wrist / unrecorded from strap events); 17: PPG HRV (fallback when R-R is missing) and PPG perfusion curve; 16: PPG respiration needs 3 agreeing bursts, band-edge peaks rejected; 15: PPG pulse-wave template, PPG respiration (night + rest), RSA respiration series; 14: resting energy from measured fat-free mass (body composition), bmr model in day.energy; 13: awake rest windows at 45 mg / 85 % (Hildebrand sedentary); 12: unknown epochs + coverage, shared RR QC for stages, no CPC relabelling, contiguous resting HR, no SpO2 screening score, context-aware cache; 11: Banister seeded, 28-day calibration; 10: composite sleep score, awake resting vitals, strain %
 const DAY: i64 = 86_400;
 const EPOCH: i64 = 30;
 /// Awake rest windows: sedentary dynamic-acceleration cut-point and share of seconds below it.
@@ -1462,6 +1462,10 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
             }
         }
     }
+    // vascular component: the covariate-adjusted night diastolic delay (blood_pressure.rs)
+    let vascular = crate::blood_pressure::vascular_by_date(
+        &days.iter().filter_map(|d| crate::blood_pressure::night_of(d["date"].as_str()?, &d["night"])).collect::<Vec<_>>(),
+    );
     // composite indices, computed for every day from the days up to it
     let series: Vec<hi::DaySeries> = days.iter().map(|d| {
         let n = &d["night"];
@@ -1475,8 +1479,12 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
             sleep_score: n["sleep_score"]["quality_score"].as_f64(),
             energy: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.0),
             legs: d["date"].as_str().and_then(|k| checkins.get(k)).and_then(|c| c.1),
+            vascular: d["date"].as_str().and_then(|k| vascular.get(k)).copied(),
         }
     }).collect();
+    // recovery components of each day (history up to that day only), for the N-of-1 validation:
+    // the weights of day i only use the days before it
+    let parts: Vec<Vec<(&'static str, Option<f64>)>> = (0..series.len()).map(|i| hi::recovery_parts(&series[..=i]).map(|p| p.z).unwrap_or_default()).collect();
     let age = options.profile.age.unwrap_or(30.0);
     let rhrs: Vec<f64> = series.iter().filter_map(|x| x.rhr).collect();
     let day_max: Vec<Option<f64>> = days.iter().map(|d| d["day"]["hr_max"].as_f64()).collect();
@@ -1489,7 +1497,10 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         let incomplete = days[i]["night"]["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND";
         days[i]["indices"] = json!({
             "fatigue": fat.clone(),
-            "recovery": if incomplete { json!({"score": null, "reason": "incomplete sleep coverage"}) } else { hi::recovery_v3(upto, ew["level"].as_str()) },
+            "recovery": if incomplete { json!({"score": null, "reason": "incomplete sleep coverage"}) } else {
+                let (weights, _) = hi::recovery_validation(&parts[..i], &series[..i]);
+                hi::recovery_v3_with(upto, ew["level"].as_str(), &weights)
+            },
             "recovery_v2": if incomplete { Value::Null } else { hi::recovery_v2(upto) },
             "early_warning": ew,
             "vo2max": {"ml_kg_min": rhr7.and_then(|r| hi::vo2max_uth(hrmax, r)), "hrmax_used": hrmax.round(), "resting_hr_7d": rhr7,
@@ -1497,6 +1508,7 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         });
     }
     let _ = rhrs;
+    let recovery_validation = hi::recovery_validation(&parts, &series).1;
     let circadian = circadian_rhythm(&conn, off, now)?;
     // sleep regularity: SD of onset / wake clock times over the last 7 nights (minutes)
     let clock = |v: &Value| v.as_i64().map(|t| (((t + off).rem_euclid(DAY) + DAY / 2) % DAY) as f64 / 60.0);
@@ -1518,6 +1530,7 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         "generated": now,
         "training": training,
         "state_model": state_model,
+        "recovery_validation": recovery_validation,
         "first_day": days.first().map(|d| d["date"].clone()),
         "days": days,
         "load": load,

@@ -489,6 +489,18 @@ fn z(value: Option<f64>, history: &[f64], sd_floor: f64) -> Option<f64> {
     Some((v - m) / sd)
 }
 
+/// Robust z once the history is long enough (median / 1.4826 MAD from 7 values: one bad night
+/// does not move the reference), the classic z before that.
+fn zr(value: Option<f64>, history: &[f64], sd_floor: f64) -> Option<f64> {
+    if history.len() < 7 {
+        return z(value, history, sd_floor);
+    }
+    let v = value?;
+    let m = median(history)?;
+    let dev: Vec<f64> = history.iter().map(|x| (x - m).abs()).collect();
+    Some((v - m) / (1.4826 * median(&dev)?).max(sd_floor))
+}
+
 fn logistic(zc: f64, k: f64) -> f64 {
     100.0 / (1.0 + (-k * zc).exp())
 }
@@ -522,6 +534,9 @@ pub struct DaySeries {
     /// morning check-in, 1 (bad) .. 5 (great): general energy and how fresh the legs feel
     pub energy: Option<f64>,
     pub legs: Option<f64>,
+    /// covariate-adjusted night diastolic delay (blood_pressure::vascular_by_date), z vs the
+    /// previous nights; positive = longer delay = more compliant arteries
+    pub vascular: Option<f64>,
 }
 
 /// Fatigue index 0-100 (high = fatigued), today = last element.
@@ -624,27 +639,73 @@ pub fn recovery_v2(days: &[DaySeries]) -> Value {
 /// Caps (safety first): illness signals "alert" -> 33, "watch" -> 60; < 5 h of sleep -> 50;
 /// HRV <= -2 SD together with resting HR >= +1 SD -> 40.
 pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Value {
+    recovery_v3_with(days, early_warning_level, &RecoveryWeights::default())
+}
+
+/// Literature weights of recovery-v3, in order. "vascular" starts at 0 (shadow: computed and shown,
+/// not counted) until the person's own data show it adds to HRV (see `recovery_validation`).
+pub const RECOVERY_WEIGHTS: [(&str, f64); 12] = [
+    ("hrv_night", 0.22), ("hrv_7d", 0.13), ("resting_hr", 0.13), ("sleep_duration", 0.12), ("sleep_quality", 0.08),
+    ("sleep_debt", 0.05), ("residual_load", 0.12), ("respiration", 0.04), ("skin_temp", 0.03), ("hr_recovery", 0.03),
+    ("subjective", 0.15), ("vascular", 0.0),
+];
+/// weight of the vascular component once promoted
+pub const VASCULAR_PROMOTED_WEIGHT: f64 = 0.04;
+
+/// Weights actually used: literature weights times the personal multipliers (bounded 0.5-1.5).
+#[derive(Debug, Clone)]
+pub struct RecoveryWeights {
+    pub multiplier: std::collections::HashMap<&'static str, f64>,
+    pub vascular: f64,
+}
+
+impl Default for RecoveryWeights {
+    fn default() -> Self {
+        RecoveryWeights { multiplier: Default::default(), vascular: 0.0 }
+    }
+}
+
+impl RecoveryWeights {
+    fn weight(&self, name: &str, base: f64) -> f64 {
+        if name == "vascular" {
+            return self.vascular;
+        }
+        base * self.multiplier.get(name).copied().unwrap_or(1.0)
+    }
+}
+
+/// The z of each recovery-v3 component for the last day, before weighting.
+pub struct RecoveryParts {
+    pub z: Vec<(&'static str, Option<f64>)>,
+    hrv: Option<f64>,
+    rhr: Option<f64>,
+    base_hrv_len: usize,
+    debt_h: f64,
+    load48: f64,
+}
+
+pub fn recovery_parts(days: &[DaySeries]) -> Option<RecoveryParts> {
     let n = days.len();
     if n == 0 {
-        return Value::Null;
+        return None;
     }
     let today = &days[n - 1];
     let hist = &days[n.saturating_sub(31)..n - 1];
     let col = |f: fn(&DaySeries) -> Option<f64>| hist.iter().filter_map(f).collect::<Vec<_>>();
     let base_hrv = col(|d| d.ln_rmssd);
-    let hrv = z(today.ln_rmssd, &base_hrv, 0.05);
+    let hrv = zr(today.ln_rmssd, &base_hrv, 0.05);
     // 7-night rolling mean (including tonight) vs the nights before that window
     let roll: Vec<f64> = days[n.saturating_sub(7)..].iter().filter_map(|d| d.ln_rmssd).collect();
     let before: Vec<f64> = days[n.saturating_sub(37)..n.saturating_sub(7)].iter().filter_map(|d| d.ln_rmssd).collect();
     let trend_base = if before.len() >= 5 { before } else { base_hrv.clone() };
-    let hrv7 = if roll.len() >= 3 { z(mean(&roll), &trend_base, 0.05) } else { None };
-    let rhr = z(today.rhr, &col(|d| d.rhr), 1.5).map(|v| -v);
-    let resp = z(today.resp, &col(|d| d.resp), 0.4).map(|v| -v.max(0.0));
-    let skin = z(today.skin, &col(|d| d.skin), 0.2).map(|v| -(v - 0.5).max(0.0));
+    let hrv7 = if roll.len() >= 3 { zr(mean(&roll), &trend_base, 0.05) } else { None };
+    let rhr = zr(today.rhr, &col(|d| d.rhr), 1.5).map(|v| -v);
+    let resp = zr(today.resp, &col(|d| d.resp), 0.4).map(|v| -v.max(0.0));
+    let skin = zr(today.skin, &col(|d| d.skin), 0.2).map(|v| -(v - 0.5).max(0.0));
     let perf = today.asleep_min.map(|a| ((a / today.need_min).min(1.1) - 0.90) / 0.10);
     // sleep quality without its duration part (continuity, regularity, architecture), against the
     // athlete's own nights: duration already has its component
-    let quality = z(today.sleep_score, &col(|d| d.sleep_score), 5.0).or(today.sleep_score.map(|s| (s - 75.0) / 12.0));
+    let quality = zr(today.sleep_score, &col(|d| d.sleep_score), 5.0).or(today.sleep_score.map(|s| (s - 75.0) / 12.0));
     let last7 = &days[n.saturating_sub(7)..];
     let debt_h: f64 = last7.iter().filter_map(|d| d.asleep_min.map(|a| (d.need_min - a).max(0.0))).sum::<f64>() / 60.0;
     let debt = last7.iter().filter(|d| d.asleep_min.is_some()).count().ge(&3).then(|| -(debt_h / 3.0 - 0.5));
@@ -662,22 +723,31 @@ pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Val
         (r, f) => r.or(f),
     };
     let last = days.iter().enumerate().rev().take(7).find_map(|(i, d)| d.hrr60.map(|v| (i, v)));
-    let hrr = last.and_then(|(i, v)| z(Some(v), &days[..i].iter().filter_map(|d| d.hrr60).collect::<Vec<_>>(), 3.0));
+    let hrr = last.and_then(|(i, v)| zr(Some(v), &days[..i].iter().filter_map(|d| d.hrr60).collect::<Vec<_>>(), 3.0));
     let subjective = match (today.energy, today.legs) {
         (Some(e), Some(l)) => Some(((e - 3.0) + (l - 3.0)) / 2.0 * 1.2),
         (Some(x), None) | (None, Some(x)) => Some((x - 3.0) * 1.2),
         _ => None,
     };
-    let parts: [(&str, f64, Option<f64>); 11] = [
-        ("hrv_night", 0.22, hrv), ("hrv_7d", 0.13, hrv7), ("resting_hr", 0.13, rhr),
-        ("sleep_duration", 0.12, perf), ("sleep_quality", 0.08, quality), ("sleep_debt", 0.05, debt),
-        ("residual_load", 0.12, load), ("respiration", 0.04, resp), ("skin_temp", 0.03, skin),
-        ("hr_recovery", 0.03, hrr), ("subjective", 0.15, subjective),
+    let z = vec![
+        ("hrv_night", hrv), ("hrv_7d", hrv7), ("resting_hr", rhr), ("sleep_duration", perf), ("sleep_quality", quality),
+        ("sleep_debt", debt), ("residual_load", load), ("respiration", resp), ("skin_temp", skin), ("hr_recovery", hrr),
+        ("subjective", subjective), ("vascular", today.vascular.map(|v| v.clamp(-3.0, 3.0))),
     ];
+    Some(RecoveryParts { z, hrv, rhr, base_hrv_len: base_hrv.len(), debt_h, load48 })
+}
+
+/// Integrated recovery with explicit weights (see `recovery_v3`).
+pub fn recovery_v3_with(days: &[DaySeries], early_warning_level: Option<&str>, weights: &RecoveryWeights) -> Value {
+    let Some(rp) = recovery_parts(days) else { return Value::Null };
+    let today = &days[days.len() - 1];
+    let parts: Vec<(&str, f64, Option<f64>)> = rp.z.iter().zip(RECOVERY_WEIGHTS.iter()).map(|((name, v), (_, w))| (*name, weights.weight(name, *w), *v)).collect();
+    let (hrv, rhr, debt_h, load48) = (rp.hrv, rp.rhr, rp.debt_h, rp.load48);
+    let subjective = rp.z.iter().find(|p| p.0 == "subjective").and_then(|p| p.1);
     let wsum: f64 = parts.iter().filter(|p| p.2.is_some()).map(|p| p.1).sum();
     let total: f64 = parts.iter().map(|p| p.1).sum();
     if hrv.is_none() || wsum < 0.3 {
-        return json!({"score": null, "reason": format!("Référence VFC en cours ({}/3 nuits)", base_hrv.len().min(3)), "method": "recovery-v3"});
+        return json!({"score": null, "reason": format!("Référence VFC en cours ({}/3 nuits)", rp.base_hrv_len.min(3)), "method": "recovery-v3"});
     }
     let zc: f64 = parts.iter().filter_map(|p| p.2.map(|v| p.1 * v.clamp(-3.0, 3.0))).sum::<f64>() / wsum;
     let mut score = logistic(zc + 0.3, 1.6);
@@ -701,16 +771,16 @@ pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Val
     }
     let score = score.round();
     let comp: serde_json::Map<String, Value> = parts.iter().map(|(name, w, v)| {
-        (name.to_string(), json!({"weight": w, "z": v.map(|x| round(x, 2)), "contribution": v.map(|x| round(w / wsum * x.clamp(-3.0, 3.0), 3))}))
+        (name.to_string(), json!({"weight": round(*w, 3), "z": v.map(|x| round(x, 2)), "contribution": v.map(|x| round(w / wsum * x.clamp(-3.0, 3.0), 3)), "shadow": *w == 0.0}))
     }).collect();
     // the three signals that move the score most, as plain words
     let label = |k: &str| match k {
         "hrv_night" => "VFC de la nuit", "hrv_7d" => "VFC sur 7 nuits", "resting_hr" => "pouls au repos",
         "sleep_duration" => "durée de sommeil", "sleep_quality" => "qualité du sommeil", "sleep_debt" => "dette de sommeil",
         "residual_load" => "charge des 48 dernières heures", "respiration" => "respiration", "skin_temp" => "température",
-        "hr_recovery" => "récupération cardiaque", _ => "ressenti du matin",
+        "hr_recovery" => "récupération cardiaque", "vascular" => "souplesse des artères", _ => "ressenti du matin",
     };
-    let mut ranked: Vec<(&str, f64)> = parts.iter().filter_map(|p| p.2.map(|v| (p.0, p.1 / wsum * v.clamp(-3.0, 3.0)))).collect();
+    let mut ranked: Vec<(&str, f64)> = parts.iter().filter(|p| p.1 > 0.0).filter_map(|p| p.2.map(|v| (p.0, p.1 / wsum * v.clamp(-3.0, 3.0)))).collect();
     ranked.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
     let drivers: Vec<Value> = ranked.iter().filter(|r| r.1.abs() >= 0.03).take(3).map(|(k, c)| json!({"id": k, "label": label(k), "effect": if *c > 0.0 { "up" } else { "down" }, "contribution": round(*c, 3)})).collect();
     json!({
@@ -724,8 +794,78 @@ pub fn recovery_v3(days: &[DaySeries], early_warning_level: Option<&str>) -> Val
         "subjective_given": subjective.is_some(),
         "sleep_debt_7d_h": round(debt_h, 1),
         "load_48h": round(load48, 1),
-        "method": "recovery-v3: z vs personal baselines (HRV night + 7-night mean, RHR, sleep, debt, residual load, resp, skin, HRR, check-in); logistic k=1.6, z=0 -> 62; safety caps",
+        "personal_weights": !weights.multiplier.is_empty(),
+        "method": "recovery-v3: robust z vs personal baselines (HRV night + 7-night mean, RHR, sleep, debt, residual load, resp, skin, HRR, check-in; vascular in shadow until validated); logistic k=1.6, z=0 -> 62; safety caps",
     })
+}
+
+fn pearson(pairs: &[(f64, f64)]) -> Option<f64> {
+    let n = pairs.len();
+    if n < 5 {
+        return None;
+    }
+    let nf = n as f64;
+    let (mx, my) = (pairs.iter().map(|p| p.0).sum::<f64>() / nf, pairs.iter().map(|p| p.1).sum::<f64>() / nf);
+    let sxy: f64 = pairs.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let sxx: f64 = pairs.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let syy: f64 = pairs.iter().map(|p| (p.1 - my).powi(2)).sum();
+    (sxx > 1e-12 && syy > 1e-12).then(|| sxy / (sxx * syy).sqrt())
+}
+
+/// Days of paired data before any personal weight moves.
+pub const VALIDATION_MIN_DAYS: usize = 30;
+
+/// N-of-1 check of the recovery components against the morning check-in (energy + legs, the
+/// criterion that is not itself measured by the strap; Saw 2016). For each component: Pearson r
+/// between its z and the check-in over the days that have both. Weights move only from 30 paired
+/// days: multiplier 1 + 2 r n / (n + 60), bounded 0.5-1.5 (a component that tracks how the person
+/// feels gains up to half its weight, one that runs against it loses up to half). The vascular
+/// component is promoted to 0.04 when its partial r, HRV night held constant, is >= 0.30.
+/// `parts[i]` are the components of day i (computed with the history up to day i only).
+pub fn recovery_validation(parts: &[Vec<(&'static str, Option<f64>)>], days: &[DaySeries]) -> (RecoveryWeights, Value) {
+    let crit: Vec<Option<f64>> = days.iter().map(|d| match (d.energy, d.legs) {
+        (Some(e), Some(l)) => Some((e + l) / 2.0),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        _ => None,
+    }).collect();
+    let mut weights = RecoveryWeights::default();
+    let mut rows = serde_json::Map::new();
+    let get = |i: usize, name: &str| parts[i].iter().find(|p| p.0 == name).and_then(|p| p.1);
+    for (name, _) in RECOVERY_WEIGHTS.iter().filter(|w| w.0 != "subjective") {
+        let pairs: Vec<(f64, f64)> = (0..parts.len()).filter_map(|i| Some((get(i, name)?, crit[i]?))).collect();
+        let r = pearson(&pairs);
+        let n = pairs.len();
+        let mult = match r {
+            Some(r) if n >= VALIDATION_MIN_DAYS && *name != "vascular" => (1.0 + 2.0 * r * n as f64 / (n as f64 + 60.0)).clamp(0.5, 1.5),
+            _ => 1.0,
+        };
+        if mult != 1.0 {
+            weights.multiplier.insert(name, mult);
+        }
+        rows.insert(name.to_string(), json!({"days": n, "r": r.map(|v| round(v, 2)), "multiplier": round(mult, 2)}));
+    }
+    // vascular: does it add to the night HRV?
+    let trip: Vec<(f64, f64, f64)> = (0..parts.len()).filter_map(|i| Some((get(i, "vascular")?, crit[i]?, get(i, "hrv_night")?))).collect();
+    let partial = {
+        let rxy = pearson(&trip.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>());
+        let rxz = pearson(&trip.iter().map(|t| (t.0, t.2)).collect::<Vec<_>>());
+        let ryz = pearson(&trip.iter().map(|t| (t.1, t.2)).collect::<Vec<_>>());
+        match (rxy, rxz, ryz) {
+            (Some(a), Some(b), Some(c)) if (1.0 - b * b) * (1.0 - c * c) > 1e-9 => Some((a - b * c) / ((1.0 - b * b) * (1.0 - c * c)).sqrt()),
+            _ => None,
+        }
+    };
+    let promoted = trip.len() >= VALIDATION_MIN_DAYS && partial.is_some_and(|p| p >= 0.30);
+    if promoted {
+        weights.vascular = VASCULAR_PROMOTED_WEIGHT;
+    }
+    let report = json!({
+        "criterion": "check-in du matin (énergie + jambes)",
+        "min_days": VALIDATION_MIN_DAYS,
+        "components": rows,
+        "vascular": {"days": trip.len(), "partial_r_given_hrv": partial.map(|v| round(v, 2)), "promoted": promoted, "weight": weights.vascular, "threshold": 0.30},
+    });
+    (weights, report)
 }
 
 /// Early warning of illness or overreaching from the last night vs the previous <= 30 nights
@@ -748,6 +888,11 @@ pub fn early_warning(days: &[DaySeries], fatigue_score: Option<f64>) -> Value {
     if let Some((d, zz)) = dev(t.rhr, col(|d| d.rhr), 1.5) { if d >= 3.0 && zz >= 1.5 { signals.push(json!({"signal": "resting_hr_up", "delta_bpm": round(d, 1)})); } }
     if let Some((d, zz)) = dev(t.ln_rmssd, col(|d| d.ln_rmssd), 0.08) { if zz <= -1.5 { signals.push(json!({"signal": "hrv_down", "delta_ln": round(d, 3)})); } }
     if let Some((d, zz)) = dev(t.resp, col(|d| d.resp), 0.4) { if d >= 1.0 && zz >= 1.5 { signals.push(json!({"signal": "respiration_up", "delta_rpm": round(d, 1)})); } }
+    // stiffer arteries (shorter adjusted diastolic delay) only back up another signal: acute
+    // inflammation stiffens arteries (Vlachopoulos 2005), but alone the sign is too unspecific
+    if !signals.is_empty() && t.vascular.is_some_and(|v| v <= -1.5) {
+        signals.push(json!({"signal": "vascular_stiffening", "z": round(t.vascular.unwrap(), 2), "supporting": true}));
+    }
     // The R18 byte is decoded but unvalidated. Retain the observation for review.
     let optical_delta = dev(t.spo2, col(|d| d.spo2), 0.5).map(|(d, _)| round(d, 1));
     let names: Vec<&str> = signals.iter().filter_map(|s| s["signal"].as_str()).collect();
@@ -763,7 +908,7 @@ pub fn early_warning(days: &[DaySeries], fatigue_score: Option<f64>) -> Value {
         "signals": signals,
         "experimental_spo2_delta_pct": optical_delta,
         "overreaching_suspected": suppressed && fatigue_score.is_some_and(|f| f >= 65.0),
-        "method": "last night vs previous nights: temp >= +0.5 C, RHR >= +3 bpm, ln RMSSD <= -1.5 SD, resp >= +1 rpm",
+        "method": "last night vs previous nights: temp >= +0.5 C, RHR >= +3 bpm, ln RMSSD <= -1.5 SD, resp >= +1 rpm; adjusted diastolic delay <= -1.5 SD only alongside another signal",
     })
 }
 
@@ -903,6 +1048,66 @@ mod tests {
         assert!(recovery_v3(&days, None)["score"].as_f64().unwrap() <= 50.0);
         // no history: no score
         assert!(recovery_v3(&days[..2], None)["score"].is_null());
+    }
+
+
+    #[test]
+    fn vascular_is_shadow_until_validated_then_counts() {
+        let base = |i: usize| DaySeries { ln_rmssd: Some(3.9 + 0.03 * ((i % 4) as f64)), rhr: Some(45.0 + (i % 3) as f64 * 0.5), resp: Some(15.5), skin: Some(33.5),
+            asleep_min: Some(460.0), need_min: 480.0, trimp: 80.0, sleep_score: Some(80.0), ..Default::default() };
+        let mut days: Vec<DaySeries> = (0..40).map(base).collect();
+        let s0 = recovery_v3(&days, None)["score"].as_f64().unwrap();
+        days.last_mut().unwrap().vascular = Some(-2.5);
+        let shadow = recovery_v3(&days, None);
+        assert_eq!(shadow["score"].as_f64().unwrap(), s0, "shadow must not move the score");
+        assert_eq!(shadow["components"]["vascular"]["shadow"], true);
+        // 40 days where the check-in follows the vascular z but not the HRV: promoted
+        let mut hist: Vec<DaySeries> = (0..40).map(|i| {
+            let mut d = base(i);
+            let v = ((i * 7) % 5) as f64 - 2.0;
+            d.vascular = Some(v);
+            d.energy = Some(3.0 + v * 0.8);
+            d.legs = Some(3.0 + v * 0.6);
+            d
+        }).collect();
+        let parts: Vec<_> = (0..hist.len()).map(|i| recovery_parts(&hist[..=i]).unwrap().z).collect();
+        let (w, report) = recovery_validation(&parts, &hist);
+        assert_eq!(report["vascular"]["promoted"], true, "{report}");
+        assert_eq!(w.vascular, VASCULAR_PROMOTED_WEIGHT);
+        hist.last_mut().unwrap().vascular = Some(-2.5);
+        hist.last_mut().unwrap().energy = None;
+        hist.last_mut().unwrap().legs = None;
+        let off = recovery_v3(&hist, None)["score"].as_f64().unwrap();
+        let on = recovery_v3_with(&hist, None, &w)["score"].as_f64().unwrap();
+        assert!(on < off, "{on} {off}");
+        // too few days: nothing moves
+        let (w10, _) = recovery_validation(&parts[..10], &hist[..10]);
+        assert!(w10.multiplier.is_empty() && w10.vascular == 0.0);
+    }
+
+    #[test]
+    fn robust_baseline_ignores_one_bad_night() {
+        let base = |i: usize| DaySeries { ln_rmssd: Some(4.0 + 0.04 * ((i % 3) as f64 - 1.0)), rhr: Some(48.0), resp: Some(15.0), asleep_min: Some(470.0), need_min: 480.0, trimp: 50.0, ..Default::default() };
+        let mut clean: Vec<DaySeries> = (0..20).map(base).collect();
+        let mut spoiled = clean.clone();
+        spoiled[10].ln_rmssd = Some(2.5); // one aberrant night in the reference
+        clean.push(DaySeries { ln_rmssd: Some(3.92), ..base(0) });
+        spoiled.push(DaySeries { ln_rmssd: Some(3.92), ..base(0) });
+        let a = recovery_v3(&clean, None)["components"]["hrv_night"]["z"].as_f64().unwrap();
+        let b = recovery_v3(&spoiled, None)["components"]["hrv_night"]["z"].as_f64().unwrap();
+        assert!((a - b).abs() < 0.3, "{a} {b}");
+    }
+
+    #[test]
+    fn vascular_only_supports_another_signal() {
+        let base = |i: usize| DaySeries { ln_rmssd: Some(4.0 + 0.02 * ((i % 3) as f64)), rhr: Some(50.0 + (i % 2) as f64), resp: Some(15.0), skin: Some(33.0 + 0.05 * (i % 2) as f64), asleep_min: Some(470.0), need_min: 480.0, trimp: 40.0, ..Default::default() };
+        let mut days: Vec<DaySeries> = (0..20).map(base).collect();
+        days.push(DaySeries { vascular: Some(-2.0), ..base(0) });
+        assert_eq!(early_warning(&days, None)["level"], "none");
+        days.pop();
+        days.push(DaySeries { vascular: Some(-2.0), skin: Some(34.0), ..base(0) });
+        let w = early_warning(&days, None);
+        assert_eq!(w["level"], "watch", "{w}");
     }
 
 }

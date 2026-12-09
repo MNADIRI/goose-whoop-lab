@@ -64,6 +64,7 @@ struct FormeRecoveryView: View {
       ("respiration", "Respiration", day.resp.map { "\(FF.num($0, 1)) /min" } ?? "—"),
       ("skin_temp", "Température cutanée", day.skinDelta.map { "\(FF.signed($0, 1)) °C" } ?? "—"),
       ("hr_recovery", "Récupération cardiaque après effort", "—"),
+      ("vascular", "Souplesse des artères", (comps["vascular"]?["weight"].d ?? 0) > 0 ? "onde de pouls" : "suivie, comptée quand elle colle à ton ressenti"),
     ]
     SectionTitle(title: "Ce qui fait ton score", subtitle: "Écart à ta référence et poids de chaque signal")
     FrostCard(radius: 36, padding: 20, spacing: 0) {
@@ -76,7 +77,7 @@ struct FormeRecoveryView: View {
         Label("Plafonné à \(FF.num(cap["cap"].d)) : \(cap["reason"].s ?? "")", systemImage: "exclamationmark.shield")
           .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.strainInk).padding(.top, 10)
       }
-      Text("À gauche du trait : moins bon que d'habitude. À droite : meilleur. Les poids des signaux absents sont répartis sur les autres.")
+      Text("À gauche du trait : moins bon que d'habitude. À droite : meilleur. Les poids des signaux absents sont répartis sur les autres." + (rec["personal_weights"].b == true ? " Les poids sont ajustés sur tes check-ins du matin (30 jours et plus)." : ""))
         .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).padding(.top, 8)
     }
     .padding(.top, 12)
@@ -84,7 +85,7 @@ struct FormeRecoveryView: View {
 
   private func defaultWeight(_ k: String) -> Double {
     ["hrv_night": 0.22, "hrv_7d": 0.13, "resting_hr": 0.13, "sleep_duration": 0.12, "sleep_quality": 0.08, "sleep_debt": 0.05,
-     "residual_load": 0.12, "respiration": 0.04, "skin_temp": 0.03, "hr_recovery": 0.03, "subjective": 0.15][k] ?? 0
+     "residual_load": 0.12, "respiration": 0.04, "skin_temp": 0.03, "hr_recovery": 0.03, "subjective": 0.15, "vascular": 0][k] ?? 0
   }
 
   @ViewBuilder private func trend(_ day: FormeDay) -> some View {

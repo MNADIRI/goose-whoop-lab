@@ -9,9 +9,13 @@ import SwiftUI
 /// nights 2 and 4 are the battery reference. Frames reach the phone with the normal history sync
 /// (and live in mode B).
 ///
+/// Series 2 (9 Dec 2026: the user agreed to full night sensor activation): 14 nights from the
+/// install, windows every night except nights 2 and 4 (battery reference). No window opens while
+/// the strap battery is under 25 %.
+///
 /// Safety: the end of the open window is persisted; every tick (and every launch) sends OFF once
 /// it has passed, until the strap acknowledges it. Optical frames arriving long after the last
-/// OFF also trigger an OFF. After the 4 nights nothing is switched on any more.
+/// OFF also trigger an OFF. After the last night nothing is switched on any more.
 @MainActor
 final class NightOpticsController: ObservableObject {
   static let shared = NightOpticsController()
@@ -41,6 +45,8 @@ final class NightOpticsController: ObservableObject {
   @Published private(set) var report: [String: Any] = [:]
   @Published private(set) var status = ""
 
+  /// set by GooseAppModel: a sport session is recording (its optical stream must not be cut)
+  var activityActive: () -> Bool = { false }
   private weak var ble: GooseBLEClient?
   private var bag = Set<AnyCancellable>()
   private let queue = DispatchQueue(label: "night-optics", qos: .utility)
@@ -58,6 +64,8 @@ final class NightOpticsController: ObservableObject {
   private var offAttempts = 0
   /// mode of a test window
   private var modeOverride: String?
+  /// last ON sent during the night: re-sent every 5 min, whatever else may have switched the stream off
+  private var lastAssert = Date.distantPast
 
   private enum Key {
     static let windows = "nightOptics.windows"
@@ -66,7 +74,17 @@ final class NightOpticsController: ObservableObject {
     static let onUntil = "nightOptics.r20OnUntil"
     static let since = "nightOptics.since"
     static let mode = "nightOptics.mode"
+    static let series = "nightOptics.series"
   }
+
+  /// current series: 1 = the 4 nights of 17-20 Nov, 2 = 14 nights from 9 Dec
+  static let currentSeries = 3
+  static let seriesNights = 14
+  /// nights without windows (battery reference), by index in the series
+  /// 9 Dec (Marwan: "les flux optiques ne doivent jamais être arrêtés la nuit"): no reference night any more
+  static let referenceNights: Set<Int> = []
+  /// no window under this strap battery level
+  static let minBatteryPct = 25.0
 
   /// A until the report shows that mode-A windows bring no frame, then B (live optical mode too)
   private var mode: String {
@@ -83,12 +101,22 @@ final class NightOpticsController: ObservableObject {
   func attach(ble: GooseBLEClient) {
     self.ble = ble
     load()
-    if nights.isEmpty {
-      // 4 nights from tonight: with, without, with, without
-      let first = Self.nightKey(Int(Date().timeIntervalSince1970))
-      nights = (0..<4).map { Night(night: Self.addDays(first, $0), on: $0 % 2 == 0) }
-      defaults.set(Int(Date().timeIntervalSince1970), forKey: Key.since)
+    if !nights.isEmpty, defaults.integer(forKey: Key.series) == 2 {
+      // series 2 -> 3 (9 Dec): same nights, every one of them on, the stream continuous all night
+      for i in nights.indices { nights[i].on = true }
+      defaults.set(Self.currentSeries, forKey: Key.series)
       save()
+      ble.record(source: "night_optics", title: "series.continuous", body: "every night on, optical stream 21 h -> 10 h")
+    }
+    if nights.isEmpty || defaults.integer(forKey: Key.series) < Self.currentSeries {
+      // a new series from tonight; the windows of the previous one stay in the log
+      let first = Self.nightKey(Int(Date().timeIntervalSince1970))
+      nights = (0..<Self.seriesNights).map { Night(night: Self.addDays(first, $0), on: !Self.referenceNights.contains($0)) }
+      defaults.set(Int(Date().timeIntervalSince1970), forKey: Key.since)
+      defaults.set(Self.currentSeries, forKey: Key.series)
+      mode = "A"
+      save()
+      ble.record(source: "night_optics", title: "series.started", body: "series \(Self.currentSeries) from \(first), \(Self.seriesNights) nights")
     }
     // 10 s: a window opens 20 s before the strap's 30 s SpO2 measurement
     Timer.publish(every: 10, tolerance: 2, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.tick() }.store(in: &bag)
@@ -99,43 +127,50 @@ final class NightOpticsController: ObservableObject {
 
   // MARK: schedule
 
+  /// 21 h -> 10 h local (same hours as night_optics::plan_from and the battery report)
+  static func isNightHours(_ d: Date = Date()) -> Bool {
+    !(10..<21).contains(Calendar.current.component(.hour, from: d))
+  }
+
+  /// the next 10:00 local after `now`
+  static func nightEnd(_ now: Int) -> Int {
+    let d = Date(timeIntervalSince1970: TimeInterval(now))
+    let cal = Calendar.current
+    let ten = cal.date(bySettingHour: 10, minute: 0, second: 0, of: d) ?? d
+    return Int((ten > d ? ten : cal.date(byAdding: .day, value: 1, to: ten) ?? ten).timeIntervalSince1970)
+  }
+
+  // Continuous night (9 Dec, Marwan: "assure-toi que les flux optiques ne soient jamais arrêtés ni
+  // pendant la nuit ni pendant les séances"): 107 + 153 (+ 108 in mode B) from 21 h to 10 h, one
+  // window per night in the log, the ON set re-sent every 5 min (an OFF from anywhere else is
+  // refused by GooseBLEClient.opticalOffBlocked, this catches what slips through: a strap reboot,
+  // a reconnection). The OFF comes after 10 h only, and never during a sport session.
   private func tick() {
     let now = Int(Date().timeIntervalSince1970)
     if let p = pending, Date().timeIntervalSince(p.at) > 25 { pending = nil }
-    // an OFF is owed
-    if let until = onUntil, now >= until {
-      if offAttempts >= 5, pending == nil {
-        closeWindow(at: now)
-      } else {
-        send(on: false)
+    if Date().timeIntervalSince(lastPlanAt) > 600 { plan() }
+    if Self.isNightHours() {
+      offAttempts = 0
+      if onUntil == nil {
+        windows.append(Window(night: Self.nightKey(now), kind: "continuous", start: now, end: Self.nightEnd(now), mode: mode))
+        onUntil = Self.nightEnd(now)
+        save()
+        lastAssert = Date()
+        send(on: true)
+      } else if Date().timeIntervalSince(lastAssert) > 300, pending == nil {
+        lastAssert = Date()
+        send(on: true)
       }
       return
     }
-    let night = nights.first { $0.night == Self.nightKey(now) }
-    let planEvery: TimeInterval = night?.on == true ? 60 : 600
-    if Date().timeIntervalSince(lastPlanAt) > planEvery { plan() }
-    // frames still arriving well after the last OFF: the strap kept recording. Only during a test
-    // night: the sport sessions' optical stream (107/108) also writes R20 to the history, and on
-    // 9 Dec this check sent the OFF set (153, 108, 107) every 10 s from 06:26 on, cutting the
-    // session's optical stream; the forced OFF also counts as the last OFF so it cannot loop.
-    let forcedOff = defaults.integer(forKey: "nightOptics.forcedOffAt")
-    let lastOff = max(windows.compactMap(\.off_at).max() ?? (defaults.object(forKey: Key.since) as? Int ?? now), forcedOff)
-    if night != nil, onUntil == nil, let r = r20LastTs, r > lastOff + 300, pending == nil {
-      ble?.record(level: .warn, source: "night_optics", title: "r20.still_recording", body: "last frame \(r), last off \(lastOff)")
-      defaults.set(now, forKey: "nightOptics.forcedOffAt")
-      onUntil = now
+    // daytime: close the night once, after any sport session
+    // a development test window closes at its own end; the night's window as soon as the day starts
+    guard let until = onUntil, now >= until || windows.last?.kind == "continuous", !activityActive() else { return }
+    if offAttempts >= 5, pending == nil {
+      closeWindow(at: now)
+    } else {
       send(on: false)
-      return
     }
-    guard night?.on == true, onUntil == nil, pending == nil else { return }
-    // open on time: up to 20 s late still covers the strap's measurement (it starts 20 s in)
-    guard let w = next.first(where: { ($0["start"] as? Int ?? 0) - 10 <= now && now < ($0["start"] as? Int ?? 0) + 20 }),
-          let start = w["start"] as? Int, let end = w["end"] as? Int, let kind = w["kind"] as? String,
-          end - now >= 30, !windows.contains(where: { $0.start == start }) else { return }
-    windows.append(Window(night: Self.nightKey(now), kind: kind, start: start, end: end, mode: mode))
-    onUntil = end
-    save()
-    send(on: true)
   }
 
   private func send(on: Bool) {
@@ -183,7 +218,7 @@ final class NightOpticsController: ObservableObject {
     let now = Int(Date().timeIntervalSince1970)
     if p.on {
       if let i = windows.indices.last, windows[i].on_result == nil { windows[i].on_result = result }
-      if result != 1 { onUntil = now }
+      if result != 1 { lastAssert = Date().addingTimeInterval(-240) }
       save()
     } else if result == 1 {
       closeWindow(at: now)
@@ -308,12 +343,12 @@ struct FormeNightOpticsCard: View {
   var body: some View {
     let r = J(store.report)
     if !store.nights.isEmpty {
-      SectionTitle(title: "Fenêtres optiques de nuit", subtitle: "70 s autour de chaque mesure SpO₂ du bracelet (30 s toutes les 20 min), une nuit sur deux, pour la paire rouge + infrarouge")
+      SectionTitle(title: "Capteurs optiques la nuit", subtitle: "Flux optique continu de 21 h à 10 h : pouls vert toute la nuit, paire rouge + infrarouge de chaque mesure SpO₂ du bracelet")
       FrostCard(radius: 32, padding: 18, spacing: 8) {
         let byNight = Dictionary(r["nights"].arr.compactMap { n in n["night"].s.map { ($0, n) } }, uniquingKeysWith: { a, _ in a })
         ForEach(store.nights, id: \.night) { n in
           let x = byNight[n.night]
-          FormeRow(label: FF.day(NightOpticsController.nightDate(n.night), "EEE d MMM") + (n.on ? " · avec fenêtres" : " · référence"),
+          FormeRow(label: FF.day(NightOpticsController.nightDate(n.night), "EEE d MMM") + (x?["continuous"].exists == true ? " · continu" : n.on ? " · avec fenêtres" : " · référence"),
                    sub: sub(x, on: n.on),
                    value: x?["battery_pct_per_h"].d.map { "\(FF.num($0, 2)) %/h" } ?? "—")
         }
@@ -329,7 +364,17 @@ struct FormeNightOpticsCard: View {
   private func sub(_ x: J?, on: Bool) -> String {
     guard let x else { return on ? "à venir" : "batterie seule" }
     var parts: [String] = []
-    if on {
+    let c = x["continuous"]
+    if c.exists {
+      parts.append("\((c["green_pi_minutes"].i ?? 0) / 60) h de pouls")
+      if let p = c["green_pi_median"].d { parts.append("perfusion \(FF.num(p, 2)) %") }
+      if let d = c["desaturation"]["odi3_per_h"].d {
+        parts.append("\(FF.num(d, 1)) désaturations/h")
+        if let n = c["desaturation"]["nadir_pct"].d { parts.append("minimum \(FF.num(n, 0)) %") }
+      } else if let m = c["spo2_raw_median"].d {
+        parts.append("SpO₂ \(FF.num(m, 0)) % sur \(c["spo2_points"].i ?? 0) mesures")
+      }
+    } else if on {
       parts.append("\(x["windows"].i ?? 0) fenêtres · \((x["r20_seconds"].i ?? 0) / 60) min enregistrées")
       if (x["r20_seconds"].i ?? 0) > 0 {
         parts.append((x["spo2_seconds"].i ?? 0) > 0 ? "rouge + infrarouge présents" : "rouge + infrarouge absents")

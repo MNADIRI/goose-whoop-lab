@@ -955,6 +955,10 @@ struct FormeSportView: View {
             FormeRow(label: z["name"].s ?? "", sub: [z["note"].s, z["pace_fast"].d == nil ? nil : hr].compactMap { $0 }.joined(separator: " · "),
                      value: z["pace_fast"].d == nil ? (hr ?? "—") : "\(TF.pace(z["pace_fast"].d))–\(TF.pace(z["pace_slow"].d))")
           }
+          if let v = plan.j["aerobic_threshold"]["hr"].d {
+            FormeDivider()
+            FormeRow(label: "Seuil aérobie mesuré", sub: "DFA-α1 sur \(plan.j["aerobic_threshold"]["runs"].i ?? 0) sorties · plafond de l'endurance", value: "\(Int(v)) bpm")
+          }
         }
         .padding(.top, 8)
       }

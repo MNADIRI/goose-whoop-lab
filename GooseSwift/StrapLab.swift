@@ -24,6 +24,29 @@ import SwiftUI
 //    the strap), set/force_dp_type (no getter, so no way back to the original history format),
 //    force_trim / power cycle (delete stored data).
 //
+// 4. "ECG / AFE" (9 Dec, Marwan: "accède aux registres ECG et BioZ"): the MAX86176 has an ECG
+//    front end (registers 0x90-0xA9) and no BioZ (that is the MAX86178). The 5.0 firmware has no
+//    raw register command; what touches the AFE is 39-44 (LED drive, TIA gain, bias offset: the
+//    gets answered UNSUPPORTED on 17 Nov, timed out on 8 Dec), the research packet 131/132 (132
+//    UNSUPPORTED) and the ECG "Labrador" commands 124 / 125 / 139 (no answer recorded so far). The
+//    campaign reads 40/42/44 in every payload form (slot index 0-8), the config / flag keys named
+//    after the ECG and AFE, then switches each ECG command on for 30 s (alone, together, and with
+//    the optical stream on) and counts every packet type received, packet 16 (raw ECG) above all;
+//    each one is switched off again. The setters 39/41/43 are not sent: a wrong LED drive or gain
+//    could leave the optical sensor badly configured until a reboot.
+//
+// 5. "Écriture AFE + balayage" (9 Dec, Marwan: "pousse au maximum le reverse engineering, tu as
+//    tous les accès"). The firmware tells a missing command (UNSUPPORTED, 3) from a present one fed a
+//    bad payload (FAILURE, 0). Step 1 sends 39/41/43 with incomplete payloads, which a present
+//    command rejects without applying anything. Only a command that is present goes to step 2: real
+//    writes, each one replaying the value the live optical stream (R20) shows for a slot (a no-op
+//    when the guessed layout is right), then the same slot at 90 % for 20 s, the R20 slot table
+//    compared before / during / after, the original written back, and the optical mode switched
+//    off and on (the firmware reloads its AFE settings then) when the table did not come back.
+//    Step 3 sweeps every command number absent from the catalogue with payload 01, only right
+//    after a completed history sync (nothing unsynced on the strap), resumable, and a number after
+//    which the strap disconnected is never sent again.
+//
 // 3. Autopilot (Marwan, 7 Dec: "arrange-toi pour que je n'aie rien à faire"): both run by themselves,
 //    see `autopilotTick`; the lever that gives R-R in motion is adopted with every movement capture.
 //    Every file is also written to the whoop-lab data folder (iCloud Drive), under strap_lab/.
@@ -43,6 +66,8 @@ final class StrapLabTap: @unchecked Sendable {
 
   private let lock = NSLock()
   private var active = false
+  /// last live optical frame (43/20), kept even when no window is open: the AFE write lab reads it
+  private var lastR20: (at: Date, payload: [UInt8])?
   private var current = Snapshot()
   private var motionSum = 0.0
 
@@ -72,9 +97,14 @@ final class StrapLabTap: @unchecked Sendable {
 
   /// Every notification of the strap: packet type (and layout for data streams), IMU motion.
   func observe(_ value: Data) {
-    guard isActive else { return }
     for frame in GooseBLEClient.v5Frames(in: value) {
       guard let p = GooseBLEClient.v5Payload(in: frame), let type = p.first else { continue }
+      if type == 43, p.count == 2128, p[1] == 20 {
+        lock.lock()
+        lastR20 = (Date(), p)
+        lock.unlock()
+      }
+      guard isActive else { continue }
       var key = "\(type)"
       if [43, 47, 52].contains(type), p.count > 1 { key += "/\(p[1])" }
       let motion: Double? = (type == 43 && p.count > 1 && p[1] == 21) ? Self.motionG(p) : nil
@@ -87,6 +117,26 @@ final class StrapLabTap: @unchecked Sendable {
       }
       lock.unlock()
     }
+  }
+
+  /// LED drive / ADC range / DAC offset of the 10 optical slots in the last live R20 frame
+  /// (whoop5_records::decode_r20, payload offsets = frame offsets - 8), if it is under `maxAge` s old.
+  func r20Config(maxAge: TimeInterval = 5) -> [String: [Int]]? {
+    lock.lock()
+    let last = lastR20
+    lock.unlock()
+    guard let last, Date().timeIntervalSince(last.at) <= maxAge else { return nil }
+    let p = last.payload
+    func u16(_ o: Int) -> Int { Int(p[o]) | Int(p[o + 1]) << 8 }
+    func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
+    func i16(_ o: Int) -> Int { Int(Int16(bitPattern: UInt16(u16(o)))) }
+    var out: [String: [Int]] = [:]
+    for (k, fo) in [26, 448, 870, 1292, 1714].enumerated() {
+      let b = fo - 8
+      out["\(k)a"] = [Int(p[b + 1]), u16(b + 2), Int(p[b + 7]), u32(b + 8), i16(b + 12)]
+      out["\(k)b"] = [Int(p[b + 4]), u16(b + 5), Int(p[b + 14]), u32(b + 15), i16(b + 19)]
+    }
+    return out
   }
 
   func rr(count: Int, source: String) {
@@ -157,6 +207,12 @@ enum StrapLabKey {
   static let promoted = "strapLab.promoted"
   static let promotedOn = "strapLab.promotedOn"
   static let promotedOff = "strapLab.promotedOff"
+  static let ecgDone = "strapLab.ecgDoneRevision"
+  static let afeDone = "strapLab.afeDoneRevision"
+  static let sweepDone = "strapLab.sweepDoneRevision"
+  static let sweepNext = "strapLab.sweepNext"
+  static let sweepSkip = "strapLab.sweepSkip"
+  static let afeBlocked = "strapLab.afeBlocked"
 }
 
 @MainActor
@@ -239,6 +295,9 @@ final class StrapLabController: ObservableObject {
   // MARK: one command
 
   private func send(_ p: Probe, timeout: Double = 3.0) async -> Answer {
+    if GooseBLEClient.opticalOffBlocked().contains(p.number), p.payload.last == 0 {
+      return Answer(command: Int(p.number), title: p.title, payload: Data(p.payload).hexString, status: "kept_on", result: "optical stream kept on (night or session)", body: "", ascii: "", ms: 0)
+    }
     var tries = 0
     var seq: UInt8?
     while seq == nil && tries < 20 && !stopRequested {
@@ -368,6 +427,286 @@ final class StrapLabController: ObservableObject {
     if complete { UserDefaults.standard.set(Self.labRevision, forKey: StrapLabKey.readDone) }
     save(kind: "read", payload: ["answers": answers.map(Self.dict), "keys_found": found.count, "complete": complete, "auto": auto, "lab_revision": Self.labRevision])
     status = "\(complete ? "Terminé" : "Interrompu (reprise automatique)") : \(answers.count) requêtes, \(answers.filter { $0.status == "ok" }.count) réponses OK, \(found.count) clés trouvées"
+    running = false
+    refreshAutopilotStatus()
+  }
+
+  // MARK: 4. ECG / AFE
+
+  static let ecgRevision = 1
+
+  static let ecgKeyNames: [String] = [
+    "ecg", "ecg_enabled", "ecg_enable", "ecg_mode", "ecg_config", "ecg_lead", "lead_detect", "lead_off",
+    "labrador", "labrador_enabled", "labrador_raw", "labrador_filtered", "afe", "afe_config", "afe_mode",
+    "max86176", "max8617x", "ppg_config", "ppg_rate", "ppg_odr", "led_drive", "tia_gain", "bias_offset",
+    "spo2_config", "meas1", "meas_config", "bioz", "bia", "impedance", "skin_conductance", "eda",
+    "ECG", "LABRADOR", "AFE", "MAX86176", "BIOZ",
+  ]
+
+  func runEcgCampaign() {
+    guard !running else { return }
+    running = true
+    Task { @MainActor in await self.ecgCampaign(auto: false) }
+  }
+
+  private func ecgCampaign(auto: Bool) async {
+    stopRequested = false
+    lines = []
+    if auto { autopilot = "Campagne ECG / AFE en cours" }
+    var answers: [Answer] = []
+    func log(_ a: Answer) {
+      answers.append(a)
+      if a.status != "timeout" || answers.count % 10 == 0 {
+        lines.insert("\(a.command) \(a.title) [\(a.payload.prefix(12))] → \(a.result) \(a.body.prefix(40))", at: 0)
+      }
+      status = "\(answers.count) requêtes · \(answers.filter { $0.status == "ok" }.count) réponses OK"
+    }
+    // 1. AFE getters in every payload form
+    let getters: [(UInt8, String)] = [(40, "get_led_drive"), (42, "get_tia_gain"), (44, "get_bias_offset")]
+    var forms: [[UInt8]] = [[], [0], [1], [1, 0], [1, 1]]
+    forms += (0..<9).map { [1, UInt8($0)] } + (0..<9).map { [UInt8($0)] }
+    for (n, t) in getters where !stopRequested {
+      for f in forms where !stopRequested {
+        log(await send(Probe(number: n, payload: f, title: t), timeout: 2.0))
+      }
+    }
+    // research packet: indices past the first campaign
+    for k in 8..<16 where !stopRequested {
+      log(await send(Probe(number: 132, payload: [1, UInt8(k)], title: "get_research_packet[\(k)]"), timeout: 2.0))
+    }
+    // 2. config / flag keys named after the ECG and the AFE
+    let zeros = [UInt8](repeating: 0, count: 32)
+    var zeroBody: [UInt8: String] = [:]
+    for n in [121, 128] as [UInt8] where !stopRequested {
+      let t = n == 121 ? "get_device_config_value" : "get_feature_flag_value"
+      let z = await send(Probe(number: n, payload: [1] + zeros, title: "\(t) zero"), timeout: 2.0)
+      zeroBody[n] = z.body
+      log(z)
+      for name in Self.ecgKeyNames where !stopRequested {
+        for (label, key) in Self.keys(for: name) where !stopRequested {
+          log(await send(Probe(number: n, payload: [1] + key, title: "\(t) \(label)"), timeout: 2.0))
+        }
+      }
+    }
+    let keysFound = answers.filter { [121, 128].contains($0.command) && $0.status == "ok" && $0.title.contains(":") && !$0.body.isEmpty && $0.body != zeroBody[UInt8($0.command)] }
+    // 3. ECG commands on for 30 s, packets counted, then off
+    let on = { (n: UInt8, t: String) in Probe(number: n, payload: [1, 1], title: "\(t)_on") }
+    let off = { (n: UInt8, t: String) in Probe(number: n, payload: [1, 0], title: "\(t)_off") }
+    let gen = (UInt8(124), "labrador_generation"), save_ = (UInt8(125), "labrador_raw_save"), filt = (UInt8(139), "labrador_filtered")
+    let optical = [Probe(number: 107, payload: [1, 1], title: "enable_optical_data_on"), Probe(number: 108, payload: [1, 1], title: "toggle_optical_mode_on")]
+    let opticalOff = [Probe(number: 108, payload: [1, 0], title: "toggle_optical_mode_off"), Probe(number: 107, payload: [1, 0], title: "enable_optical_data_off")]
+    let tests: [(String, [Probe], [Probe])] = [
+      ("control", [], []),
+      ("124", [on(gen.0, gen.1)], [off(gen.0, gen.1)]),
+      ("125", [on(save_.0, save_.1)], [off(save_.0, save_.1)]),
+      ("139", [on(filt.0, filt.1)], [off(filt.0, filt.1)]),
+      ("124 + 125 + 139", [on(gen.0, gen.1), on(save_.0, save_.1), on(filt.0, filt.1)], [off(filt.0, filt.1), off(save_.0, save_.1), off(gen.0, gen.1)]),
+      ("124 + 139, payload 01", [Probe(number: 124, payload: [1], title: "labrador_generation_on_short"), Probe(number: 139, payload: [1], title: "labrador_filtered_on_short")],
+       [Probe(number: 139, payload: [0], title: "labrador_filtered_off_short"), Probe(number: 124, payload: [0], title: "labrador_generation_off_short")]),
+      ("optique + 124 + 139", optical + [on(gen.0, gen.1), on(filt.0, filt.1)], [off(filt.0, filt.1), off(gen.0, gen.1)] + opticalOff),
+      ("control fin", [], []),
+    ]
+    var runs: [[String: Any]] = []
+    _ = await send(Probe(number: 3, payload: [1], title: "realtime_hr_on"))
+    for (name, ons, offs) in tests where !stopRequested {
+      status = "ECG : \(name)"
+      var a: [Answer] = []
+      for p in ons { let r = await send(p); a.append(r); log(r) }
+      StrapLabTap.shared.start()
+      try? await Task.sleep(nanoseconds: 30_000_000_000)
+      let snap = StrapLabTap.shared.stop()
+      var b: [Answer] = []
+      for p in offs { let r = await send(p); b.append(r); log(r) }
+      let ecgPackets = snap.packets.filter { $0.key == "16" || $0.key.hasSuffix("/16") || $0.key.hasSuffix("/17") }.values.reduce(0, +)
+      lines.insert("\(name) : \(snap.packets.count) types de paquets, paquets ECG \(ecgPackets)", at: 0)
+      runs.append(["test": name, "on": a.map(Self.dict), "off": b.map(Self.dict), "packets": snap.packets, "ecg_packets": ecgPackets])
+    }
+    _ = await send(Probe(number: 3, payload: [0], title: "realtime_hr_off"))
+    let complete = !stopRequested
+    if complete { UserDefaults.standard.set(Self.ecgRevision, forKey: StrapLabKey.ecgDone) }
+    let ecgTotal = runs.reduce(0) { $0 + ($1["ecg_packets"] as? Int ?? 0) }
+    save(kind: "ecg-afe", payload: ["answers": answers.map(Self.dict), "toggles": runs, "keys_found": keysFound.map(Self.dict),
+                                    "ecg_packets_total": ecgTotal, "complete": complete, "auto": auto, "ecg_revision": Self.ecgRevision])
+    status = "\(complete ? "Terminé" : "Interrompu (reprise automatique)") : \(answers.filter { $0.status == "ok" }.count) réponses OK sur \(answers.count), \(keysFound.count) clés, \(ecgTotal) paquets ECG"
+    running = false
+    refreshAutopilotStatus()
+  }
+
+  // MARK: 5. AFE writes and command sweep
+
+  static let afeRevision = 1
+  static let sweepRevision = 1
+  /// command numbers of Rust/core/src/commands.rs (the APK catalogue); the sweep sends the others
+  static let catalogue: Set<Int> = [1, 2, 3, 7, 10, 11, 14, 16, 19, 20, 22, 23, 25, 26, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
+    43, 44, 45, 52, 53, 63, 66, 67, 68, 69, 76, 77, 79, 80, 81, 82, 83, 84, 96, 97, 98, 105, 106, 107, 108, 115, 116, 117,
+    118, 119, 120, 121, 122, 123, 124, 125, 128, 131, 132, 139, 140, 141, 142, 143, 144, 145, 151, 153, 154]
+
+  static func present(_ a: Answer) -> Bool { a.status == "ok" || a.result.hasPrefix("FAILURE") || a.result.hasPrefix("PENDING") }
+
+  func runAfeCampaign() {
+    guard !running else { return }
+    running = true
+    Task { @MainActor in
+      await self.afeCampaign(auto: false)
+      if self.stopRequested { self.running = false } else { await self.commandSweep(auto: false) }
+    }
+  }
+
+  private func opticalOn() async {
+    for p in [Probe(number: 107, payload: [1, 1], title: "enable_optical_data_on"), Probe(number: 108, payload: [1, 1], title: "toggle_optical_mode_on")] { _ = await send(p) }
+  }
+
+  private func opticalOff() async {
+    for p in [Probe(number: 108, payload: [1, 0], title: "toggle_optical_mode_off"), Probe(number: 107, payload: [1, 0], title: "enable_optical_data_off")] { _ = await send(p) }
+  }
+
+  /// R20 slot table, waiting up to 15 s for a fresh frame
+  private func r20Table() async -> [String: [Int]]? {
+    for _ in 0..<15 {
+      if let t = StrapLabTap.shared.r20Config(maxAge: 2) { return t }
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+    }
+    return nil
+  }
+
+  static func diff(_ a: [String: [Int]]?, _ b: [String: [Int]]?) -> [String] {
+    guard let a, let b else { return ["no_frame"] }
+    return a.keys.sorted().filter { a[$0] != b[$0] }.map { "\($0): \(a[$0] ?? []) → \(b[$0] ?? [])" }
+  }
+
+  private func afeCampaign(auto: Bool) async {
+    stopRequested = false
+    lines = []
+    if auto { autopilot = "Campagne d'écriture du capteur optique en cours" }
+    var answers: [Answer] = []
+    func log(_ a: Answer) {
+      answers.append(a)
+      lines.insert("\(a.command) \(a.title) [\(a.payload.prefix(16))] → \(a.result)", at: 0)
+      status = "\(answers.count) requêtes · \(answers.filter(Self.present).count) commandes présentes"
+    }
+    // step 1: is the command in the firmware at all? (incomplete payloads apply nothing)
+    let setters: [(UInt8, String, UInt8)] = [(39, "set_led_drive", 40), (41, "set_tia_gain", 42), (43, "set_bias_offset", 44)]
+    var presentSetters: [(UInt8, String)] = []
+    for (n, t, get) in setters where !stopRequested {
+      var here = false
+      for f in [[], [1]] as [[UInt8]] where !stopRequested {
+        var a = await send(Probe(number: n, payload: f, title: "\(t) probe"))
+        if a.status == "timeout" { a = await send(Probe(number: n, payload: f, title: "\(t) probe (retry)")) }
+        log(a)
+        if Self.present(a) { here = true }
+      }
+      for f in [[], [1]] as [[UInt8]] where !stopRequested {
+        let g = await send(Probe(number: get, payload: f, title: "get \(t.dropFirst(4))"))
+        log(g)
+        if Self.present(g) { here = true }
+      }
+      if here { presentSetters.append((n, t)) }
+    }
+    // step 2: real writes, only on a command that exists
+    var effects: [[String: Any]] = []
+    if !presentSetters.isEmpty, !stopRequested, !UserDefaults.standard.bool(forKey: StrapLabKey.afeBlocked) {
+      _ = await send(Probe(number: 3, payload: [1], title: "realtime_hr_on"))
+      await opticalOn()
+      let base = await r20Table()
+      for (n, t) in presentSetters where !stopRequested {
+        guard let base else { break }
+        // which R20 field the setter drives: 39 → drive (10 µA steps), 41 → ADC range (µA), 43 → DAC offset (10 nA)
+        let field = n == 39 ? 1 : n == 41 ? 3 : 4
+        for (i, key) in base.keys.sorted().enumerated() where !stopRequested {
+          let v = base[key]![field]
+          let lowered = n == 41 ? max(4, v / 2) : v * 9 / 10
+          let forms: [(String, (Int) -> [UInt8])] = [
+            ("rev,slot,u16", { [1, UInt8(i), UInt8($0 & 0xff), UInt8(($0 >> 8) & 0xff)] }),
+            ("rev,slot,u8", { [1, UInt8(i), UInt8(min(255, n == 39 ? $0 * 256 / 12800 : $0))] }),
+            ("slot,u16", { [UInt8(i), UInt8($0 & 0xff), UInt8(($0 >> 8) & 0xff)] }),
+          ]
+          for (form, build) in forms where !stopRequested {
+            let same = await send(Probe(number: n, payload: build(v), title: "\(t) \(key) \(form) = \(v) (même valeur)"))
+            log(same)
+            guard same.status == "ok" else { continue }
+            let afterSame = await r20Table()
+            let set = await send(Probe(number: n, payload: build(lowered), title: "\(t) \(key) \(form) = \(lowered)"))
+            log(set)
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            let during = await r20Table()
+            let back = await send(Probe(number: n, payload: build(v), title: "\(t) \(key) \(form) retour = \(v)"))
+            log(back)
+            var after = await r20Table()
+            var reloaded = false
+            if !Self.diff(base, after).isEmpty {
+              await opticalOff()
+              await opticalOn()
+              after = await r20Table()
+              reloaded = true
+            }
+            let restored = Self.diff(base, after).isEmpty
+            let changed = Self.diff(base, during)
+            lines.insert("\(t) \(key) \(form) : \(changed.isEmpty ? "aucun effet visible" : changed.joined(separator: ", "))\(restored ? "" : " · NON RESTAURÉ")", at: 0)
+            effects.append(["command": Int(n), "slot": key, "form": form, "value": v, "lowered": lowered,
+                            "same_value_effect": Self.diff(base, afterSame), "effect": changed,
+                            "restored": restored, "reloaded_optical_mode": reloaded])
+            if !restored {
+              UserDefaults.standard.set(true, forKey: StrapLabKey.afeBlocked)
+              ble?.record(level: .warn, source: "strap_lab", title: "afe.not_restored", body: "\(t) \(key) \(form)")
+              stopRequested = true
+            }
+            break // one accepted form per slot is enough
+          }
+        }
+      }
+      await opticalOff()
+      _ = await send(Probe(number: 3, payload: [0], title: "realtime_hr_off"))
+    }
+    let complete = !stopRequested || UserDefaults.standard.bool(forKey: StrapLabKey.afeBlocked)
+    if complete { UserDefaults.standard.set(Self.afeRevision, forKey: StrapLabKey.afeDone) }
+    save(kind: "afe-write", payload: ["answers": answers.map(Self.dict), "present_setters": presentSetters.map { Int($0.0) },
+                                     "effects": effects, "complete": complete, "auto": auto, "afe_revision": Self.afeRevision])
+    status = presentSetters.isEmpty
+      ? "Écriture du capteur optique : 39/41/43 absentes du firmware (\(answers.count) requêtes)"
+      : "Écriture du capteur optique : \(presentSetters.count) commandes présentes, \(effects.count) essais"
+    if auto { running = false; refreshAutopilotStatus() }
+  }
+
+  /// every command number outside the catalogue, payload 01, resumable
+  private func commandSweep(auto: Bool) async {
+    stopRequested = false
+    if auto { autopilot = "Balayage des commandes inconnues en cours" }
+    let d = UserDefaults.standard
+    var skip = Set(d.array(forKey: StrapLabKey.sweepSkip) as? [Int] ?? [])
+    let todo = (0...255).filter { !Self.catalogue.contains($0) && !skip.contains($0) }
+    var start = d.integer(forKey: StrapLabKey.sweepNext)
+    var answers: [Answer] = []
+    for n in todo where n >= start && !stopRequested {
+      // nothing unsynced on the strap: an unknown command could be one that clears its memory
+      guard let ble, let synced = ble.lastHistoricalSyncCompletedAt, Date().timeIntervalSince(synced) < 30 * 60 else {
+        lines.insert("Balayage en pause : synchronisation récente attendue", at: 0)
+        break
+      }
+      d.set(n, forKey: StrapLabKey.sweepNext)
+      var a = await send(Probe(number: UInt8(n), payload: [1], title: "unknown_\(n)"), timeout: 2.5)
+      if a.status == "timeout" { a = await send(Probe(number: UInt8(n), payload: [1], title: "unknown_\(n) (retry)"), timeout: 2.5) }
+      answers.append(a)
+      if Self.present(a) { lines.insert("\(n) présente : \(a.result) \(a.body.prefix(40))", at: 0) }
+      status = "Balayage : commande \(n) · \(answers.filter(Self.present).count) présentes"
+      try? await Task.sleep(nanoseconds: 300_000_000)
+      if ble.connectionState != "ready" {
+        // the strap dropped (reboot?): never send this number again, resume once it is back
+        skip.insert(n)
+        d.set(Array(skip), forKey: StrapLabKey.sweepSkip)
+        d.set(n + 1, forKey: StrapLabKey.sweepNext)
+        ble.record(level: .warn, source: "strap_lab", title: "sweep.disconnect", body: "after command \(n)")
+        lines.insert("Le bracelet s'est déconnecté après la commande \(n) : retirée du balayage", at: 0)
+        stopRequested = true
+      }
+      start = n + 1
+    }
+    let complete = !todo.contains { $0 >= start } && !stopRequested
+    if complete { d.set(Self.sweepRevision, forKey: StrapLabKey.sweepDone); d.set(0, forKey: StrapLabKey.sweepNext) }
+    if !answers.isEmpty {
+      save(kind: "sweep", payload: ["answers": answers.map(Self.dict), "present": answers.filter(Self.present).map { $0.command },
+                                   "skipped_after_disconnect": Array(skip), "complete": complete, "auto": auto, "sweep_revision": Self.sweepRevision])
+    }
+    status = "Balayage \(complete ? "terminé" : "interrompu (reprise automatique)") : \(answers.filter(Self.present).count) commandes présentes sur \(answers.count)"
     running = false
     refreshAutopilotStatus()
   }
@@ -533,6 +872,25 @@ final class StrapLabController: ObservableObject {
       Task { @MainActor in await self.readCampaign(auto: true) }
       return
     }
+    if UserDefaults.standard.integer(forKey: StrapLabKey.ecgDone) < Self.ecgRevision {
+      guard daytime, !activityActive(), !captureActive() else { return }
+      running = true
+      Task { @MainActor in await self.ecgCampaign(auto: true) }
+      return
+    }
+    if UserDefaults.standard.integer(forKey: StrapLabKey.afeDone) < Self.afeRevision {
+      guard daytime, !activityActive(), !captureActive() else { return }
+      running = true
+      Task { @MainActor in await self.afeCampaign(auto: true) }
+      return
+    }
+    if UserDefaults.standard.integer(forKey: StrapLabKey.sweepDone) < Self.sweepRevision,
+       let synced = ble.lastHistoricalSyncCompletedAt, Date().timeIntervalSince(synced) < 20 * 60 {
+      guard daytime, !activityActive(), !captureActive() else { return }
+      running = true
+      Task { @MainActor in await self.commandSweep(auto: true) }
+      return
+    }
     guard nextLever() != nil else { return }
     if activityActive() {
       guard Date().timeIntervalSince(lastWindowEnd) > 30 else { return }
@@ -672,7 +1030,10 @@ final class StrapLabController: ObservableObject {
     let need = levers.count * Self.windowsPerLever
     let done = levers.reduce(0) { $0 + min(counts[$1.id, default: 0], Self.windowsPerLever) }
     let adopted = d.string(forKey: StrapLabKey.promoted).map { "levier adopté : \($0)" } ?? (done >= need ? "aucun levier ne donne de R-R en mouvement" : "R-R en mouvement : \(done)/\(need) mesures")
-    autopilot = "\(read) · \(adopted)"
+    let ecg = d.integer(forKey: StrapLabKey.ecgDone) >= Self.ecgRevision ? "campagne ECG faite" : "campagne ECG en attente du bracelet"
+    let afe = d.integer(forKey: StrapLabKey.afeDone) >= Self.afeRevision ? "écriture optique testée" : "écriture optique en attente"
+    let sweep = d.integer(forKey: StrapLabKey.sweepDone) >= Self.sweepRevision ? "balayage fait" : "balayage \(d.integer(forKey: StrapLabKey.sweepNext))/255"
+    autopilot = "\(read) · \(ecg) · \(afe) · \(sweep) · \(adopted)"
   }
 
   private func countdownWindow(seconds: Int) async {
@@ -733,6 +1094,18 @@ struct FormeStrapLabView: View {
         .padding(.top, 20)
       FrostCard(radius: 32, padding: 18, spacing: 10) {
         button("Lancer la campagne de lecture", icon: "magnifyingglass") { lab.runReadCampaign() }
+      }
+      .padding(.top, 12)
+      SectionTitle(title: "Manuel : ECG et capteur optique", subtitle: "Lit les réglages du capteur optique sous toutes les formes, cherche les clés ECG, puis allume chaque commande ECG 30 s et compte les paquets reçus. Environ 10 min, bracelet connecté.")
+        .padding(.top, 20)
+      FrostCard(radius: 32, padding: 18, spacing: 10) {
+        button("Lancer la campagne ECG", icon: "waveform.path.ecg") { lab.runEcgCampaign() }
+      }
+      .padding(.top, 12)
+      SectionTitle(title: "Manuel : écriture optique et commandes inconnues", subtitle: "Vérifie si le firmware accepte les réglages LED, gain et décalage, les essaie un par un avec retour à la valeur d'origine, puis essaie chaque numéro de commande absent du catalogue. Environ 15 min, juste après une synchronisation.")
+        .padding(.top, 20)
+      FrostCard(radius: 32, padding: 18, spacing: 10) {
+        button("Lancer l'écriture et le balayage", icon: "cpu") { lab.runAfeCampaign() }
       }
       .padding(.top, 12)
       SectionTitle(title: "R-R en mouvement", subtitle: "Chaque levier est allumé, puis 15 s immobile et 40 s en bougeant les bras ; les R-R reçus sont comptés, puis le levier est éteint. Environ 1 min par expérience.")

@@ -16,6 +16,7 @@ struct FormeOpticalView: View {
         ppgHrv(day)
         perfusion(day)
         pulseWave(day)
+        FormeBloodPressureCard(store: .shared, dayKey: day.key)
         spo2(day)
       }
       FormeNightOpticsCard(store: NightOpticsController.shared)
@@ -185,7 +186,7 @@ struct FormeOpticalView: View {
         FormeRow(label: "Indice de réflexion", sub: "hauteur de l'onde diastolique / systolique", value: ratio(f["diastolic"]["reflection_index"].d, prev.map { $0["diastolic"]["reflection_index"].d }))
         FormeDivider()
         FormeRow(label: "Rapport b/a", sub: "courbure de la montée (dérivée seconde)", value: ratio(f["b_over_a"].d, prev.map { $0["b_over_a"].d }))
-        Text("Des indices de forme, suivis d'une nuit à l'autre : ils dépendent aussi du serrage, de la température et de la position du bras, et ne donnent pas une pression artérielle.")
+        Text("Des indices de forme, suivis d'une nuit à l'autre : ils dépendent aussi du serrage, de la température et de la position du bras. La tension ci-dessous les combine.")
           .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
       } else {
         Text(w["reason"].s.map { _ in "Pas assez de battements immobiles cette nuit (\(w["beats"].i ?? 0) sur 60 nécessaires)." } ?? "Pas de mesure optique cette nuit.")

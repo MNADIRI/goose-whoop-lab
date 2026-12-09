@@ -350,6 +350,12 @@ struct PhysioCard: View {
       let from = (p["rmssd_recovery_from_s"].d ?? 60) / 60
       rows.append(("VFC de récupération", "RMSSD sur 2 min, dès \(FF.num(from, from == from.rounded() ? 0 : 1)) min après l'arrêt : le bracelet n'envoie les intervalles qu'au poignet immobile", "\(FF.num(r)) ms"))
     }
+    if running, p["dfa"]["reliable"].b == true, let v = p["dfa"]["vt1_hr"].d {
+      let vt2 = p["dfa"]["vt2_hr"].d.map { " · 2e seuil \(FF.num($0)) bpm" } ?? ""
+      rows.append(("Seuil aérobie (DFA-α1)", "Pouls où la corrélation des battements (α1) passe sous 0,75, sur \(p["dfa"]["windows_valid"].i ?? 0) fenêtres de 2 min\(vt2) · au-dessous, c'est de l'endurance", "\(FF.num(v)) bpm"))
+    } else if running, let a = p["dfa"]["alpha1_mean"].d, (p["dfa"]["windows_valid"].i ?? 0) >= 3 {
+      rows.append(("DFA-α1 moyen", "Corrélation des battements sur \(p["dfa"]["windows_valid"].i ?? 0) fenêtres de 2 min · au-dessus de 0,75 : sous le seuil aérobie", FF.num(a, 2)))
+    }
     if let r = p["resp_rpm"].d { rows.append(("Respiration", "Estimée par l'arythmie respiratoire du cœur (\(p["resp_windows"].i ?? 0) fenêtres calmes)", "\(FF.num(r)) /min")) }
     if let r = p["resp_recovery_rpm"].d { rows.append(("Respiration de récupération", "Pendant les 2 min immobiles après l'arrêt", "\(FF.num(r)) /min")) }
     if let c = p["rr_coverage_pct"].d {

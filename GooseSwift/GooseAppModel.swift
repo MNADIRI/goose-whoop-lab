@@ -352,6 +352,13 @@ final class GooseAppModel: ObservableObject {
       return self.activeActivityPersistence != nil || (self.sport.capturing && ["active", "ending"].contains(self.sport.state))
     }
     StrapLabController.shared.captureActive = { [weak self] in self?.activeHealthPacketCapture != nil }
+    // a sport session owns the optical stream (107/108): night windows neither open nor force OFF then
+    NightOpticsController.shared.activityActive = StrapLabController.shared.activityActive
+    // the optical stream is never switched off at night nor during a session (Marwan, 9 Dec)
+    GooseBLEClient.opticalOffBlocked = {
+      if StrapLabController.shared.activityActive() { return [107, 108, 153] }
+      return NightOpticsController.isNightHours() ? [107, 153] : []
+    }
     let heartRateSamplePipeline = self.heartRateSamplePipeline
     heartRateSamplePipeline.onHeartRateTimelineSnapshot = { [weak self] snapshot in
       Task { @MainActor in

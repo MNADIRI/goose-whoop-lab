@@ -43,6 +43,7 @@ pub mod validation_labels;
 pub mod whoop_lab_analysis;
 pub mod whoop_lab_k18;
 pub mod baselines;
+pub mod blood_pressure;
 pub mod body_comp;
 pub mod daily_context;
 pub mod dsp;

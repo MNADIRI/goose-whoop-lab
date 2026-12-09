@@ -28,7 +28,7 @@ use crate::dsp::{median, round};
 use crate::ppg::{bandpass, i32s, ADC_FULL, FS, OFFSET_UA};
 use crate::GooseResult;
 
-pub const ALGORITHM_VERSION: &str = "night-optics-2";
+pub const ALGORITHM_VERSION: &str = "night-optics-3"; // 3: continuous nights (9 Dec)
 /// strap SpO2 schedule
 pub const SPO2_PERIOD_S: i64 = 1200;
 pub const SPO2_LEN_S: i64 = 30;
@@ -249,6 +249,162 @@ fn window_frames(conn: &Connection, from: i64, to: i64) -> GooseResult<(Frames, 
     Ok((frames, cfg))
 }
 
+// ------------------------------------------------------------------ continuous nights (9 Dec)
+//
+// From 9 Dec the optical stream runs the whole night (21 h -> 10 h, one "continuous" window). What it
+// brings, measured on the 1 745 s of R20 recorded before: green (block 0) and the two dark /
+// contact slots (3, 4) are sampled every second; red (block 1) and infrared (block 2) were never
+// sampled outside the strap's own SpO2 measurement (30 s every 20 min). So a continuous night gives:
+// - the green pulse all night: perfusion index per minute (vasoconstriction / dilation trend, the
+//   R26 bursts give 40 s every 20 min only);
+// - the raw red / infrared pair of every SpO2 measurement of the strap (about 30 a night instead of
+//   the few a window caught): one calibration point each against the strap's own value;
+// - if the pair turns out to be sampled outside those measurements too (`pair_outside_seconds`), a
+//   continuous saturation curve: desaturation index (drops >= 3 points), time under 90 %, nadir.
+
+/// photocurrent (uA) per second of one slot "a" channel; a frame's offset applies from the next one
+fn channel_seconds(conn: &Connection, block: i64, from: i64, to: i64) -> GooseResult<BTreeMap<i64, Vec<f64>>> {
+    let mut st = conn.prepare_cached("SELECT ts, range_raw, offset_raw, count, samples FROM whoop5_r20_slot WHERE block = ?1 AND slot = 'a' AND ts >= ?2 AND ts <= ?3 ORDER BY ts")?;
+    let rows = st.query_map(params![block, from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+    let mut out = BTreeMap::new();
+    let mut prev_off: Option<f64> = None;
+    for row in rows {
+        let (ts, range, offset, count, samples) = row?;
+        let off = prev_off.unwrap_or(offset as f64);
+        prev_off = Some(offset as f64);
+        if count > 0 {
+            out.insert(ts, i32s(&samples).iter().map(|v| v * range as f64 / ADC_FULL + off * OFFSET_UA).collect());
+        }
+    }
+    Ok(out)
+}
+
+/// level / pulse / pulsatility over [t, t + len): at least 90 % of the seconds present
+fn epoch(ch: &BTreeMap<i64, Vec<f64>>, t: i64, len: i64) -> Option<(f64, f64, f64)> {
+    let secs: Vec<&Vec<f64>> = ch.range(t..t + len).map(|(_, v)| v).collect();
+    if (secs.len() as i64) * 10 < len * 9 {
+        return None;
+    }
+    level_pulse(&secs.into_iter().flatten().copied().collect::<Vec<_>>())
+}
+
+/// the strap's SpO2 measurements: runs of valid R18 values (70-100 %), (start, end, median %)
+fn strap_measurements(conn: &Connection, from: i64, to: i64) -> GooseResult<Vec<(i64, i64, f64)>> {
+    if !table_exists(conn, "whoop5_r18")? {
+        return Ok(Vec::new());
+    }
+    let v: Vec<(i64, i64)> = conn.prepare_cached("SELECT ts, sleep_adjacent_raw FROM whoop5_r18 WHERE ts >= ?1 AND ts <= ?2 AND sleep_adjacent_raw BETWEEN 70 AND 100 ORDER BY ts")?
+        .query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut runs: Vec<(i64, i64, Vec<f64>)> = Vec::new();
+    for (ts, x) in v {
+        match runs.last_mut() {
+            Some(r) if ts - r.1 <= 5 => { r.1 = ts; r.2.push(x as f64); }
+            _ => runs.push((ts, ts, vec![x as f64])),
+        }
+    }
+    Ok(runs.into_iter().filter(|r| r.2.len() >= 5).filter_map(|r| Some((r.0, r.1, median(&r.2)?))).collect())
+}
+
+pub struct Continuous {
+    /// (ratio of ratios, strap SpO2 %) per strap measurement
+    pub points: Vec<(f64, f64)>,
+    /// (ts, ratio) every 10 s over 30 s of pair, outside the strap's measurements
+    pub ratios: Vec<(i64, f64)>,
+    pub json: Value,
+}
+
+pub fn continuous_night(conn: &Connection, from: i64, to: i64) -> GooseResult<Continuous> {
+    let green = channel_seconds(conn, 0, from, to)?;
+    let red = channel_seconds(conn, 1, from, to)?;
+    let ir = channel_seconds(conn, 2, from, to)?;
+    // perfusion index of the green pulse, per minute
+    let mut pi: Vec<(i64, f64)> = Vec::new();
+    if let (Some(&a), Some(&z)) = (green.keys().next(), green.keys().next_back()) {
+        let mut t = a;
+        while t + 60 <= z + 1 {
+            if let Some((_, _, p)) = epoch(&green, t, 60) {
+                if (0.01..=20.0).contains(&p) {
+                    pi.push((t, p));
+                }
+            }
+            t += 60;
+        }
+    }
+    let pis: Vec<f64> = pi.iter().map(|p| p.1).collect();
+    let mut hourly: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    for (t, p) in &pi {
+        hourly.entry(t.div_euclid(3600) * 3600).or_default().push(*p);
+    }
+    let hourly: Vec<Value> = hourly.iter().filter_map(|(h, v)| Some(json!({"hour": h, "pi_pct": round(median(v)?, 3), "minutes": v.len()}))).collect();
+    // the pair inside each strap measurement
+    let meas = strap_measurements(conn, from, to)?;
+    let ratio = |t: i64, len: i64| -> Option<f64> {
+        let (_, _, r) = epoch(&red, t, len)?;
+        let (_, _, i) = epoch(&ir, t, len)?;
+        (i > 0.0).then(|| r / i).filter(|q| (0.2..=3.0).contains(q))
+    };
+    let mut points = Vec::new();
+    for (a, z, spo2) in &meas {
+        if let Some(q) = ratio(*a, (z - a + 1).max(20)) {
+            points.push((q, *spo2));
+        }
+    }
+    let inside = |t: i64| meas.iter().any(|(a, z, _)| t >= a - 10 && t <= z + 10);
+    let pair: Vec<i64> = red.keys().filter(|t| ir.contains_key(t)).copied().collect();
+    let outside = pair.iter().filter(|t| !inside(**t)).count();
+    let mut ratios = Vec::new();
+    if outside >= 600 {
+        for &t in pair.iter().filter(|t| *t % 10 == 0 && !inside(**t)) {
+            if let Some(q) = ratio(t, 30) {
+                ratios.push((t, q));
+            }
+        }
+    }
+    let json = json!({
+        "green_seconds": green.len(), "pair_seconds": pair.len(), "pair_outside_seconds": outside,
+        "strap_measurements": meas.len(), "spo2_points": points.len(),
+        "green_pi_median": median(&pis).map(|v| round(v, 3)), "green_pi_minutes": pis.len(), "green_pi_hourly": hourly,
+    });
+    Ok(Continuous { points, ratios, json })
+}
+
+/// desaturations on a saturation series (10-s steps): a drop of >= 3 points under the median of the
+/// previous 3 min, over when back within 1 point. Returns events, valid hours, % under 90, mean, nadir.
+pub fn desaturations(series: &[(i64, f64)]) -> Option<(usize, f64, f64, f64, f64)> {
+    if series.len() < 60 {
+        return None;
+    }
+    // 3-point median against single-epoch artefacts
+    let v: Vec<(i64, f64)> = (0..series.len())
+        .map(|i| {
+            let w: Vec<f64> = series[i.saturating_sub(1)..(i + 2).min(series.len())].iter().map(|p| p.1).collect();
+            (series[i].0, median(&w).unwrap_or(series[i].1))
+        })
+        .collect();
+    let mut events = 0;
+    let mut in_event = false;
+    for i in 0..v.len() {
+        let (t, x) = v[i];
+        let prev: Vec<f64> = v[..i].iter().rev().take_while(|p| t - p.0 <= 180).map(|p| p.1).collect();
+        if prev.len() < 6 {
+            continue;
+        }
+        let base = median(&prev)?;
+        if !in_event && x <= base - 3.0 {
+            events += 1;
+            in_event = true;
+        } else if in_event && x >= base - 1.0 {
+            in_event = false;
+        }
+    }
+    let hours = v.len() as f64 * 10.0 / 3600.0;
+    let xs: Vec<f64> = v.iter().map(|p| p.1).collect();
+    let under = xs.iter().filter(|x| **x < 90.0).count() as f64 / xs.len() as f64 * 100.0;
+    let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+    let nadir = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    Some((events, hours, under, mean, nadir))
+}
+
 pub fn report(args: &ReportArgs) -> GooseResult<Value> {
     let off = args.utc_offset_seconds;
     let now = now_or(args.now_unix);
@@ -257,11 +413,14 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
     let has_r26 = table_exists(&conn, "whoop5_r26")?;
     let synced_until: Option<i64> = if table_exists(&conn, "whoop5_r18")? { conn.query_row("SELECT MAX(ts) FROM whoop5_r18", [], |r| r.get(0))? } else { None };
     let mut windows = Vec::new();
+    let mut continuous: Vec<(usize, Continuous)> = Vec::new();
     for w in &args.windows {
         let Some(on) = w.on_at else { continue };
         let to = w.off_at.unwrap_or(w.end).max(on) + 5;
         let synced = synced_until.is_some_and(|s| s >= to);
-        let (frames, cfg) = if has_r20 { window_frames(&conn, on, to)? } else { Default::default() };
+        let is_continuous = w.kind == "continuous";
+        // a whole night is 470 000 slot rows: the channel summary reads its first 10 min only
+        let (frames, cfg) = if has_r20 { window_frames(&conn, on, if is_continuous { to.min(on + 600) } else { to })? } else { Default::default() };
         let secs = |b: i64, s: &str| frames.get(&(b, s.to_string())).map(|v| v.len()).unwrap_or(0);
         let r20_seconds = secs(0, "a");
         // a saturation needs red and infrared in the same seconds: one channel alone, or both at
@@ -297,6 +456,14 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
         } else {
             (0, Vec::new())
         };
+        let cont = if is_continuous && has_r20 && synced { Some(continuous_night(&conn, on, to)?) } else { None };
+        let (r20_seconds, spo2_seconds) = match &cont {
+            Some(c) => (c.json["green_seconds"].as_u64().unwrap_or(0) as usize, c.json["pair_seconds"].as_u64().unwrap_or(0) as usize),
+            None => (r20_seconds, spo2_seconds),
+        };
+        if let Some(c) = cont {
+            continuous.push((windows.len(), c));
+        }
         windows.push(json!({
             "night": w.night, "kind": w.kind, "mode": w.mode, "start": w.start, "end": w.end, "on_at": on, "off_at": w.off_at, "on_result": w.on_result,
             "synced": synced, "r20_seconds": r20_seconds, "spo2_seconds": spo2_seconds, "burst_seconds": burst_seconds,
@@ -370,7 +537,9 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
     }
     // red / infrared ratio against the strap's own SpO2 of the same seconds: a personal calibration
     // line once there are enough points
-    let pts: Vec<(f64, f64)> = done.iter().filter_map(|w| Some((w["ratio_of_ratios"].as_f64()?, w["strap_spo2_pct"].as_f64()?))).collect();
+    let mut pts: Vec<(f64, f64)> = done.iter().filter(|w| w["kind"] != "continuous").filter_map(|w| Some((w["ratio_of_ratios"].as_f64()?, w["strap_spo2_pct"].as_f64()?))).collect();
+    // continuous nights: one point per strap measurement
+    pts.extend(continuous.iter().flat_map(|c| c.1.points.iter().copied()));
     let calibration = (pts.len() >= 3).then(|| {
         let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64);
         let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
@@ -382,6 +551,51 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
     });
     if let Some(c) = &calibration {
         conclusions.push(format!("Rapport rouge / infrarouge contre la SpO₂ du bracelet : {} points, écart résiduel {} %.", c["points"], c["rmse_pct"]));
+    }
+    // continuous nights: the saturation of the strap's own measurements read again from the raw pair,
+    // and a desaturation curve when the pair is also sampled between them. The personal line is used
+    // once it holds 10 points, a falling slope and <= 3 % residual; else the textbook line
+    // SpO2 = 110 - 25 R (the drops then stay comparable night to night, the level less so).
+    let personal = calibration.as_ref().filter(|c| {
+        c["points"].as_u64().unwrap_or(0) >= 10 && c["slope"].as_f64().is_some_and(|b| (-60.0..=-5.0).contains(&b)) && c["rmse_pct"].as_f64().is_some_and(|e| e <= 3.0)
+    });
+    let (ca, cb) = personal.map_or((110.0, -25.0), |c| (c["intercept"].as_f64().unwrap_or(110.0), c["slope"].as_f64().unwrap_or(-25.0)));
+    let mut latest: Option<(String, Value)> = None;
+    for (i, c) in &continuous {
+        let mut x = c.json.clone();
+        let measured: Vec<f64> = c.points.iter().map(|p| (ca + cb * p.0).clamp(50.0, 100.0)).collect();
+        x["spo2_raw_median"] = json!(median(&measured).map(|v| round(v, 1)));
+        x["spo2_raw_min"] = json!(measured.iter().copied().reduce(f64::min).map(|v| round(v, 1)));
+        x["spo2_strap_median"] = json!(median(&c.points.iter().map(|p| p.1).collect::<Vec<_>>()).map(|v| round(v, 1)));
+        let series: Vec<(i64, f64)> = c.ratios.iter().map(|(t, q)| (*t, (ca + cb * q).clamp(50.0, 100.0))).collect();
+        if let Some((events, hours, under, mean, nadir)) = desaturations(&series) {
+            x["desaturation"] = json!({"events": events, "hours": round(hours, 2), "odi3_per_h": round(events as f64 / hours, 1),
+                                       "under_90_pct": round(under, 1), "mean_pct": round(mean, 1), "nadir_pct": round(nadir, 1)});
+        }
+        x["calibration"] = json!(if personal.is_some() { "personal" } else { "textbook" });
+        windows[*i]["continuous"] = x.clone();
+        let night = windows[*i]["night"].as_str().unwrap_or("").to_string();
+        if let Some(n) = nights.iter_mut().find(|n| n["night"] == night.as_str()) {
+            n["continuous"] = x.clone();
+        }
+        if latest.as_ref().map_or(true, |l| night > l.0) {
+            latest = Some((night, x));
+        }
+    }
+    if let Some((night, x)) = &latest {
+        let mut parts = vec![format!("Nuit du {night} en continu : pouls vert sur {} min", x["green_pi_minutes"])];
+        if let Some(p) = x["green_pi_median"].as_f64() {
+            parts.push(format!("indice de perfusion médian {:.2} %", p));
+        }
+        if x["spo2_points"].as_u64().unwrap_or(0) > 0 {
+            parts.push(format!("{} mesures SpO₂ relues sur le signal brut", x["spo2_points"]));
+        }
+        if let Some(d) = x.get("desaturation") {
+            parts.push(format!("{} désaturations/h, {} % du temps sous 90 %, minimum {} %", d["odi3_per_h"], d["under_90_pct"], d["nadir_pct"]));
+        } else if x["pair_seconds"].as_u64().unwrap_or(0) > 0 {
+            parts.push("rouge + infrarouge seulement pendant les mesures du bracelet".into());
+        }
+        conclusions.push(parts.join(", ") + ".");
     }
     if let (Some(a), Some(b)) = (on_rate, off_rate) {
         conclusions.push(format!("Batterie : {:.2} %/h les nuits avec fenêtres, {:.2} %/h sans ({:+.2} %/h).", a, b, a - b));
@@ -444,6 +658,62 @@ mod tests {
         put(2, 1030, 1060);
         let r = report(&args(&w)).unwrap();
         assert_eq!(r["windows"][0]["spo2_seconds"], 30, "{}", r["windows"][0]);
+    }
+
+    #[test]
+    fn desaturations_count_drops_from_the_previous_three_minutes() {
+        // 96 % for 10 min, then a dip to 91 % every 5 min (60 s long), over 2 h
+        let series: Vec<(i64, f64)> = (0..720).map(|k| {
+            let t = k * 10;
+            let dip = t >= 600 && (t - 600) % 300 < 60;
+            (t, if dip { 91.0 } else { 96.0 })
+        }).collect();
+        let (events, hours, under, mean, nadir) = desaturations(&series).unwrap();
+        assert_eq!(events, 22, "one event per dip");
+        assert!((hours - 2.0).abs() < 0.01);
+        assert_eq!(under, 0.0);
+        assert!(mean < 96.0 && nadir == 91.0);
+        // a single bad epoch is not an event
+        let mut flat: Vec<(i64, f64)> = (0..120).map(|k| (k * 10, 97.0)).collect();
+        flat[60].1 = 85.0;
+        assert_eq!(desaturations(&flat).unwrap().0, 0);
+    }
+
+    #[test]
+    fn continuous_night_reads_green_perfusion_and_each_strap_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("c.sqlite");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE whoop5_r20_slot (ts INTEGER, block INTEGER, slot TEXT, source_raw INTEGER, drive_raw INTEGER, detector_raw INTEGER, range_raw INTEGER, offset_raw INTEGER, count INTEGER, samples BLOB);
+                         CREATE TABLE whoop5_r18 (ts INTEGER, sleep_adjacent_raw INTEGER)").unwrap();
+        // 1 Hz pulse at 25 Hz, amplitude a around 100 000 codes
+        let wave = |a: f64| -> Vec<u8> { (0..25).flat_map(|i| ((100_000.0 + a * (2.0 * std::f64::consts::PI * i as f64 / 25.0).sin()) as i32).to_le_bytes()).collect() };
+        let (from, to) = (10_000i64, 10_000 + 3 * 3600);
+        for ts in from..to {
+            c.execute("INSERT INTO whoop5_r20_slot VALUES (?1, 0, 'a', 1, 100, 1, 32, 0, 25, ?2)", params![ts, wave(2000.0)]).unwrap();
+        }
+        // strap measurement 30 s every 20 min, the pair recorded only then, red / IR pulsatility 0.5 -> R = 0.5
+        let mut t = from + 600;
+        while t + 30 < to {
+            for ts in t..t + 30 {
+                c.execute("INSERT INTO whoop5_r20_slot VALUES (?1, 1, 'a', 3, 12750, 1, 32, 0, 25, ?2)", params![ts, wave(500.0)]).unwrap();
+                c.execute("INSERT INTO whoop5_r20_slot VALUES (?1, 2, 'a', 2, 5300, 1, 32, 0, 25, ?2)", params![ts, wave(1000.0)]).unwrap();
+                c.execute("INSERT INTO whoop5_r18 VALUES (?1, 97)", params![ts]).unwrap();
+            }
+            t += 1200;
+        }
+        c.execute("INSERT INTO whoop5_r18 VALUES (?1, 0)", params![to + 100]).unwrap();
+        let w = WindowLog { night: night_key(from, 0), kind: "continuous".into(), start: from, end: to, on_at: Some(from), off_at: Some(to), on_result: Some(1), mode: Some("A".into()) };
+        let r = report(&ReportArgs { database_path: db.to_string_lossy().into(), utc_offset_seconds: 0, windows: vec![w], battery: vec![], nights: vec![], now_unix: Some(to + 200) }).unwrap();
+        let x = &r["windows"][0]["continuous"];
+        assert_eq!(x["green_pi_minutes"], 180, "{x}");
+        assert!((x["green_pi_median"].as_f64().unwrap() - 4.0).abs() < 0.6, "{x}");
+        assert_eq!(x["strap_measurements"], 9, "{x}");
+        assert_eq!(x["spo2_points"], 9, "{x}");
+        assert_eq!(x["pair_outside_seconds"], 0, "{x}");
+        assert!(x.get("desaturation").is_none());
+        // textbook line: 110 - 25 * 0.5
+        assert!((x["spo2_raw_median"].as_f64().unwrap() - 97.5).abs() < 1.0, "{x}");
     }
 
     #[test]
