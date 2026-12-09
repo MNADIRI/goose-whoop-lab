@@ -264,7 +264,11 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
         let (frames, cfg) = if has_r20 { window_frames(&conn, on, to)? } else { Default::default() };
         let secs = |b: i64, s: &str| frames.get(&(b, s.to_string())).map(|v| v.len()).unwrap_or(0);
         let r20_seconds = secs(0, "a");
-        let spo2_seconds = secs(1, "a").max(secs(2, "a"));
+        // a saturation needs red and infrared in the same seconds: one channel alone, or both at
+        // disjoint times, is not a pair (review CAPTEURS_ET_FENETRES_WHOOP5.md, 2 Dec)
+        let ts_of = |b: i64| -> std::collections::BTreeSet<i64> { frames.get(&(b, "a".to_string())).map(|v| v.iter().map(|f| f.0).collect()).unwrap_or_default() };
+        let paired: std::collections::BTreeSet<i64> = ts_of(1).intersection(&ts_of(2)).copied().collect();
+        let spo2_seconds = paired.len();
         let burst_seconds: i64 = if has_r26 { conn.query_row("SELECT COUNT(DISTINCT ts) FROM whoop5_r26 WHERE ts >= ?1 AND ts <= ?2", params![on, to], |r| r.get(0))? } else { 0 };
         let chan = |b: i64, s: &str| -> Value {
             let lp = frames.get(&(b, s.to_string())).and_then(|f| level_pulse(&photocurrent(f)));
@@ -277,7 +281,11 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
         };
         let red = chan(1, "a");
         let ir = chan(2, "a");
-        let ratio = match (red["pi_pct"].as_f64(), ir["pi_pct"].as_f64()) {
+        let paired_pi = |b: i64| -> Option<f64> {
+            let f: Vec<_> = frames.get(&(b, "a".to_string()))?.iter().filter(|f| paired.contains(&f.0)).cloned().collect();
+            level_pulse(&photocurrent(&f)).map(|v| v.2)
+        };
+        let ratio = match (paired_pi(1), paired_pi(2)) {
             (Some(r), Some(i)) if i > 0.0 => Some(round(r / i, 3)),
             _ => None,
         };
@@ -412,6 +420,30 @@ mod tests {
         // daytime or awake: nothing
         assert_eq!(plan_from(&starts, None, now + 12 * 3600, off)["night_mode"], false);
         assert_eq!(plan_from(&[], None, now, off)["night_mode"], false);
+    }
+
+    #[test]
+    fn a_saturation_pair_needs_red_and_infrared_in_the_same_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p.sqlite");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE whoop5_r20_slot (ts INTEGER, block INTEGER, slot TEXT, source_raw INTEGER, drive_raw INTEGER, detector_raw INTEGER, range_raw INTEGER, offset_raw INTEGER, count INTEGER, samples BLOB)").unwrap();
+        let samples: Vec<u8> = (0..25).flat_map(|i: i32| (1000 + (i % 5) * 10).to_le_bytes()).collect();
+        let put = |b: i64, from: i64, to: i64| for ts in from..to {
+            c.execute("INSERT INTO whoop5_r20_slot VALUES (?1, ?2, 'a', 1, 100, 1, 1000, 0, 25, ?3)", params![ts, b, samples]).unwrap();
+        };
+        // red 1000-1060, infrared 1100-1160: two channels, never together
+        put(1, 1000, 1060);
+        put(2, 1100, 1160);
+        let w = WindowLog { night: "2026-11-17".into(), kind: "spo2".into(), start: 1000, end: 1200, on_at: Some(1000), off_at: Some(1200), on_result: Some(1), mode: Some("A".into()) };
+        let args = |w: &WindowLog| ReportArgs { database_path: db.to_string_lossy().into(), utc_offset_seconds: 0, windows: vec![w.clone()], battery: vec![], nights: vec![], now_unix: Some(2000) };
+        let r = report(&args(&w)).unwrap();
+        assert_eq!(r["windows"][0]["spo2_seconds"], 0, "{}", r["windows"][0]);
+        assert!(r["windows"][0]["ratio_of_ratios"].is_null());
+        // infrared also during 1030-1060: 30 seconds of pair
+        put(2, 1030, 1060);
+        let r = report(&args(&w)).unwrap();
+        assert_eq!(r["windows"][0]["spo2_seconds"], 30, "{}", r["windows"][0]);
     }
 
     #[test]
