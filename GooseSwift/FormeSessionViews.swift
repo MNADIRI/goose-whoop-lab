@@ -560,7 +560,7 @@ struct FormeLiveSessionView: View {
   @ObservedObject var tracker: ActivityLocationTracker
   @Environment(\.dismiss) private var dismiss
   @State private var confirmCancel = false
-  /// after « Terminer »: 2 minutes standing still, the only moment the strap sends its R-R intervals
+  /// after « Terminer »: 3 minutes standing still (the recovery HRV reads end+60…180 s), the only moment the strap sends its R-R intervals
   /// after a run (heart-rate recovery, recovery HRV and breathing)
   @State private var recoveryUntil: Date?
 
@@ -698,7 +698,7 @@ struct FormeLiveSessionView: View {
           tracker.stop()
           sport.stopManual(gps: gps)
           UINotificationFeedbackGenerator().notificationOccurred(.success)
-          recoveryUntil = Date().addingTimeInterval(120)
+          recoveryUntil = Date().addingTimeInterval(180)
         } label: {
           Label("Terminer la séance", systemImage: "stop.fill").font(Forme.sans(17, .semibold))
             .foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 56).background(Forme.strain, in: Capsule())

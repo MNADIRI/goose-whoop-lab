@@ -361,6 +361,29 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
     strap.rr.retain(|(ts, rr)| (start..=end).contains(ts) && (280.0..2000.0).contains(rr));
     let (resp, resp_n) = respiration(&strap.rr);
     let skin_in: Vec<(i64, f64)> = strap.skin.iter().copied().filter(|(ts, _)| *ts >= start && *ts <= end).collect();
+    // R-R in motion from the live optical stream (sport::ppg_motion), when the session recorded it
+    let optical = {
+        let green = super::ppg_motion::load_green(conn, start as f64, end as f64 + 1.0).unwrap_or_default();
+        if green.len() < 25 * 60 {
+            None
+        } else {
+            let imu = super::load_imu(conn, start as f64 - 2.0, end as f64 + 2.0).unwrap_or_default();
+            let mb = super::ppg_motion::motion_beats(&green, &imu, &strap.hr);
+            use crate::hrv_qc::{self, Beat};
+            let mut runs: Vec<Vec<Beat>> = Vec::new();
+            let mut last_t = f64::NEG_INFINITY;
+            for &(t, rr) in &mb.rr {
+                // a beat whose interval starts at the previous kept beat continues the run
+                if (t - rr / 1000.0 - last_t).abs() > 0.05 { runs.push(Vec::new()); }
+                runs.last_mut().unwrap().push(Beat { ts: t.floor() as i64, rr_ms: rr });
+                last_t = t;
+            }
+            let (segments, qc) = hrv_qc::clean(&runs);
+            let td = hrv_qc::time_domain(&segments, &qc);
+            Some(json!({"coverage_pct": round(100.0 * mb.coverage(), 0), "beats": mb.rr.len(), "seconds": round(mb.seconds, 0),
+                        "motion_removed_pct": round(100.0 * mb.motion_removed, 0), "rmssd_ms": td["rmssd_ms"], "qc": td["qc"]}))
+        }
+    };
 
     // ---- series every 15 s (charts)
     let mut series = json!({"t": [], "pace": [], "hr": [], "cad": [], "alt": []});
@@ -418,7 +441,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
             "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
             "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
             "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
-            "rr_coverage_pct": rr_cov, "rr_coverage_recovery_pct": rr_cov_post,
+            "rr_coverage_pct": rr_cov, "rr_coverage_recovery_pct": rr_cov_post, "rr_optical": optical,
             "resp_recovery_rpm": resp_post.map(|v| round(v, 0)), "resp_recovery_windows": resp_post_n,
             "skin_start": skin_in.first().map(|x| round(x.1, 1)), "skin_max": skin_in.iter().map(|x| x.1).reduce(f64::max).map(|v| round(v, 1)),
             "skin_delta": match (skin_in.first(), skin_in.last()) { (Some(a), Some(b)) => Some(round(b.1 - a.1, 1)), _ => None },

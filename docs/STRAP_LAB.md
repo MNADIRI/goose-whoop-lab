@@ -56,3 +56,22 @@ Exclus volontairement : réécriture du micrologiciel (DFU), `set/force_dp_type`
 micrologiciel, risque de bloquer le capteur optique. En dernier recours, un redémarrage (29) remet l'état.
 
 Un levier est jugé utile si `rr` en mouvement > 0 avec `moving_frames` élevé, alors que le témoin donne 0.
+
+## Pendant les séances, et R-R optique (8 déc. 2026)
+
+- **Le labo n'avait jamais mesuré en mouvement.** La fenêtre « en mouvement » n'était ouverte que par l'ancienne
+  capture manuelle. Elle s'ouvre maintenant aussi pendant une séance de sport (`active` ou `ending`). Pendant une
+  séance, les flux de sport restent allumés : le labo ne teste que les leviers qui ne les coupent pas, et le profil HR
+  générique (14 `[1]`) est renvoyé après sa mesure.
+- **Constat sur les 5 runs depuis le 1er déc. :** 0 R-R en mouvement, ni par le paquet 40 ni par le profil 0x2A37.
+  La campagne de lecture est complète (aucune clé de configuration trouvée). Le blocage est dans le micrologiciel.
+- **Contournement : les battements sont recalculés depuis le signal optique.** Pendant une séance, l'app allume le flux
+  optique brut (107 et 108 `[1,1]`, trames de 2140 octets, 25 échantillons/s par canal), stocké dans `sport_optical`
+  (7 jours pour les séances, 2 jours sinon). À l'arrêt, l'ordre est 108, 107, 106, puis 3.
+  `sport/ppg_motion.rs` prend le canal vert, retire le mouvement par régression sur l'accéléromètre (3 axes et leurs
+  dérivées, fenêtres de 8 s, décalage cherché sur ±1 s), puis repère chaque battement sur la pente maximale, guidé par
+  la FC. Le résultat va dans `physio.rr_optical` : couverture, battements, RMSSD après contrôle qualité.
+- **Précision.** C'est un signal optique, pas un ECG. Sur la marche du 12 nov., la couverture va de 40 à 95 % et le
+  placement des battements est bruité de quelques dizaines de ms. Le RMSSD au repos est plus haut que celui du bracelet
+  (62–75 contre 55 ms). Il est utilisable pour la FC battement par battement et les tendances, pas pour une VFC fine
+  pendant l'effort.

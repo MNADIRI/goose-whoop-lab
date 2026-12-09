@@ -138,7 +138,9 @@ enum StorageReport {
         for case let url as URL in e {
           guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
           let n = v.totalFileAllocatedSize ?? 0
-          let rel = url.path.dropFirst(root.path.count).split(separator: "/").prefix(2).joined(separator: "/")
+          // /var and /private/var name the same files: compare resolved paths (7 Dec report: "Support/GooseSwift")
+          let base = root.resolvingSymlinksInPath().path, path = url.resolvingSymlinksInPath().path
+          let rel = (path.hasPrefix(base) ? path.dropFirst(base.count) : Substring(url.lastPathComponent)).split(separator: "/").prefix(2).joined(separator: "/")
           sizes["\(name)/\(rel)", default: 0] += n
           total += n
           files += 1
@@ -155,6 +157,7 @@ enum StorageReport {
       if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
         try? data.write(to: docs.appendingPathComponent("storage.json"), options: .atomic)
       }
+      WhoopLabAutoExport.outboxWrite(data, "app/storage.json")
       if let folder, folder.startAccessingSecurityScopedResource() {
         defer { folder.stopAccessingSecurityScopedResource() }
         let dir = folder.appendingPathComponent("app", isDirectory: true)

@@ -19,7 +19,12 @@
 #   retried, so the installed app and the renewals keep the last good code. `--deploy` does it now.
 # - one build cache for everything: Rust in $STATE/rust-target, Xcode in $STATE/DerivedData (outside
 #   iCloud), the Rust cache cleared when it passes RUST_CACHE_MAX_GB.
-# The data never goes through here: the app writes it to the whoop-lab folder (iCloud Drive) itself.
+# The data normally never goes through here: the app writes it to the whoop-lab folder (iCloud
+# Drive) itself. Second road, for when iCloud stops (7–8 Dec 2026: the Mac's iCloud account failed
+# with error 4355 while the phone kept uploading): the app also keeps the files of the last 7 days in
+# Documents/whoop-lab-outbox; every PULL_MIN minutes, when the iPhone is reachable, they are copied
+# here (devicectl) and merged into the whoop-lab folder (raw/ never overwritten; the importer
+# de-duplicates on evidence_id).
 set -u
 REPO="${0:A:h:h}"
 UDID="${GOOSE_DEVICE_UDID:-00008120-0014184A1E6BC01E}"          # xcodebuild / xctrace id
@@ -127,8 +132,10 @@ maybe_update() {
     git -C "$REPO" merge -q --ff-only "$target" >> "$LOG" 2>&1 || { log "update: $branch cannot fast-forward, not updated"; return 0 }
   fi
   log "update: building $branch ${target:0:7}"
+  # no provisioning flags here: xcodebuild with -allowProvisioningUpdates can sign Xcode out of the
+  # Apple ID (Xcode bug); only renew() asks Apple for profiles, at most once a day
   if ! xcodebuild -project "$REPO/GooseSwift.xcodeproj" -scheme GooseSwift -destination "id=$UDID" \
-       -derivedDataPath "$DD" -allowProvisioningUpdates -allowProvisioningDeviceRegistration build > "$BUILD_LOG" 2>&1; then
+       -derivedDataPath "$DD" build > "$BUILD_LOG" 2>&1; then
     git -C "$REPO" reset -q --keep "$prev" >> "$LOG" 2>&1
     log "update: build of ${target:0:7} failed, back to ${prev:0:7} (see $BUILD_LOG)"
     set_stamp failed_commit "$target"
@@ -143,6 +150,30 @@ maybe_update() {
   set_stamp deployed_commit "$target"
   log "update: ${target:0:7} installed"
   notify "Nouvelle version de mn health installée."
+}
+
+# The app keeps its last 7 days of whoop-lab files in Documents/whoop-lab-outbox too: copied here
+# from the iPhone (USB or Wi-Fi) every PULL_MIN minutes and added to the whoop-lab folder, so the data
+# arrives even when iCloud Drive does not sync (7–8 Dec 2026). Existing files are never overwritten,
+# except the small status files (app/, strap_lab/) that the app rewrites.
+WHOOP_LAB="${WHOOP_LAB:-$HOME/Library/Mobile Documents/com~apple~CloudDocs/whoop-lab}"
+PULL_MIN="${PULL_MIN:-10}"
+pull_outbox() {
+  (( $(now) - $(stamp last_pull) >= PULL_MIN * 60 )) || return 0
+  usb_plugged || reachable || return 0
+  set_stamp last_pull
+  local tmp="$STATE/outbox" n
+  rm -rf "$tmp"; mkdir -p "$tmp"
+  if ! xcrun devicectl device copy from --device "$CORE_ID" --domain-type appDataContainer \
+       --domain-identifier "$BUNDLE_ID" --source Documents/whoop-lab-outbox --destination "$tmp" > "$STATE/pull.log" 2>&1; then
+    return 0   # iPhone locked or asleep: next time
+  fi
+  [[ -d "$WHOOP_LAB" ]] || return 0
+  n=$(rsync -a --ignore-existing --out-format='%n' "$tmp/raw/" "$WHOOP_LAB/raw/" 2>/dev/null | grep -c . )
+  [[ -d "$tmp/app" ]] && rsync -a "$tmp/app/" "$WHOOP_LAB/app/" 2>/dev/null
+  [[ -d "$tmp/strap_lab" ]] && rsync -a "$tmp/strap_lab/" "$WHOOP_LAB/strap_lab/" 2>/dev/null
+  (( n > 0 )) && log "pull: $n new raw files from the iPhone"
+  rm -rf "$tmp"
 }
 
 # build caches: the worktree of the first version of this script goes, the Rust cache is capped
@@ -167,6 +198,7 @@ if [[ "${1:-}" == "--deploy" ]]; then
 fi
 tidy_caches
 maybe_update
+pull_outbox
 
 created=$(profile_date CreationDate)
 expires=$(profile_date ExpirationDate)

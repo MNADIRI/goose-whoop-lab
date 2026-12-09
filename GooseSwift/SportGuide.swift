@@ -232,7 +232,7 @@ final class SportGuideRunner: ObservableObject {
         if kind == .course, let d = tracker?.distanceMeters, d >= 500 {
           text += ", " + String(format: "%.1f", d / 1000).replacingOccurrences(of: ".", with: ",") + " kilomètres"
         }
-        SportVoiceCoach.shared.say(text + (manual ? ". Reste immobile deux minutes pour mesurer ta récupération." : "."))
+        SportVoiceCoach.shared.say(text + (manual ? ". Reste immobile trois minutes pour mesurer ta récupération." : "."))
       }
     }
     sessionID = nil

@@ -143,6 +143,17 @@ pub fn maintain(args: &MaintainArgs) -> GooseResult<Value> {
         backlog |= n == max;
         out.insert("sport_imu".into(), json!(n));
     }
+    // live optical frames of sessions (R-R in motion): same rule, 7 days for sessions (~8 MB an hour)
+    if table_exists(&c, "sport_optical")? && table_exists(&c, "sport_sessions")? {
+        let n = c.execute(
+            "DELETE FROM sport_optical WHERE rowid IN (SELECT rowid FROM sport_optical i WHERE i.ts < ?1 AND (i.ts < ?2 OR NOT EXISTS (
+                 SELECT 1 FROM sport_sessions s WHERE s.status != 'discarded' AND i.ts >= s.start_ts - 300 AND i.ts <= COALESCE(s.end_ts, s.start_ts) + 300))
+             ORDER BY ts LIMIT ?3)",
+            params![(now - 2 * DAY) as f64, (now - 7 * DAY) as f64, max],
+        )? as i64;
+        backlog |= n == max;
+        out.insert("sport_optical".into(), json!(n));
+    }
     let month = now - 30 * DAY;
     for (table, sql) in [
         ("sport_live", "DELETE FROM sport_live WHERE ts IN (SELECT ts FROM sport_live WHERE ts < ?1 ORDER BY ts LIMIT ?2)"),

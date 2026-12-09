@@ -345,7 +345,12 @@ final class GooseAppModel: ObservableObject {
       maxQueuedSamples: Self.whoopDataSignalPipelineMaxSamples
     )
     if GooseAppModel.current == nil { GooseAppModel.current = self }
-    StrapLabController.shared.activityActive = { [weak self] in self?.activeActivityPersistence != nil }
+    // a recorded sport session (manual or detected) is real movement with the HR stream already on:
+    // the R-R lab measures its levers there (8 Dec: no window ever ran, only the old capture counted)
+    StrapLabController.shared.activityActive = { [weak self] in
+      guard let self else { return false }
+      return self.activeActivityPersistence != nil || (self.sport.capturing && ["active", "ending"].contains(self.sport.state))
+    }
     StrapLabController.shared.captureActive = { [weak self] in self?.activeHealthPacketCapture != nil }
     let heartRateSamplePipeline = self.heartRateSamplePipeline
     heartRateSamplePipeline.onHeartRateTimelineSnapshot = { [weak self] snapshot in

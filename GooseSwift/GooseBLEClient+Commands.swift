@@ -370,10 +370,18 @@ extension GooseBLEClient {
     updatePhysiologyStatus: Bool = true
   ) {
     guard !isHistoricalSyncing else {
+      // sent as soon as the sync ends instead of being lost: a dropped "off" left the sensors running,
+      // a dropped "on" left a session without heart rate (8 Dec audit)
       if updatePhysiologyStatus {
-        physiologyCaptureStatus = "Blocked during historical sync"
+        physiologyCaptureStatus = "Waiting for the history sync"
       }
-      record(level: .warn, source: "ble.sensor", title: "sensor.write.blocked", body: "Blocked during historical sync")
+      record(source: "ble.sensor", title: "sensor.write.deferred", body: commands.map(\.name).joined(separator: ","))
+      deferredSensorWrite += 1
+      let generation = deferredSensorWrite
+      whenFreeForCommands(timeout: 180) { ble in
+        guard ble.deferredSensorWrite == generation else { return }  // a newer request replaced it
+        ble.writeSensorStreamCommands(commands, requestedStatus: requestedStatus, updatePhysiologyStatus: updatePhysiologyStatus)
+      }
       return
     }
     guard let activePeripheral, let commandCharacteristic else {

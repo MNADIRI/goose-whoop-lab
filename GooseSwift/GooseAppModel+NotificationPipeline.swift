@@ -176,6 +176,15 @@ extension GooseAppModel {
     return hex[start..<hex.index(start, offsetBy: 4)].lowercased() == "2b15"
   }
 
+  /// live optical frame (packet 43 layout 20, R20, 2 140 B): the sport engine keeps it for R-R in motion
+  static func isLiveOpticalFrameHex(_ hex: String) -> Bool {
+    guard hex.count == 2 * 2140 else {
+      return false
+    }
+    let start = hex.index(hex.startIndex, offsetBy: 16)
+    return hex[start..<hex.index(start, offsetBy: 4)].lowercased() == "2b14"
+  }
+
   static func isHistoricalFrameHex(_ hex: String) -> Bool {
     guard hex.count >= 18 else {
       return false
@@ -406,11 +415,13 @@ extension GooseAppModel {
       if frame.hex.count == 2 * 1244, frame.hex.dropFirst(16).prefix(4) == "2b15" {
         context.ble.liveIMUSink?(frame.hex, event.capturedAt)
         context.ble.sportIMUSink?(frame.hex, event.capturedAt)
+      } else if Self.isLiveOpticalFrameHex(frame.hex) {
+        context.ble.sportOpticalSink?(frame.hex, event.capturedAt)
       }
     }
     // whoop-lab: the live IMU frames went to the engines above; the generic parse (Rust decode to
     // JSON, packet counters of the debug screens) only for a debug physiology capture
-    let frames = context.keepLiveIMU ? frames : frames.filter { !Self.isLiveIMUFrameHex($0.hex) }
+    let frames = context.keepLiveIMU ? frames : frames.filter { !Self.isLiveIMUFrameHex($0.hex) && !Self.isLiveOpticalFrameHex($0.hex) }
     guard !frames.isEmpty else { return }
     let parser = notificationFrameParser
     let deviceType = context.deviceType

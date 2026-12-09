@@ -183,7 +183,9 @@ gain / loss (median of 7, 2 m hysteresis), 1 km splits (pace, GAP, HR, cadence, 
 route (≤ 400 points with local pace), 15 s series (pace, HR, cadence, altitude), HR mean / max / moving mean, time in the
 5 zones of the threshold HR (Friel; same threshold as the plan), Edwards TRIMP and effort %, cadence and stride length,
 efficiency factor (m/min per bpm), aerobic decoupling (first vs second half, sessions ≥ 20 min), VDOT-equivalent (GAP /
-%HRR, ≥ 15 min), HR recovery at 1 and 2 min, RMSSD 60–180 s after the end, respiration from R-R sinus arrhythmia (64 s
+%HRR, ≥ 15 min), HR recovery at 1 and 2 min, RMSSD 60–180 s after the end (the streams stay on ~200 s after
+« Terminer » and the guided stillness lasts 3 min: on 8 Dec they were cut 3 s after the stop and the recovery HRV was
+empty), optical R-R during motion (`rr_optical`, see STRAP_LAB.md), respiration from R-R sinus arrhythmia (64 s
 windows, HR < 140, peak ≥ 25 % of the band power), skin temperature start / max / change.
 
 The plan uses them: distance, moving time and zone minutes per day, VDOT from the run metrics, efficiency trend, and

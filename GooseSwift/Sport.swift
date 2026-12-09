@@ -220,6 +220,9 @@ final class SportController: ObservableObject {
   /// turns idle so the guidance can tell a summary from a removal
   let lifecycle = PassthroughSubject<String, Never>()
   static let standardHRKey = "sport.standardHRProfile"
+  /// live optical stream (cmds 107 + 108) during sessions: the beats in motion come from it
+  /// (Rust sport::ppg_motion), the strap's own R-R stopping as soon as the wrist moves
+  static let opticalRRKey = "sport.opticalRR"
   @Published private(set) var lagSeconds: Int?
   @Published var enabled: Bool = UserDefaults.standard.object(forKey: "sport.enabled") as? Bool ?? true {
     didSet { UserDefaults.standard.set(enabled, forKey: "sport.enabled") }
@@ -235,6 +238,7 @@ final class SportController: ObservableObject {
   private let queue = DispatchQueue(label: "sport.engine", qos: .utility)
   nonisolated(unsafe) private var pendingLive: [Int: (hr: Double?, rr: [Double])] = [:]
   nonisolated(unsafe) private var pendingIMU: [(Double, String)] = []
+  nonisolated(unsafe) private var pendingOptical: [(Double, String)] = []
   /// arrival of the latest live IMU frame (stream watchdog)
   nonisolated(unsafe) private var lastIMUAt = Date.distantPast
   /// a stream command is waiting for the strap (whenFreeForCommands gives up after 120 s)
@@ -254,6 +258,7 @@ final class SportController: ObservableObject {
     self.export = export
     ble.sportLiveSampleSink = { [weak self] date, hr, rr, source in self?.collect(date: date, hr: hr, rr: rr, source: source) }
     ble.sportIMUSink = { [weak self] hex, date in self?.collectIMU(hex: hex, at: date) }
+    ble.sportOpticalSink = { [weak self] hex, date in self?.collectOptical(hex: hex, at: date) }
     timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
     refresh()
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.backfill() }
@@ -295,6 +300,15 @@ final class SportController: ObservableObject {
     lastIMUAt = Date()
     lock.unlock()
   }
+
+  nonisolated private func collectOptical(hex: String, at date: Date) {
+    lock.lock()
+    if capturingFlag { pendingOptical.append((date.timeIntervalSince1970, hex)) }
+    lock.unlock()
+  }
+
+  /// `capturing` for the BLE queue (the published value is main-actor only)
+  nonisolated(unsafe) private var capturingFlag = false
 
   func historicalSyncProgressed() {
     guard ble?.isHistoricalSyncing == false else { return }
@@ -344,19 +358,21 @@ final class SportController: ObservableObject {
     pendingLive.removeAll()
     let imu = pendingIMU.map { [$0.0, $0.1] as [Any] }
     pendingIMU.removeAll()
+    let optical = pendingOptical.map { [$0.0, $0.1] as [Any] }
+    pendingOptical.removeAll()
     lock.unlock()
     let gps = tracker?.drainPoints() ?? []
-    let args: [String: Any] = ["database_path": HealthDataStore.defaultDatabasePath(), "live": live, "imu": imu, "gps": gps, "capturing": capturing, "paused": paused]
+    let args: [String: Any] = ["database_path": HealthDataStore.defaultDatabasePath(), "live": live, "imu": imu, "optical": optical, "gps": gps, "capturing": capturing, "paused": paused]
     queue.async { [weak self] in
       let r = try? GooseRustBridge().request(method: "sport.update", args: args)
       Task { @MainActor in
         if r == nil { self?.tracker?.requeue(gps) }
-        self?.apply(r, retry: (live, imu))
+        self?.apply(r, retry: (live, imu, optical))
       }
     }
   }
 
-  private func apply(_ r: [String: Any]?, retry: ([[Any]], [[Any]])) {
+  private func apply(_ r: [String: Any]?, retry: ([[Any]], [[Any]], [[Any]])) {
     running = false
     guard let r else {
       // engine busy (database locked): keep the samples for the next call, no message
@@ -365,6 +381,8 @@ final class SportController: ObservableObject {
         if let ts = row[0] as? Int { pendingLive[ts] = (row[1] as? Double, row[2] as? [Double] ?? []) }
       }
       pendingIMU.insert(contentsOf: retry.1.compactMap { row in (row[0] as? Double).flatMap { a in (row[1] as? String).map { (a, $0) } } }, at: 0)
+      pendingOptical.insert(contentsOf: retry.2.compactMap { row in (row[0] as? Double).flatMap { a in (row[1] as? String).map { (a, $0) } } }, at: 0)
+      if pendingOptical.count > 600 { pendingOptical.removeFirst(pendingOptical.count - 600) }
       lock.unlock()
       return
     }
@@ -444,8 +462,9 @@ final class SportController: ObservableObject {
   private func setStreams(_ on: Bool) {
     guard let ble else { return }
     // the smart wake owns the streams while it is armed
-    if !on, smartWake?.session != nil { capturing = false; streamsOwned = false; return }
+    if !on, smartWake?.session != nil { capturing = false; lock.lock(); capturingFlag = false; lock.unlock(); streamsOwned = false; return }
     capturing = on
+    lock.lock(); capturingFlag = on; lock.unlock()
     streamsOwned = on
     if on { lastStreamKick = Date() }
     ble.record(source: "sport", title: on ? "streams.on" : "streams.off", body: "state=\(state)")
@@ -467,9 +486,13 @@ final class SportController: ObservableObject {
       // the strap withholds R-R in motion on its own stream; the generic heart-rate profile (the
       // standard BLE broadcast, cmd 14) is a second path, tried during sessions only
       let generic = UserDefaults.standard.object(forKey: Self.standardHRKey) as? Bool ?? true
+      let optical = UserDefaults.standard.object(forKey: Self.opticalRRKey) as? Bool ?? true
       var cmds: [K] = self.capturing
         ? [K(commandNumber: 3, payload: [1], name: "TOGGLE_REALTIME_HR_ON"), K(commandNumber: 106, payload: K.revisionBoolean(true), name: "TOGGLE_IMU_MODE_ON")]
-        : [K(commandNumber: 106, payload: K.revisionBoolean(false), name: "TOGGLE_IMU_MODE_OFF"), K(commandNumber: 3, payload: [0], name: "TOGGLE_REALTIME_HR_OFF")]
+          + (optical ? [K(commandNumber: 107, payload: K.revisionBoolean(true), name: "ENABLE_OPTICAL_DATA_ON"), K(commandNumber: 108, payload: K.revisionBoolean(true), name: "TOGGLE_OPTICAL_MODE_ON")] : [])
+        // off in the order that stops everything (docs/SENSORS.md §1): optical always, it costs nothing when already off
+        : [K(commandNumber: 108, payload: K.revisionBoolean(false), name: "TOGGLE_OPTICAL_MODE_OFF"), K(commandNumber: 107, payload: K.revisionBoolean(false), name: "ENABLE_OPTICAL_DATA_OFF"),
+           K(commandNumber: 106, payload: K.revisionBoolean(false), name: "TOGGLE_IMU_MODE_OFF"), K(commandNumber: 3, payload: [0], name: "TOGGLE_REALTIME_HR_OFF")]
       if generic || !self.capturing {
         cmds.append(K(commandNumber: 14, payload: [self.capturing ? 1 : 0], name: self.capturing ? "TOGGLE_GENERIC_HR_PROFILE_ON" : "TOGGLE_GENERIC_HR_PROFILE_OFF"))
       }

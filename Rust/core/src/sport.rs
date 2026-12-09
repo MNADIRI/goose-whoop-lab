@@ -25,6 +25,7 @@ use crate::GooseResult;
 
 pub mod heat;
 pub mod metrics;
+pub mod ppg_motion;
 
 pub const ENGINE_VERSION: &str = "sport-5"; // 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
 pub const RULES_MODEL: &str = "rules-v1";
@@ -44,6 +45,7 @@ pub fn ensure_tables(conn: &Connection) -> GooseResult<()> {
         CREATE TABLE IF NOT EXISTS sport_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sport_live (ts INTEGER PRIMARY KEY, hr REAL, rr TEXT NOT NULL, arrival REAL);
         CREATE TABLE IF NOT EXISTS sport_imu (ts REAL PRIMARY KEY, arrival REAL, frame BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS sport_optical (ts REAL PRIMARY KEY, arrival REAL, frame BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS sport_gps (ts REAL PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL, alt REAL, hacc REAL, vacc REAL, speed REAL);
         CREATE TABLE IF NOT EXISTS sport_sessions (
             id TEXT PRIMARY KEY, start_ts INTEGER NOT NULL, end_ts INTEGER, status TEXT NOT NULL,
@@ -1439,6 +1441,9 @@ pub struct UpdateArgs {
     /// live R21 frames since the last call: [arrival_unix, frame_hex]
     #[serde(default)]
     pub imu: Vec<(f64, String)>,
+    /// live R20 frames since the last call (optical stream during sessions): [arrival_unix, frame_hex]
+    #[serde(default)]
+    pub optical: Vec<(f64, String)>,
     /// phone GPS fixes since the last call: [ts, lat, lon, alt, h_acc, v_acc, speed]
     #[serde(default)]
     pub gps: Vec<[f64; 7]>,
@@ -1477,6 +1482,19 @@ fn store_live(conn: &Connection, args: &UpdateArgs, arrival: f64) -> GooseResult
             let ts = f64::from(u32::from_le_bytes([frame[15], frame[16], frame[17], frame[18]])) + f64::from(u16::from_le_bytes([frame[19], frame[20]])) / 32768.0;
             imu.execute(params![ts, arr, frame])?;
             ni += 1;
+        }
+        let mut opt = tx.prepare_cached("INSERT OR REPLACE INTO sport_optical (ts, arrival, frame) VALUES (?1, ?2, ?3)")?;
+        for (arr, hex_frame) in &args.optical {
+            let Ok(frame) = hex::decode(hex_frame.trim()) else { continue };
+            if frame.len() != crate::whoop5_records::R20_FRAME_LEN {
+                continue;
+            }
+            let Ok(parsed) = crate::protocol::parse_frame(crate::protocol::DeviceType::Goose, &frame) else { continue };
+            if !(parsed.header_crc_valid && parsed.payload_crc_valid) {
+                continue;
+            }
+            let ts = f64::from(u32::from_le_bytes([frame[15], frame[16], frame[17], frame[18]])) + f64::from(u16::from_le_bytes([frame[19], frame[20]])) / 32768.0;
+            opt.execute(params![ts, arr, frame])?;
         }
     }
     store_gps_rows(&tx, &args.gps)?;
@@ -1747,7 +1765,13 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
             state_set(&conn, "heat", &json!({"checked": now}))?;
         }
     }
-    let want = matches!(next.as_str(), "watch" | "active" | "ending");
+    // a session closed by hand keeps the live streams for its post-exercise minutes: heart-rate
+    // recovery and recovery HRV need the beats of end+30..end+180 s (8 Dec: streams cut 3 s after
+    // « Terminer », 0 R-R in the recovery window)
+    let recovering = !args.replay && next == "idle" && conn
+        .query_row("SELECT COUNT(*) FROM sport_sessions WHERE status = 'ended' AND id LIKE 'sp-%' AND end_ts BETWEEN ?1 AND ?2", params![now - POST_BUFFER_S - 20, now], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) > 0;
+    let want = matches!(next.as_str(), "watch" | "active" | "ending") || recovering;
     let tap_cancel_open = matches!(next.as_str(), "active" | "ending") && !manual && now <= st["tap_until"].as_i64().unwrap_or(0) + TAP_LATE_S;
     let live_session = st["session_id"].as_str().map(String::from);
     let current = match &live_session {
@@ -1991,6 +2015,7 @@ pub fn replay(args: &ReplayArgs) -> GooseResult<Value> {
             now_unix: Some(now),
             live: vec![],
             imu: vec![],
+            optical: vec![],
             gps: vec![],
             age: args.age,
             capturing: state != "idle",
@@ -2168,7 +2193,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
             if t - last_sync >= if state == "idle" { 300 } else { 120 } {
                 last_sync = t;
             }
-            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(t - last_sync + 20), replay: true })?;
+            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(t - last_sync + 20), replay: true })?;
             state = r["state"].as_str().unwrap_or("idle").to_string();
         }
         if bounded {
@@ -2191,7 +2216,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
         let mut t = b;
         while state != "idle" && t < b + 3 * 3600 && t < to {
             t += 60;
-            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(20), replay: true })?;
+            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(20), replay: true })?;
             state = r["state"].as_str().unwrap_or("idle").to_string();
         }
         if state != "idle" {
@@ -2729,7 +2754,7 @@ mod tests {
         }
         let mut states = Vec::new();
         for now in (t0 + 60..t0 + 3000).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
             states.push((now - t0, r["state"].as_str().unwrap().to_string(), r["event"].clone()));
         }
         let start_evt = states.iter().find(|s| s.2 == "start").expect("start");
@@ -2767,7 +2792,7 @@ mod tests {
         }
         let mut ended_at = None;
         for now in (t0 + 60..t0 + 4200).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
             if r["event"] == "end" && ended_at.is_none() {
                 ended_at = Some(now - t0);
             }
@@ -2841,7 +2866,7 @@ mod tests {
     #[ignore]
     fn reanalyze_real_manual_sessions() {
         let db = std::env::var("GOOSE_DB").unwrap();
-        let r = update(&UpdateArgs { database_path: db.clone(), now_unix: None, live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: true, history_lag_s: None, replay: false }).unwrap();
+        let r = update(&UpdateArgs { database_path: db.clone(), now_unix: None, live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: true, history_lag_s: None, replay: false }).unwrap();
         println!("event {} state {}", r["event"], r["state"]);
         let conn = Connection::open(&db).unwrap();
         let mut st = conn.prepare("SELECT id, summary_json FROM sport_sessions WHERE source = 'manual' ORDER BY start_ts DESC LIMIT 3").unwrap();
@@ -2880,7 +2905,7 @@ mod tests {
         while now < t0 + 6600 {
             if now == t0 + 60 { manual_at(now, "start"); }
             if now == t0 + 2400 { manual_at(now, "stop"); }
-            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
             if r["event"] == "start" { starts.push(now - t0) }
             now += 30;
         }
@@ -2949,7 +2974,7 @@ mod tests {
                         imu = restamp(&phase(imu_phase), s + offset);
                     }
                 }
-                let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu, gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
+                let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu, optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
                 if r["event"] == "start" && start_at.is_none() {
                     start_at = Some(now);
                     sid = r["current"]["id"].as_str().unwrap().to_string();
@@ -3088,7 +3113,7 @@ mod tests {
         }
         let mut watched = false;
         for now in (t0 + 60..t0 + 3600).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
             watched |= r["state"] == "watch";
             assert_ne!(r["event"], "start", "at {}: {}", now - t0, r["signature"]);
         }

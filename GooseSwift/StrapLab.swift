@@ -563,6 +563,10 @@ final class StrapLabController: ObservableObject {
       autopilot = "Mesure R-R en mouvement : \(lever.title)"
       var r = await experiment(lever, stillSeconds: 0, movingSeconds: Self.windowSeconds, prompted: false)
       r["during_activity"] = !ownsStreams
+      // inside a session the sport engine keeps the standard profile on: give it back after its window
+      if !ownsStreams, lever.id == "generic_hr", UserDefaults.standard.object(forKey: SportController.standardHRKey) as? Bool ?? true {
+        _ = await send(Probe(number: 14, payload: [1], title: "toggle_generic_hr_profile_on"))
+      }
       windows.append(r)
       saveWindows()
       if nextLever() == nil { conclude() }
@@ -652,6 +656,7 @@ final class StrapLabController: ObservableObject {
 
   /// Same file in whoop-lab/strap_lab, so every result lands in the one data folder without the Mac.
   private func mirror(_ data: Data, name: String) {
+    DispatchQueue.global(qos: .utility).async { WhoopLabAutoExport.outboxWrite(data, "strap_lab/\(name)") }
     guard let folder = export?.resolveFolder() else { return }
     let dir = folder.appendingPathComponent("strap_lab", isDirectory: true)
     DispatchQueue.global(qos: .utility).async {

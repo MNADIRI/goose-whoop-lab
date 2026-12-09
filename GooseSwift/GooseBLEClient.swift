@@ -22,6 +22,9 @@ final class GooseBLEClient: NSObject, ObservableObject {
   /// Same taps for the sport engine (Sport.swift), independent of the smart-wake ones.
   var sportLiveSampleSink: ((Date, Int?, [Double], String) -> Void)?
   var sportIMUSink: ((String, Date) -> Void)?
+  var sportOpticalSink: ((String, Date) -> Void)?
+  /// latest sensor command set deferred behind a history sync: only the newest one is sent
+  var deferredSensorWrite = 0
   @Published var bluetoothState = "not requested"
   @Published var connectionState = "disconnected"
   @Published var isScanning = false

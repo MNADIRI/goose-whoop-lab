@@ -55,6 +55,16 @@ final class WhoopLabAutoExport: ObservableObject {
     timer.tolerance = 15
     RunLoop.main.add(timer, forMode: .common)
     self.timer = timer
+    checkUploads(force: true)
+    if !defaults.bool(forKey: "whoop-lab.outbox.seeded"), let folder = resolveFolder() {
+      workQueue.async { [weak self] in
+        let n = Self.seedOutbox(from: folder)
+        Task { @MainActor in
+          self?.defaults.set(true, forKey: "whoop-lab.outbox.seeded")
+          self?.ble?.record(source: "whoop-lab", title: "outbox.seeded", body: "files=\(n)")
+        }
+      }
+    }
   }
 
   func tick(now: Date = Date()) {
@@ -121,10 +131,59 @@ final class WhoopLabAutoExport: ObservableObject {
         ? "Up to date (\(Self.displayFormatter.string(from: now)))"
         : "Exported \(outcome.rows) frames in \(outcome.files) file\(outcome.files == 1 ? "" : "s") (\(Self.displayFormatter.string(from: now)))"
       ble?.record(source: "whoop-lab", title: "export.completed", body: "reason=\(reason) rows=\(outcome.rows) files=\(outcome.files) cursor=\(outcome.lastRowID)")
+      checkUploads()
     case .failure(let error):
       status = "Export failed: \(error.localizedDescription)"
       ble?.record(level: .warn, source: "whoop-lab", title: "export.failed", body: "reason=\(reason) \(error.localizedDescription)")
     }
+  }
+
+  /// The phone writes the chunks; iOS uploads them to iCloud on its own. When the Mac stops receiving
+  /// anything (7 Dec 2026), the only place that knows why is this side: log the upload state of the
+  /// newest chunks (uploaded / uploading / error) at most every 30 min.
+  private var lastUploadCheck = Date.distantPast
+
+  func checkUploads(force: Bool = false) {
+    guard force || Date().timeIntervalSince(lastUploadCheck) > 30 * 60, let folder = resolveFolder() else { return }
+    lastUploadCheck = Date()
+    workQueue.async { [weak self] in
+      let summary = Self.uploadSummary(folder: folder)
+      Task { @MainActor in
+        self?.ble?.record(level: summary.stuck ? .warn : .info, source: "whoop-lab", title: "icloud.upload", body: summary.text)
+      }
+    }
+  }
+
+  nonisolated static func uploadSummary(folder: URL) -> (text: String, stuck: Bool) {
+    guard folder.startAccessingSecurityScopedResource() else { return ("no access to \(folder.path)", true) }
+    defer { folder.stopAccessingSecurityScopedResource() }
+    let fm = FileManager.default
+    let raw = folder.appendingPathComponent("raw", isDirectory: true)
+    let names = ((try? fm.contentsOfDirectory(atPath: raw.path)) ?? []).filter { $0.hasSuffix(".tsv.deflate") }.sorted()
+    let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemIsUploadedKey, .ubiquitousItemIsUploadingKey, .ubiquitousItemUploadingErrorKey]
+    var parts = ["identity=\(fm.ubiquityIdentityToken != nil)", "path=\(folder.path)", "chunks=\(names.count)"]
+    var pending = 0
+    var stuck = false
+    for name in names.suffix(200) {
+      guard let v = try? raw.appendingPathComponent(name).resourceValues(forKeys: keys) else { continue }
+      if v.ubiquitousItemIsUploaded != true { pending += 1 }
+      if let error = v.ubiquitousItemUploadingError { stuck = true; parts.append("error[\(name)]=\(error.domain)#\(error.code) \(error.localizedDescription)") }
+    }
+    if let newest = names.last, let v = try? raw.appendingPathComponent(newest).resourceValues(forKeys: keys) {
+      parts.append("newest=\(newest) ubiquitous=\(v.isUbiquitousItem.map(String.init) ?? "?") uploaded=\(v.ubiquitousItemIsUploaded.map(String.init) ?? "?") uploading=\(v.ubiquitousItemIsUploading.map(String.init) ?? "?")")
+    }
+    if let oldestPending = names.suffix(200).first(where: { name in
+      (try? raw.appendingPathComponent(name).resourceValues(forKeys: keys))?.ubiquitousItemIsUploaded != true
+    }) {
+      parts.append("oldest_pending=\(oldestPending)")
+    }
+    parts.append("pending_last200=\(pending)")
+    // what the phone sees of the folder: a file the Mac wrote shows whether the server reaches this copy
+    let top = ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    parts.append("top=[\(top.map { name in "\(name):\(((try? fm.contentsOfDirectory(atPath: folder.appendingPathComponent(name).path)) ?? []).count)" }.joined(separator: ","))]")
+    let app = folder.appendingPathComponent("app", isDirectory: true)
+    parts.append("app=[\(((try? fm.contentsOfDirectory(atPath: app.path)) ?? []).sorted().joined(separator: ","))]")
+    return (parts.joined(separator: " "), stuck || pending > 6)
   }
 
   func resolveFolder() -> URL? {
@@ -198,6 +257,7 @@ final class WhoopLabAutoExport: ObservableObject {
       }
       let name = "\(fileStamp.string(from: Date()))-r\(first)-\(chunk.lastRowID).tsv.deflate"
       try coordinatedWrite(compressed, to: rawDirectory.appendingPathComponent(name))
+      outboxWrite(compressed, "raw/\(name)")
       totalRows += chunk.rows
       files += 1
       last = chunk.lastRowID
@@ -254,6 +314,55 @@ final class WhoopLabAutoExport: ObservableObject {
     }
     defer { sqlite3_finalize(statement) }
     return sqlite3_step(statement) == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : nil
+  }
+
+  /// Second road to the Mac, independent of iCloud (7–8 Dec 2026: the Mac's iCloud Drive stopped
+  /// syncing, the phone kept uploading, nothing arrived): the same files under
+  /// Documents/whoop-lab-outbox/<same path>, 7 days kept. Scripts/renew-ios-app.sh copies them from
+  /// the iPhone (USB or Wi-Fi) into the whoop-lab folder; the importer de-duplicates.
+  nonisolated static let outboxDays: Double = 7
+
+  nonisolated static var outboxURL: URL? {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("whoop-lab-outbox", isDirectory: true)
+  }
+
+  nonisolated static func outboxWrite(_ data: Data, _ relativePath: String) {
+    guard let root = outboxURL else { return }
+    let url = root.appendingPathComponent(relativePath)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? data.write(to: url, options: .atomic)
+    pruneOutbox(root)
+  }
+
+  /// Once: the raw chunks of the last 7 days already in the iCloud folder go to the outbox too, so
+  /// the Mac recovers what iCloud never delivered (7–8 Dec 2026) without a database copy.
+  nonisolated static func seedOutbox(from folder: URL) -> Int {
+    guard let root = outboxURL, folder.startAccessingSecurityScopedResource() else { return 0 }
+    defer { folder.stopAccessingSecurityScopedResource() }
+    let fm = FileManager.default, limit = Date().addingTimeInterval(-outboxDays * 86_400)
+    let raw = folder.appendingPathComponent("raw", isDirectory: true), dest = root.appendingPathComponent("raw", isDirectory: true)
+    try? fm.createDirectory(at: dest, withIntermediateDirectories: true)
+    guard let names = try? fm.contentsOfDirectory(at: raw, includingPropertiesForKeys: [.contentModificationDateKey]) else { return 0 }
+    var n = 0
+    for url in names where url.pathExtension == "deflate" {
+      guard let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, date >= limit else { continue }
+      let target = dest.appendingPathComponent(url.lastPathComponent)
+      guard !fm.fileExists(atPath: target.path), (try? fm.copyItem(at: url, to: target)) != nil else { continue }
+      try? fm.setAttributes([.modificationDate: date], ofItemAtPath: target.path)
+      n += 1
+    }
+    return n
+  }
+
+  nonisolated private static func pruneOutbox(_ root: URL) {
+    let fm = FileManager.default
+    let limit = Date().addingTimeInterval(-outboxDays * 86_400)
+    guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]) else { return }
+    for case let url as URL in e {
+      guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), v.isRegularFile == true,
+            let date = v.contentModificationDate, date < limit else { continue }
+      try? fm.removeItem(at: url)
+    }
   }
 
   /// Writes through NSFileCoordinator so iCloud Drive picks the file up reliably.

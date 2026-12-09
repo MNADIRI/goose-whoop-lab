@@ -204,6 +204,7 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
   private var completionFlushScheduled = false
   private var queuedRowCount = 0
   private var isWriting = false
+  private var lockRetries = 0
 
   init(databasePath: String, maxQueuedRows: Int, maxBatchRows: Int) {
     self.databasePath = databasePath
@@ -294,6 +295,7 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
             "frames": rows.map(\.bridgeObject),
           ]
         )
+        lockRetries = 0
         result = CaptureFrameWriteResult(
           batchCount: 1,
           frameCount: rows.count,
@@ -309,6 +311,20 @@ final class CaptureFrameWriteQueue: @unchecked Sendable {
           importTimingSummary: Self.importTimingSummary(report["timing"])
         )
       } catch {
+        // another connection held the write lock past busy_timeout (5 s): a long typed ingest after
+        // a catch-up sync did on 7 Dec 08:45 and three batches of synced frames were lost. Put the
+        // rows back in front and retry instead of dropping them (up to ~2 min of lock).
+        let text = String(describing: error)
+        if (text.contains("locked") || text.contains("busy")), lockRetries < 24 {
+          lockRetries += 1
+          stateLock.lock()
+          pendingRows.insert(contentsOf: rows, at: 0)
+          queuedRowCount += rows.count
+          stateLock.unlock()
+          Thread.sleep(forTimeInterval: 5)
+          continue
+        }
+        lockRetries = 0
         result = CaptureFrameWriteResult(
           batchCount: 1,
           frameCount: rows.count,
