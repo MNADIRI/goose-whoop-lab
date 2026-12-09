@@ -277,6 +277,10 @@ final class SportController: ObservableObject {
     let labels: [[String: Any]] = seeded ? [] : [["ts": 1_794_398_400, "type": "tennis"]]
     call("sport.backfill", ["days": 14, "labels": labels]) { [weak self] r in
       if !seeded, r["labelled"] as? Int ?? 0 > 0 { UserDefaults.standard.set(true, forKey: Self.seedKey) }
+      // replay cut by its 20 s budget (a long one got the app killed in the background, 9 Dec)
+      if r["more"] as? Bool == true {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.backfill() }
+      }
       self?.refresh()
       if (r["sessions"] as? [Any])?.isEmpty == false { self?.exportDataset() }
     }

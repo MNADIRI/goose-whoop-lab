@@ -2113,6 +2113,12 @@ pub struct BackfillArgs {
     /// labels given by the user outside the app: the session containing ts gets this type, validated
     #[serde(default)]
     pub labels: Vec<SeedLabel>,
+    /// wall-clock budget of one call, seconds (default 20). 9 Dec: the v4 replay of 7 days ran
+    /// ~50 s at 85 % CPU in the background, iOS killed the app (cpu_resource_fatal) and, its
+    /// progress being saved only at the end, it would start over at every launch. Past the budget
+    /// the replay stops between two stretches, saves where it is and answers `more: true`.
+    #[serde(default)]
+    pub budget_s: Option<u64>,
 }
 
 /// Retrospective detection on the phone's own history (sessions done before the engine existed or
@@ -2193,6 +2199,9 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     drop(conn);
     let mut replayed = 0;
     let mut held: Option<i64> = None;
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(args.budget_s.unwrap_or(20));
+    let mut more = false;
     // the parts of each window outside the sessions already known: 5 Dec, the leg strength right
     // after a manual treadmill run sat in the run's window and was never replayed. Saunas do not
     // count (21 Nov: the 17:16 sauna made the replay skip the weight training just before it). A
@@ -2225,6 +2234,12 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     }
     for (a, b, hold, bounded) in &parts {
         let (a, b, bounded) = (*a, *b, *bounded);
+        if started.elapsed() >= budget {
+            // the rest next call: done_until stops before this stretch
+            held = Some(held.map_or(a, |h: i64| h.min(a)));
+            more = true;
+            break;
+        }
         let c = Connection::open(&args.database_path)?;
         // a session the user removed (button or triple tap) is never re-created by the replay
         // (17 Nov: the triple-tapped 10:17 bout came back as a discarded session after a relaunch)
@@ -2312,7 +2327,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
         .prepare("SELECT id, start_ts, end_ts, status, source, predicted_type, probs_json, confidence, summary_json, model_version, label_type, label_status FROM sport_sessions WHERE start_ts >= ?1 AND start_ts <= ?2 ORDER BY start_ts")?
         .query_map(params![from - 3600, to], row_session)?
         .collect::<Result<_, _>>()?;
-    Ok(json!({"from": from, "to": to, "windows": windows.len(), "replayed": replayed, "labelled": labelled, "sessions": sessions, "saunas": saunas}))
+    Ok(json!({"from": from, "to": to, "windows": windows.len(), "replayed": replayed, "labelled": labelled, "sessions": sessions, "saunas": saunas, "more": more}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2761,7 +2776,7 @@ mod tests {
         std::fs::copy(&src, &db).unwrap();
         let path = db.to_string_lossy().to_string();
         // 20:58: history synced to 20:00; the 19:35 session left open by the 20:58 run of the old code
-        let r = backfill(&BackfillArgs { database_path: path.clone(), days: Some(1), now_unix: Some(1_794_945_498), age: None, labels: vec![] }).unwrap();
+        let r = backfill(&BackfillArgs { database_path: path.clone(), days: Some(1), now_unix: Some(1_794_945_498), age: None, labels: vec![], budget_s: None }).unwrap();
         println!("{}", serde_json::to_string(&json!({"from": r["from"], "to": r["to"], "windows": r["windows"], "replayed": r["replayed"]})).unwrap());
         let c = Connection::open(&db).unwrap();
         let rows: Vec<(String, String)> = c.prepare("SELECT id, status FROM sport_sessions WHERE start_ts > 1794900000").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
@@ -3033,11 +3048,30 @@ mod tests {
         // what the phone holds tonight: the history replayed by version 3, the workout gone
         state_set(&conn, "backfill", &json!({"done_until": end - 600, "at": end, "v": 3})).unwrap();
         state_set(&conn, "engine", &json!({"state": "idle"})).unwrap();
-        backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(14), now_unix: Some(end + 3600), age: Some(30.0), labels: vec![] }).unwrap();
+        backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(14), now_unix: Some(end + 3600), age: Some(30.0), labels: vec![], budget_s: None }).unwrap();
         let back: Vec<(i64, i64, String)> = conn.prepare("SELECT start_ts, end_ts, status FROM sport_sessions WHERE source = 'auto'").unwrap()
             .query_map([], |r| Ok((r.get::<_, i64>(0)? - t0, r.get::<_, i64>(1)? - t0, r.get(2)?))).unwrap().flatten().collect();
         assert_eq!(back.len(), 1, "{back:?}");
         assert!(back[0].0 <= 1800 && back[0].1 >= 3600 && back[0].1 <= 4200 + 300 && back[0].2 == "ended", "{back:?}");
+    }
+
+    /// Past its time budget the replay stops between stretches, keeps its place and finishes on
+    /// the next call (9 Dec: one 50 s replay got the app killed in the background).
+    #[test]
+    fn a_replay_over_budget_resumes_where_it_stopped() {
+        let (dir, t0, end) = workout_then_sauna_day();
+        let dbs = dir.path().join("t.sqlite").to_string_lossy().to_string();
+        let conn = Connection::open(&dbs).unwrap();
+        let args = |budget| BackfillArgs { database_path: dbs.clone(), days: Some(14), now_unix: Some(end + 3600), age: Some(30.0), labels: vec![], budget_s: budget };
+        let r = backfill(&args(Some(0))).unwrap();
+        assert_eq!(r["more"], true, "{r}");
+        assert_eq!(r["replayed"], 0, "{r}");
+        let done = state_get(&conn, "backfill").unwrap().unwrap()["done_until"].as_i64().unwrap();
+        assert!(done <= t0 + 1800, "{done}"); // not past the workout's stretch
+        let r = backfill(&args(None)).unwrap();
+        assert_eq!(r["more"], false, "{r}");
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM sport_sessions WHERE source = 'auto'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
     }
 
     /// rest 0-30 min, workout 30-65, walk 65-70, sauna 70-85, rest until 130 (R18 only)
@@ -3089,7 +3123,7 @@ mod tests {
         assert_eq!(status(&conn).as_deref(), Some("ended"));
         // history replays after the sauna (twice: the second one starts from where the first stopped)
         for later in [end + 600, end + 1800] {
-            backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(1), now_unix: Some(later), age: Some(30.0), labels: vec![] }).unwrap();
+            backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(1), now_unix: Some(later), age: Some(30.0), labels: vec![], budget_s: None }).unwrap();
             let l = list(&ListArgs { database_path: dbs.clone(), days: Some(36500) }).unwrap();
             assert_eq!(status(&conn).as_deref(), Some("ended"), "after the replay at +{} s: {}", later - end, l["sessions"]);
         }
@@ -3309,7 +3343,7 @@ mod tests {
     fn backfill_real_db() {
         let (Ok(db), Ok(now)) = (std::env::var("GOOSE_DB"), std::env::var("GOOSE_NOW")) else { return };
         let t = std::time::Instant::now();
-        let r = backfill(&BackfillArgs { database_path: db, days: Some(14), now_unix: Some(now.parse().unwrap()), age: None, labels: vec![SeedLabel { ts: 1_794_398_400, kind: "tennis".into() }] }).unwrap();
+        let r = backfill(&BackfillArgs { database_path: db, days: Some(14), now_unix: Some(now.parse().unwrap()), age: None, labels: vec![SeedLabel { ts: 1_794_398_400, kind: "tennis".into() }], budget_s: None }).unwrap();
         println!("backfill {:.1} s: windows {} replayed {} labelled {}", t.elapsed().as_secs_f64(), r["windows"], r["replayed"], r["labelled"]);
         for s in r["sessions"].as_array().unwrap() {
             println!("  {} {}..{} {} {} label {} {}", s["id"], s["start_ts"], s["end_ts"], s["status"], s["predicted_type"], s["label_type"], s["label_status"]);
