@@ -172,6 +172,8 @@ pull_outbox() {
   n=$(rsync -a --ignore-existing --out-format='%n' "$tmp/raw/" "$WHOOP_LAB/raw/" 2>/dev/null | grep -c . )
   [[ -d "$tmp/app" ]] && rsync -a "$tmp/app/" "$WHOOP_LAB/app/" 2>/dev/null
   [[ -d "$tmp/strap_lab" ]] && rsync -a "$tmp/strap_lab/" "$WHOOP_LAB/strap_lab/" 2>/dev/null
+  # daily archive: a day is written again at its second pass (7 days later), so newer files win
+  [[ -d "$tmp/archive" ]] && rsync -a --update "$tmp/archive/" "$WHOOP_LAB/archive/" 2>/dev/null
   (( n > 0 )) && log "pull: $n new raw files from the iPhone"
   rm -rf "$tmp"
 }

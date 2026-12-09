@@ -30,6 +30,7 @@ final class WhoopLabAutoExport: ObservableObject {
   private let lastExportKey = "whoopLab.export.lastExportAt"
   private let workQueue = DispatchQueue(label: "whoop-lab.export", qos: .utility)
   private var exportInFlight = false
+  private var exportStartedAt = Date.distantPast
   private var timer: Timer?
   private weak var ble: GooseBLEClient?
 
@@ -80,6 +81,10 @@ final class WhoopLabAutoExport: ObservableObject {
     if now.timeIntervalSince(lastExport) >= Self.exportInterval {
       exportNow(reason: "periodic")
     }
+    if now.timeIntervalSince(lastArchiveCheck) >= Self.archiveCheckInterval {
+      lastArchiveCheck = now
+      archiveDays()
+    }
   }
 
   func historicalSyncFinished(_ progress: GooseHistoricalSyncProgress) {
@@ -104,10 +109,17 @@ final class WhoopLabAutoExport: ObservableObject {
   }
 
   func exportNow(reason: String) {
+    // an export blocked on iCloud file coordination must not stop every later one (no raw chunk
+    // reached the Mac after 7 Dec 12:14)
+    if exportInFlight, Date().timeIntervalSince(exportStartedAt) > 15 * 60 {
+      ble?.record(level: .warn, source: "whoop-lab", title: "export.stuck", body: "started \(Int(Date().timeIntervalSince(exportStartedAt))) s ago, released")
+      exportInFlight = false
+    }
     guard !exportInFlight, let folder = resolveFolder() else {
       return
     }
     exportInFlight = true
+    exportStartedAt = Date()
     status = "Exporting…"
     let databasePath = HealthDataStore.defaultDatabasePath()
     let cursor = Int64(defaults.integer(forKey: cursorKey))
@@ -199,6 +211,160 @@ final class WhoopLabAutoExport: ObservableObject {
       defaults.set(refreshed, forKey: bookmarkKey)
     }
     return url
+  }
+
+  // MARK: - Daily archive (Marwan, 8 Dec: one data folder, a small phone)
+  //
+  // Every per-record table (1 Hz R18 and biometric, R26 optical, R20, R21 IMU, events, live HR) is
+  // written day by day to <folder>/archive/<yyyy-MM>/<yyyy-MM-dd>/*.csv.deflate (+ manifest.json),
+  // through whoop5.export. A day is written 36 h after it ends (late syncs) and again 7 days after
+  // (anything later still). `archivedThrough` (end of the last day of an unbroken run of second
+  // passes) goes to db.maintain, which only then removes those rows from the phone, and only beyond
+  // the 35-day window the engines read. The day results (whoop_lab_days) stay on the phone.
+
+  static let archiveCheckInterval: TimeInterval = 15 * 60
+  nonisolated static let archiveGrace: TimeInterval = 36 * 3600
+  nonisolated static let archiveSecondPass: TimeInterval = 7 * 86_400
+  private let archivePassKey = "whoopLab.archive.passes"     // [yyyy-MM-dd: 1 | 2]
+  private let archivedThroughKey = "whoopLab.archive.through"
+  private var archiveInFlight = false
+  private var lastArchiveCheck = Date.distantPast
+  @Published private(set) var archiveStatus = "—"
+
+  /// unix time before which every row is in whoop-lab/archive (nil: none, or no folder)
+  var archivedThrough: Int? {
+    let v = defaults.integer(forKey: archivedThroughKey)
+    return v > 0 && defaults.data(forKey: bookmarkKey) != nil ? v : nil
+  }
+
+  /// raw_evidence rows up to this rowid are in whoop-lab/raw (nil: no folder, plain retention)
+  var rawExportedRowID: Int? {
+    defaults.data(forKey: bookmarkKey) != nil ? defaults.integer(forKey: cursorKey) : nil
+  }
+
+  var exportSummary: [String: Any] {
+    func orNull(_ v: Any?) -> Any { v ?? NSNull() }
+    return [
+      "folder": orNull(folderName), "status": status, "raw_cursor": defaults.integer(forKey: cursorKey),
+      "last_export": orNull(lastExportAt.map { ISO8601DateFormatter().string(from: $0) }),
+      "archive": archiveStatus, "archived_through": orNull(archivedThrough),
+      "archived_days": (defaults.dictionary(forKey: archivePassKey) as? [String: Int])?.count ?? 0,
+    ]
+  }
+
+  func archiveDays(now: Date = Date()) {
+    guard !archiveInFlight, let folder = resolveFolder() else { return }
+    archiveInFlight = true
+    let passes = defaults.dictionary(forKey: archivePassKey) as? [String: Int] ?? [:]
+    let databasePath = HealthDataStore.defaultDatabasePath()
+    workQueue.async { [weak self] in
+      let result = Result { try Self.archive(databasePath: databasePath, folder: folder, passes: passes, now: now, maxDays: 3) }
+      Task { @MainActor in self?.finishArchive(result, now: now) }
+    }
+  }
+
+  private func finishArchive(_ result: Result<[String: Int], Error>, now: Date) {
+    archiveInFlight = false
+    switch result {
+    case .success(let done):
+      var passes = defaults.dictionary(forKey: archivePassKey) as? [String: Int] ?? [:]
+      passes.merge(done) { max($0, $1) }
+      defaults.set(passes, forKey: archivePassKey)
+      if let through = Self.unbrokenSecondPassEnd(passes: passes, databasePath: HealthDataStore.defaultDatabasePath()) {
+        defaults.set(through, forKey: archivedThroughKey)
+      }
+      archiveStatus = "\(passes.count) days archived" + (done.isEmpty ? "" : ", +\(done.count)")
+      if !done.isEmpty {
+        ble?.record(source: "whoop-lab", title: "archive.completed", body: done.keys.sorted().joined(separator: ",") + " through=\(defaults.integer(forKey: archivedThroughKey))")
+        // more days due: next pass in a minute rather than in 15
+        lastArchiveCheck = now.addingTimeInterval(-Self.archiveCheckInterval + 60)
+      }
+    case .failure(let error):
+      archiveStatus = "Archive failed: \(error.localizedDescription)"
+      ble?.record(level: .warn, source: "whoop-lab", title: "archive.failed", body: error.localizedDescription)
+    }
+  }
+
+  nonisolated static func dayKey(_ start: Date) -> String {
+    let c = Calendar.current.dateComponents([.year, .month, .day], from: start)
+    return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+  }
+
+  /// local days with rows, oldest first: [(start, end)]
+  nonisolated static func dataDays(databasePath: String, until: Date) throws -> [(Date, Date)] {
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+      throw ExportError.sqlite("cannot open database")
+    }
+    defer { sqlite3_close(db) }
+    sqlite3_busy_timeout(db, 5_000)
+    var first = Int64.max
+    for table in ["whoop5_r18", "whoop_lab_biometric"] {
+      if let v = try? scalarInt64(db, "SELECT MIN(ts) FROM \(table)"), v > 0 { first = min(first, v) }
+    }
+    guard first != .max else { return [] }
+    let cal = Calendar.current
+    var day = cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(first)))
+    var out: [(Date, Date)] = []
+    while day < until, let next = cal.date(byAdding: .day, value: 1, to: day) {
+      out.append((day, next))
+      day = next
+    }
+    return out
+  }
+
+  /// Writes up to `maxDays` due days; returns [day: pass written].
+  nonisolated static func archive(databasePath: String, folder: URL, passes: [String: Int], now: Date, maxDays: Int) throws -> [String: Int] {
+    var done: [String: Int] = [:]
+    let fm = FileManager.default
+    for (start, end) in try dataDays(databasePath: databasePath, until: now) {
+      guard done.count < maxDays else { break }
+      let key = dayKey(start)
+      let due = now.timeIntervalSince(end) >= archiveSecondPass ? 2 : now.timeIntervalSince(end) >= archiveGrace ? 1 : 0
+      guard due > passes[key] ?? 0 else { continue }
+      let tmp = fm.temporaryDirectory.appendingPathComponent("archive-\(key)", isDirectory: true)
+      try? fm.removeItem(at: tmp)
+      defer { try? fm.removeItem(at: tmp) }
+      let r = try GooseRustBridge().request(method: "whoop5.export", args: [
+        "database_path": databasePath, "output_dir": tmp.path, "format": "csv",
+        "start_ts": Int(start.timeIntervalSince1970), "end_ts": Int(end.timeIntervalSince1970),
+      ])
+      guard folder.startAccessingSecurityScopedResource() else { throw ExportError.folderAccess }
+      defer { folder.stopAccessingSecurityScopedResource() }
+      let dir = folder.appendingPathComponent("archive/\(key.prefix(7))/\(key)", isDirectory: true)
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      var files: [String: Int] = [:]
+      for url in try fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+        let data = try Data(contentsOf: url)
+        guard let packed = try? (data as NSData).compressed(using: .zlib) as Data else { throw ExportError.compression }
+        let name = url.lastPathComponent + ".deflate"
+        try coordinatedWrite(packed, to: dir.appendingPathComponent(name))
+        outboxWrite(packed, "archive/\(key.prefix(7))/\(key)/\(name)")
+        files[name] = packed.count
+      }
+      let manifest: [String: Any] = [
+        "schema": "whoop-lab.archive.v1", "date": key, "pass": due,
+        "start_ts": Int(start.timeIntervalSince1970), "end_ts": Int(end.timeIntervalSince1970),
+        "rows": r["rows"] ?? [String: Any](), "files": files, "compression": "raw DEFLATE (zlib.decompress(b, -15))",
+        "written_at": ISO8601DateFormatter().string(from: Date()),
+      ]
+      let m = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+      try coordinatedWrite(m, to: dir.appendingPathComponent("manifest.json"))
+      outboxWrite(m, "archive/\(key.prefix(7))/\(key)/manifest.json")
+      done[key] = due
+    }
+    return done
+  }
+
+  /// End of the last day of the unbroken run of second passes from the first data day.
+  nonisolated static func unbrokenSecondPassEnd(passes: [String: Int], databasePath: String) -> Int? {
+    guard let days = try? dataDays(databasePath: databasePath, until: Date()) else { return nil }
+    var through: Int?
+    for (start, end) in days {
+      guard passes[dayKey(start)] ?? 0 >= 2 else { break }
+      through = Int(end.timeIntervalSince1970)
+    }
+    return through
   }
 
   // MARK: - Background work

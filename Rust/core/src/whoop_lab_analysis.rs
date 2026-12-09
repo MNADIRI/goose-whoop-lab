@@ -1314,6 +1314,19 @@ pub(crate) fn date_key(local_midnight: i64, offset: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// "YYYY-MM-DD" -> seconds at 00:00 UTC of that date (the local midnight is that minus the offset)
+fn local_midnight_of(key: &str) -> Option<i64> {
+    let mut it = key.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (it.next()??, it.next()??, it.next()??);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * DAY)
+}
+
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -1353,7 +1366,13 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         return Ok(json!({ "schema": RESULTS_SCHEMA, "generated": now, "days": [], "load": null, "device": {"records": 0} }));
     };
     let midnight = |ts: i64| (ts + off).div_euclid(DAY) * DAY - off;
+    // days whose 1 Hz inputs were archived to whoop-lab and removed from the phone (db_maintenance,
+    // hot window) keep their stored result: start from the oldest stored day
+    let oldest_kept: Option<String> = conn.query_row("SELECT MIN(date_key) FROM whoop_lab_days", [], |r| r.get(0))?;
     let mut day_start = midnight(first);
+    if let Some(k) = oldest_kept.as_deref().and_then(local_midnight_of) {
+        day_start = day_start.min(k - off);
+    }
     let today_start = midnight(now.max(last));
     let mut days: Vec<Value> = Vec::new();
     let mut nights_hist: Vec<Value> = Vec::new();
@@ -1375,7 +1394,9 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         // a new body-composition measurement before the end of this day changes its energy
         let body = crate::body_comp::energy_anchor(&conn, d1)?;
         let day_version = match &body { Some(b) => format!("{cache_version}:bc{}", b.ts), None => cache_version.clone() };
-        let reuse = cached.as_ref().is_some_and(|(c, l, v, _)| *c == cnt && *l == last_ts && v == &day_version) && day_start < today_start;
+        // inputs partly or wholly removed from the phone: the stored result is the only full one
+        let archived = n0 < first;
+        let reuse = cached.as_ref().is_some_and(|(c, l, v, _)| archived || (*c == cnt && *l == last_ts && v == &day_version)) && day_start < today_start;
         let result: Value = if let (true, Some((_, _, _, j))) = (reuse, &cached) {
             serde_json::from_str(j).unwrap_or(Value::Null)
         } else {
@@ -1619,6 +1640,43 @@ mod tests {
     #[test]
     fn civil_dates() {
         assert_eq!(date_key(1_794_178_800, 3600), "2026-11-09");
+    }
+
+    #[test]
+    fn local_midnight_inverts_date_key() {
+        for t in [1_794_178_800i64, 1_700_000_000, 951_782_400, 1_830_297_600] {
+            let mid = (t + 3600).div_euclid(DAY) * DAY - 3600;
+            assert_eq!(local_midnight_of(&date_key(mid, 3600)).map(|k| k - 3600), Some(mid));
+        }
+    }
+
+    #[test]
+    fn archived_days_keep_their_stored_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.sqlite");
+        let now = 1_795_000_000i64;
+        {
+            let c = Connection::open(&db).unwrap();
+            ensure_tables(&c).unwrap();
+            c.execute_batch("CREATE TABLE decoded_frames (frame_id TEXT PRIMARY KEY, payload_hex TEXT, header_crc_valid INTEGER, payload_crc_valid INTEGER, packet_type INTEGER, raw_len INTEGER);").unwrap();
+            // 5 days, one sample every 10 s
+            let mut t = now - 5 * DAY;
+            while t < now {
+                c.execute("INSERT INTO whoop_lab_biometric VALUES (?1, 62, '960', 0, 0, 1000, 5, 0, 'still', 3300, 'wake')", [t]).unwrap();
+                t += 10;
+            }
+        }
+        let opts = AnalyzeOptions { database_path: db.to_string_lossy().into(), utc_offset_seconds: 3600, now_unix: Some(now), profile: Default::default() };
+        let before = analyze(&opts).unwrap();
+        let days = before["days"].as_array().unwrap().clone();
+        assert!(days.len() >= 5);
+        // the phone keeps the last 2 days only (the rest went to whoop-lab/archive)
+        Connection::open(&db).unwrap().execute("DELETE FROM whoop_lab_biometric WHERE ts < ?1", [now - 2 * DAY]).unwrap();
+        let after = analyze(&opts).unwrap();
+        let again = after["days"].as_array().unwrap();
+        assert_eq!(again.len(), days.len());
+        assert_eq!(again[0], days[0]);
+        assert_eq!(again[1], days[1]);
     }
 
     #[test]
