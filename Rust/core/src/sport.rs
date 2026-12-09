@@ -265,7 +265,7 @@ pub fn minute_score(m: &Minute, p: &Profile) -> f64 {
         .max((m.imu_dyn.unwrap_or(0.0) - 0.05) / 0.15)
         .max((m.grav_var - 3.0) / 10.0)
         .clamp(0.0, 1.0);
-    if m.steps >= 120.0 || m.run_frac > 0.5 {
+    if (m.steps >= 120.0 || m.run_frac > 0.5) && hrr >= RUN_MIN_HRR {
         return 0.95;
     }
     // heart-rate reserve is the main evidence (walking to the bus has motion but low HRR)
@@ -1359,6 +1359,22 @@ const MAX_SET_STEPS_PER_S: f64 = 1.2;
 const PLAY_DYN_G: f64 = 0.5;
 const PLAY_HRR: f64 = 0.3;
 const PLAY_MIN: usize = 7;
+/// a "run" minute (firmware class or >= 120 steps/min) only counts when the heart follows: 15 Nov
+/// 01:53 and 18 Nov 22:54, 3 "run" minutes at 18-24 % of reserve opened sessions (alert, then
+/// discarded); every real run of 11 Nov-5 Dec is >= 31 % from its first minute
+const RUN_MIN_HRR: f64 = 0.3;
+/// "efforts répétés" (strength on R18 alone): >= 10 of the last 12 minutes at >= 38 % of reserve,
+/// median >= 40 %, the wrist changing orientation (median gravity variance >= 9) and no steady walk.
+/// 21-26 Nov gym sessions: confirmed 20-26 min after the start before, ~12 min now; 11 Nov 16:53
+/// (9 minutes of carrying / stairs at 40-52 %) stays out.
+const REPEAT_HRR: f64 = 0.38;
+const REPEAT_MEDIAN_HRR: f64 = 0.40;
+const REPEAT_MIN: usize = 10;
+const REPEAT_WINDOW: usize = 12;
+/// the heart stays high for a while after a sauna (dressing, shower): 22 Nov 12:42 and 26 Nov 19:41,
+/// sessions opened right after it. Heart-rate-only evidence waits this long after the last hot minute.
+const AFTER_HEAT_S: i64 = 30 * 60;
+const REPEAT_GRAV_VAR: f64 = 9.0;
 
 /// a watch with nothing promising ends after this (s); a cool-down follows a dropped watch
 const WATCH_EARLY_DROP_S: i64 = 8 * 60;
@@ -1392,12 +1408,12 @@ fn effort_after_stop(mins: &[Minute], p: &Profile, stop: i64) -> Option<i64> {
 /// play or sustained minute
 fn promising(sig: &Value) -> bool {
     let n = |k: &str| sig[k].as_f64().unwrap_or(0.0);
-    n("hrr_p75_10min") >= 0.3 || n("strokes_5min") > 0.0 || n("sets_10min") > 0.0 || n("run_minutes") > 0.0 || n("play_minutes") > 0.0 || n("sustained_minutes") > 0.0
+    sig["repeated"] == true || n("hrr_p75_10min") >= 0.3 || n("strokes_5min") > 0.0 || n("sets_10min") > 0.0 || n("run_minutes") > 0.0 || n("play_minutes") > 0.0 || n("sustained_minutes") > 0.0
 }
 
 pub fn signature(mins: &[Minute], p: &Profile, imu: &Imu, steps: &BTreeMap<i64, f64>, now: i64) -> Value {
     let last = |k: usize| -> Vec<&Minute> { mins.iter().rev().take(k).collect() };
-    let run_min = last(5).iter().filter(|m| m.steps >= 140.0 || m.run_frac > 0.5).count();
+    let run_min = last(5).iter().filter(|m| (m.steps >= 140.0 || m.run_frac > 0.5) && m.hr.is_some_and(|h| p.hrr(h) >= RUN_MIN_HRR)).count();
     let sustained = last(10).iter().filter(|m| m.n >= 30 && m.hr.map(|h| p.hrr(h)).unwrap_or(0.0) >= 0.5).count();
     let w5 = imu_window(imu, (now - 300) as f64);
     let w10 = imu_window(imu, (now - 600) as f64);
@@ -1412,6 +1428,14 @@ pub fn signature(mins: &[Minute], p: &Profile, imu: &Imu, steps: &BTreeMap<i64, 
     // racket and field sports when the live IMU is missing (15 Nov tennis: no IMU frame for 40 min):
     // R18 wrist motion of play (0.7-1.1 g, walking 0.2-0.35 g) with the heart working, most minutes
     let play = last(10).iter().filter(|m| m.n >= 30 && m.dyn_mean.unwrap_or(0.0) >= PLAY_DYN_G && m.hr.map(|h| p.hrr(h)).unwrap_or(0.0) >= PLAY_HRR).count();
+    let repeated = {
+        let w: Vec<&Minute> = last(REPEAT_WINDOW).into_iter().filter(|m| m.n >= 30 && m.hr.is_some()).collect();
+        let med = |f: &dyn Fn(&Minute) -> f64| percentile(&w.iter().map(|m| f(m)).collect::<Vec<_>>(), 50.0).unwrap_or(0.0);
+        let working = w.iter().filter(|m| p.hrr(m.hr.unwrap_or(0.0)) >= REPEAT_HRR).count();
+        let walking = w.iter().filter(|m| m.walk_frac >= 0.9 && m.steps >= 90.0).count();
+        w.len() >= REPEAT_WINDOW - 1 && working >= REPEAT_MIN && med(&|m| p.hrr(m.hr.unwrap_or(0.0))) >= REPEAT_MEDIAN_HRR
+            && med(&|m| m.grav_var) >= REPEAT_GRAV_VAR && med(&|m| m.steps) < 95.0 && walking * 2 < w.len()
+    };
     let kind = if run_min >= 3 {
         Some("course")
     } else if strokes5 >= 3 {
@@ -1420,12 +1444,14 @@ pub fn signature(mins: &[Minute], p: &Profile, imu: &Imu, steps: &BTreeMap<i64, 
         Some("musculation")
     } else if sustained >= 8 {
         Some("effort soutenu")
+    } else if repeated {
+        Some("efforts répétés")
     } else if play >= PLAY_MIN {
         Some("mouvement soutenu")
     } else {
         None
     };
-    json!({"confirmed": kind.is_some(), "by": kind, "run_minutes": run_min, "strokes_5min": strokes5, "play_minutes": play, "sets_10min": sets10, "hrr_p75_10min": round(load, 2), "sustained_minutes": sustained, "imu_s_10min": round(imu_s, 0)})
+    json!({"confirmed": kind.is_some(), "by": kind, "repeated": repeated, "run_minutes": run_min, "strokes_5min": strokes5, "play_minutes": play, "sets_10min": sets10, "hrr_p75_10min": round(load, 2), "sustained_minutes": sustained, "imu_s_10min": round(imu_s, 0)})
 }
 
 // ------------------------------------------------------------------ online engine
@@ -1461,6 +1487,11 @@ pub struct UpdateArgs {
     /// replay / backfill: no stream is really switched, nothing goes to the acquisition log
     #[serde(default)]
     pub replay: bool,
+    /// replay only: the first second of the replayed stretch. The replay may resume a session it
+    /// opened itself, never one that existed before (8 Dec: a replay resumed the workout closed by
+    /// hand and the clean-up then deleted it).
+    #[serde(default)]
+    pub replay_from: Option<i64>,
 }
 
 fn store_live(conn: &Connection, args: &UpdateArgs, arrival: f64) -> GooseResult<(usize, usize)> {
@@ -1530,11 +1561,20 @@ pub fn store_gps(args: &GpsArgs) -> GooseResult<Value> {
     Ok(json!({"stored": n}))
 }
 
-fn new_session(conn: &Connection, start: i64, source: &str, label: Option<&str>, now: i64) -> GooseResult<String> {
-    // an auto session that ended less than 5 min before this start is resumed, never duplicated
+/// A session the athlete closed in the app: its end is theirs, nothing reopens or removes it.
+const STOPPED_BY_ATHLETE: &str = "SELECT target_id FROM sport_annotations WHERE target = 'session' AND field = 'stopped'";
+
+fn new_session(conn: &Connection, start: i64, source: &str, label: Option<&str>, now: i64, resume_from: Option<i64>) -> GooseResult<String> {
+    // an auto session that ended less than 5 min before this start is resumed, never duplicated;
+    // never one that starts after this one, one the athlete closed, or (replay) one the replay did
+    // not open itself
     if source == "auto" {
         let prev: Option<String> = conn
-            .query_row("SELECT id FROM sport_sessions WHERE source = 'auto' AND status IN ('ended','active') AND label_status = 'pending' AND COALESCE(end_ts, ?1) >= ?2 ORDER BY start_ts DESC LIMIT 1", params![now, start - 300], |r| r.get(0))
+            .query_row(
+                &format!("SELECT id FROM sport_sessions WHERE source = 'auto' AND status IN ('ended','active') AND label_status = 'pending' AND COALESCE(end_ts, ?1) >= ?2 AND start_ts <= ?3 AND start_ts >= ?4 AND id NOT IN ({STOPPED_BY_ATHLETE}) ORDER BY start_ts DESC LIMIT 1"),
+                params![now, start - 300, start, resume_from.unwrap_or(i64::MIN)],
+                |r| r.get(0),
+            )
             .optional()?;
         if let Some(id) = prev {
             conn.execute("DELETE FROM sport_segments WHERE session_id = ?1", [&id])?;
@@ -1622,7 +1662,8 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
             "watch" => {
                 let mut sig = signature(&mins, &p, &imu, &steps_per_second(&secs), now);
                 // a sauna raises the heart rate without effort: it is reported as a sauna instead
-                if sig["by"] == "effort soutenu" && heat::hot_now(&conn, now)? {
+                let heart_only = sig["by"] == "effort soutenu" || sig["by"] == "efforts répétés";
+                if heart_only && heat::load_minutes(&conn, now - AFTER_HEAT_S, now + 1)?.iter().filter(|m| m.hot()).count() >= 2 {
                     sig["confirmed"] = json!(false);
                     sig["by"] = json!("chaleur");
                 }
@@ -1643,7 +1684,7 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
                             }
                         }
                     }
-                    let id = new_session(&conn, start - PRE_BUFFER_S, "auto", None, now)?;
+                    let id = new_session(&conn, start - PRE_BUFFER_S, "auto", None, now, if args.replay { Some(args.replay_from.unwrap_or(now)) } else { None })?;
                     st["session_id"] = json!(id);
                     st["active_start"] = json!(start);
                     // the phone vibrates now; taps after the vibration may cancel the session
@@ -1815,6 +1856,8 @@ pub struct ManualArgs {
 
 pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
     let mut conn = Connection::open(&args.database_path)?;
+    // the history sync writes to the same database: wait for it instead of failing the stop
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     ensure_tables(&conn)?;
     let now = args.now_unix.unwrap_or_else(now_s);
     let conn = conn.transaction()?;
@@ -1830,7 +1873,7 @@ pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
                     id.to_string()
                 }
                 None => {
-                    let id = new_session(&conn, now, "manual", Some(&sport), now)?;
+                    let id = new_session(&conn, now, "manual", Some(&sport), now, None)?;
                     annotate_row(&conn, "session", &id, "type", None, Some(&sport), "manual_start")?;
                     log_acq(&conn, Some(&id), true, now, "manual")?;
                     id
@@ -1851,11 +1894,14 @@ pub fn manual(args: &ManualArgs) -> GooseResult<Value> {
         "stop" => {
             let Some(id) = st["session_id"].as_str().map(String::from) else { return Ok(json!({"state": "idle"})) };
             conn.execute("UPDATE sport_sessions SET end_ts = ?2, status = 'ended', updated_at = ?2 WHERE id = ?1", params![id, now])?;
+            annotate_row(&conn, "session", &id, "stopped", None, Some("athlete"), "manual_stop")?;
             log_acq(&conn, Some(&id), false, now, "manual_stop")?;
             // the minutes of this session never open another one, and nothing opens automatically
             // until the body has settled (HOLD_*)
             state_set(&conn, "engine", &json!({"state": "idle", "after": now, "hold_since": now}))?;
-            let a = analyze_session(&conn, &id, args.age)?;
+            // the stop is kept even if the analysis fails: the engine analyses the session again
+            // once its post-exercise minutes are synced
+            let a = analyze_session(&conn, &id, args.age).unwrap_or_else(|e| json!({"error": e.to_string()}));
             conn.commit()?;
             Ok(json!({"state": "idle", "session_id": id, "want_streams": false, "analysis": a}))
         }
@@ -2022,6 +2068,7 @@ pub fn replay(args: &ReplayArgs) -> GooseResult<Value> {
             paused: false,
             history_lag_s: Some(now - last_sync + 20),
             replay: true,
+            replay_from: Some(args.from_ts),
         })?;
         state = r["state"].as_str().unwrap_or("idle").to_string();
         if let Some(e) = r["event"].as_str() {
@@ -2070,7 +2117,11 @@ pub struct BackfillArgs {
 /// resumes where the previous backfill stopped.
 /// 2: saunas no longer hide a workout window, hot minutes no longer extend a session (21 Nov)
 /// 3: windows are replayed outside the known sessions, not skipped whole (5 Dec)
-const BACKFILL_VERSION: i64 = 3;
+/// 4 (8 Dec): the replay no longer erases the sessions around the stretches it replays, and the
+/// detection rules changed (run only with the heart following, "efforts répétés", nothing right after
+/// a sauna); the last week is replayed once more, so the sessions erased since 5 Dec come back
+const BACKFILL_VERSION: i64 = 4;
+const BACKFILL_REWIND_S: i64 = 7 * 86_400;
 /// shortest stretch between known sessions worth replaying (a session needs >= 8 min)
 const BACKFILL_MIN_PART_S: i64 = 12 * 60;
 
@@ -2081,12 +2132,12 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     let _ = crate::whoop5_store::ingest(&conn);
     let now = args.now_unix.unwrap_or_else(now_s);
     let saved = state_get(&conn, "engine")?;
-    // a replay fix bumps BACKFILL_VERSION: the last two days are replayed once more (sessions the
+    // a replay fix bumps BACKFILL_VERSION: the last days are replayed once more (sessions the
     // older replay missed are created; windows holding a session are left alone)
     let backfill_state = state_get(&conn, "backfill")?;
     let done_until = match &backfill_state {
         Some(v) if v["v"].as_i64() == Some(BACKFILL_VERSION) => v["done_until"].as_i64().unwrap_or(0),
-        Some(v) => v["done_until"].as_i64().unwrap_or(0).min(now - 2 * 86_400),
+        Some(v) => v["done_until"].as_i64().unwrap_or(0).min(now - BACKFILL_REWIND_S),
         None => 0,
     };
     // only history the phone already holds: after a strap / phone gap the missing hours arrive by a
@@ -2186,14 +2237,21 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
             None => json!({"state": "idle"}),
         };
         state_set(&c, "engine", &start_state)?;
+        // the clean-ups below only remove what this replay created: 8 Dec, the workout detected
+        // live and closed by hand, which bounded the stretch, was deleted with it
+        let before: BTreeSet<String> = c.prepare("SELECT id FROM sport_sessions")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         drop(c);
+        let created = |c: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]| -> GooseResult<Vec<String>> {
+            let ids: Vec<String> = c.prepare(sql)?.query_map(p, |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(ids.into_iter().filter(|id| !before.contains(id)).collect())
+        };
         let mut state = "idle".to_string();
         let mut last_sync = a;
         for t in (a..=b).step_by(60) {
             if t - last_sync >= if state == "idle" { 300 } else { 120 } {
                 last_sync = t;
             }
-            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(t - last_sync + 20), replay: true })?;
+            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(t - last_sync + 20), replay: true, replay_from: Some(a) })?;
             state = r["state"].as_str().unwrap_or("idle").to_string();
         }
         if bounded {
@@ -2201,10 +2259,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
             // it is that session's beginning (3 Dec: warm-up 2 min before the manual start), not
             // another one
             let c = Connection::open(&args.database_path)?;
-            let into: Vec<String> = c
-                .prepare("SELECT id FROM sport_sessions WHERE source = 'auto' AND start_ts >= ?1 AND COALESCE(end_ts, ?3) >= ?2")?
-                .query_map(params![a - PRE_BUFFER_S, b - 5 * 60, i64::MAX], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
+            let into = created(&c, "SELECT id FROM sport_sessions WHERE source = 'auto' AND start_ts >= ?1 AND start_ts <= ?3 AND COALESCE(end_ts, ?4) >= ?2", &[&(a - PRE_BUFFER_S), &(b - 5 * 60), &b, &i64::MAX])?;
             for id in &into {
                 c.execute("DELETE FROM sport_segments WHERE session_id = ?1", [id])?;
                 c.execute("DELETE FROM sport_sessions WHERE id = ?1", [id])?;
@@ -2216,13 +2271,13 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
         let mut t = b;
         while state != "idle" && t < b + 3 * 3600 && t < to {
             t += 60;
-            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(20), replay: true })?;
+            let r = update(&UpdateArgs { database_path: args.database_path.clone(), now_unix: Some(t), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: args.age, capturing: false, paused: false, history_lag_s: Some(20), replay: true, replay_from: Some(a) })?;
             state = r["state"].as_str().unwrap_or("idle").to_string();
         }
         if state != "idle" {
             // still going at the end of the synced history: dropped, replayed whole by a later run
             let c = Connection::open(&args.database_path)?;
-            let open: Vec<String> = c.prepare("SELECT id FROM sport_sessions WHERE status = 'active' AND source = 'auto' AND start_ts >= ?1")?.query_map([a], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let open = created(&c, "SELECT id FROM sport_sessions WHERE status = 'active' AND source = 'auto' AND start_ts >= ?1", &[&a])?;
             for id in &open {
                 c.execute("DELETE FROM sport_segments WHERE session_id = ?1", [id])?;
                 c.execute("DELETE FROM sport_sessions WHERE id = ?1", [id])?;
@@ -2305,6 +2360,7 @@ fn tap_cancel_requested(imu: &Imu, st: &Value, now: i64) -> bool {
 
 pub fn delete_session(args: &DeleteArgs) -> GooseResult<Value> {
     let conn = Connection::open(&args.database_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     ensure_tables(&conn)?;
     let now = now_s();
     let row: Option<(String, Option<String>)> = conn.query_row("SELECT COALESCE(label_type, predicted_type, ''), source FROM sport_sessions WHERE id = ?1", [&args.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -2754,7 +2810,7 @@ mod tests {
         }
         let mut states = Vec::new();
         for now in (t0 + 60..t0 + 3000).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
             states.push((now - t0, r["state"].as_str().unwrap().to_string(), r["event"].clone()));
         }
         let start_evt = states.iter().find(|s| s.2 == "start").expect("start");
@@ -2792,7 +2848,7 @@ mod tests {
         }
         let mut ended_at = None;
         for now in (t0 + 60..t0 + 4200).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
             if r["event"] == "end" && ended_at.is_none() {
                 ended_at = Some(now - t0);
             }
@@ -2811,6 +2867,37 @@ mod tests {
             let z = if times.iter().any(|x| (t - x).abs() < 0.005) { peak } else { 1.0 };
             ([0.0, 0.0, z], [0.0; 3])
         }, secs)
+    }
+
+    #[test]
+    fn a_run_only_counts_when_the_heart_follows() {
+        // 15 Nov 01:53 and 18 Nov 22:54: 3 "run" minutes (110-176 steps) at 18-24 % of reserve
+        // opened sessions; real runs are >= 31 % from their first minute (1-5 Dec)
+        let p = Profile { rest: 51.0, hrmax: 187.0 };
+        let m = |hr: f64| Minute { t: 1_794_703_680, n: 60, hr: Some(hr), steps: 150.0, cad_spm: None, dyn_mean: Some(0.4), dyn_p90: None, grav_var: 4.0, run_frac: 0.8, walk_frac: 0.0, sleep_frac: 0.0, imu_dyn: None };
+        assert!(minute_score(&m(77.0), &p) < 0.5);
+        assert_eq!(minute_score(&m(122.0), &p), 0.95);
+        let mins: Vec<Minute> = (0..5).map(|k| Minute { t: 1_794_703_680 + 60 * k, ..m(80.0) }).collect();
+        assert_eq!(signature(&mins, &p, &Imu::default(), &BTreeMap::new(), 1_794_704_000)["confirmed"], false);
+        let mins: Vec<Minute> = (0..5).map(|k| Minute { t: 1_794_703_680 + 60 * k, ..m(140.0) }).collect();
+        assert_eq!(signature(&mins, &p, &Imu::default(), &BTreeMap::new(), 1_794_704_000)["by"], "course");
+    }
+
+    #[test]
+    fn repeated_efforts_confirm_a_gym_session_but_not_a_short_carry() {
+        let p = Profile { rest: 51.0, hrmax: 187.0 };
+        let mk = |rows: &[(f64, f64, f64)]| -> Vec<Minute> {
+            rows.iter().enumerate().map(|(k, r)| Minute { t: 1_795_275_000 + 60 * k as i64, n: 60, hr: Some(r.0), steps: r.1, cad_spm: None, dyn_mean: Some(0.3), dyn_p90: Some(0.6), grav_var: r.2, run_frac: 0.0, walk_frac: 0.4, sleep_frac: 0.0, imu_dyn: None }).collect()
+        };
+        // 24 Nov 19:01-19:12, weight training: (HR, steps, gravity variance) per minute
+        let gym = mk(&[(114.8, 59.0, 10.5), (119.9, 71.0, 14.9), (107.2, 63.0, 20.5), (113.0, 77.0, 24.3), (116.2, 78.0, 19.7), (125.7, 61.0, 18.1),
+            (115.1, 70.0, 14.3), (112.9, 50.0, 17.6), (107.5, 65.0, 19.0), (113.2, 83.0, 16.8), (123.5, 51.0, 14.6), (108.9, 28.0, 17.5)]);
+        let sig = signature(&gym, &p, &Imu::default(), &BTreeMap::new(), 1_795_275_000 + 720);
+        assert_eq!(sig["by"], "efforts répétés", "{sig}");
+        // 11 Nov 16:53: nine minutes at 40-52 % (carrying, stairs), then seated
+        let carry = mk(&[(67.5, 92.0, 30.0), (106.1, 67.0, 15.8), (112.0, 36.0, 22.7), (122.1, 52.0, 26.6), (120.9, 55.0, 18.3), (112.9, 49.0, 14.8),
+            (105.3, 6.0, 9.8), (113.0, 0.0, 5.6), (105.4, 0.0, 8.0), (106.4, 0.0, 5.1), (75.9, 0.0, 4.8), (74.5, 21.0, 9.2)]);
+        assert_eq!(signature(&carry, &p, &Imu::default(), &BTreeMap::new(), 1_795_275_000 + 720)["repeated"], false);
     }
 
     #[test]
@@ -2866,7 +2953,7 @@ mod tests {
     #[ignore]
     fn reanalyze_real_manual_sessions() {
         let db = std::env::var("GOOSE_DB").unwrap();
-        let r = update(&UpdateArgs { database_path: db.clone(), now_unix: None, live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: true, history_lag_s: None, replay: false }).unwrap();
+        let r = update(&UpdateArgs { database_path: db.clone(), now_unix: None, live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: true, history_lag_s: None, replay: false, replay_from: None }).unwrap();
         println!("event {} state {}", r["event"], r["state"]);
         let conn = Connection::open(&db).unwrap();
         let mut st = conn.prepare("SELECT id, summary_json FROM sport_sessions WHERE source = 'manual' ORDER BY start_ts DESC LIMIT 3").unwrap();
@@ -2905,7 +2992,7 @@ mod tests {
         while now < t0 + 6600 {
             if now == t0 + 60 { manual_at(now, "start"); }
             if now == t0 + 2400 { manual_at(now, "stop"); }
-            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
             if r["event"] == "start" { starts.push(now - t0) }
             now += 30;
         }
@@ -2916,6 +3003,97 @@ mod tests {
         assert!(starts.iter().all(|t| *t >= 5100), "{starts:?}");
         assert!(auto.iter().all(|(s, _)| *s >= 3600), "{auto:?}");
         assert_eq!(starts.len(), 1, "{starts:?}");
+    }
+
+    /// 8 Dec: a workout detected by the engine, closed by hand, then a sauna. The next history
+    /// replay (backfill) erased it: the bounded stretch before it was replayed, the replay resumed
+    /// the closed session (new_session) and the clean-up deleted every auto session starting after
+    /// the stretch, the known one included.
+    #[test]
+    fn an_auto_session_closed_by_hand_survives_the_replay() {
+        workout_then_sauna_survives_the_replay(true);
+    }
+
+    /// Same day, the session left to end by itself: the replay must not erase it either.
+    #[test]
+    fn an_auto_session_ended_by_the_engine_survives_the_replay() {
+        workout_then_sauna_survives_the_replay(false);
+    }
+
+    /// The sessions the former replay erased come back once the new engine is installed.
+    #[test]
+    fn a_session_erased_by_the_former_replay_comes_back() {
+        let (dir, t0, end) = workout_then_sauna_day();
+        let dbs = dir.path().join("t.sqlite").to_string_lossy().to_string();
+        let conn = Connection::open(&dbs).unwrap();
+        // what the phone holds tonight: the history replayed by version 3, the workout gone
+        state_set(&conn, "backfill", &json!({"done_until": end - 600, "at": end, "v": 3})).unwrap();
+        state_set(&conn, "engine", &json!({"state": "idle"})).unwrap();
+        backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(14), now_unix: Some(end + 3600), age: Some(30.0), labels: vec![] }).unwrap();
+        let back: Vec<(i64, i64, String)> = conn.prepare("SELECT start_ts, end_ts, status FROM sport_sessions WHERE source = 'auto'").unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? - t0, r.get::<_, i64>(1)? - t0, r.get(2)?))).unwrap().flatten().collect();
+        assert_eq!(back.len(), 1, "{back:?}");
+        assert!(back[0].0 <= 1800 && back[0].1 >= 3600 && back[0].1 <= 4200 + 300 && back[0].2 == "ended", "{back:?}");
+    }
+
+    /// rest 0-30 min, workout 30-65, walk 65-70, sauna 70-85, rest until 130 (R18 only)
+    fn workout_then_sauna_day() -> (tempfile::TempDir, i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("t.sqlite")).unwrap();
+        ensure_tables(&conn).unwrap();
+        crate::whoop5_store::ensure_tables(&conn).unwrap();
+        let t0: i64 = 1_800_000_000;
+        let end = t0 + 130 * 60;
+        let mut steps = 0_i64;
+        for t in t0..end {
+            let k = t - t0;
+            let run = (1800..3900).contains(&k);
+            let walk = (3900..4200).contains(&k);
+            let hot = (4200..5100).contains(&k);
+            let (hr, sps, dyn_g, act) = if run { (150, 3, 0.3, "run") } else if walk { (100, 2, 0.15, "walk") } else if hot { (120, 0, 0.01, "still") } else { (55, 0, 0.01, "still") };
+            steps += sps;
+            let (skin, aux) = if hot { (39.0, 44.0) } else { (32.0, 28.0) };
+            conn.execute(
+                "INSERT INTO whoop5_r18 (ts, record_index, frame_id, hr, rr_ms, steps, dyn_accel_g, activity, band_state, skin_temp_c, aux_temp1_c, aux_temp2_c, decoder_version) VALUES (?1, ?2, 'f', ?3, '', ?4, ?5, ?6, 'wake', ?7, ?8, ?8, 'v')",
+                params![t, k, hr, steps % 65536, dyn_g, act, skin, aux],
+            ).unwrap();
+        }
+        (dir, t0, end)
+    }
+
+    fn workout_then_sauna_survives_the_replay(close_by_hand: bool) {
+        let (dir, t0, end) = workout_then_sauna_day();
+        let db = dir.path().join("t.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        let dbs = db.to_string_lossy().to_string();
+        let mut stopped: Option<String> = None;
+        let mut now = t0 + 60;
+        while now < end {
+            let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
+            // the athlete closes the detected session at 60 min (or the engine ends it)
+            if close_by_hand && stopped.is_none() && now >= t0 + 3600 && r["state"] == "active" {
+                let m = manual(&ManualArgs { database_path: dbs.clone(), now_unix: Some(now), age: Some(30.0), action: "stop".into(), sport: None, prescription: None }).unwrap();
+                stopped = m["session_id"].as_str().map(String::from);
+            }
+            if !close_by_hand && stopped.is_none() && r["event"] == "end" {
+                stopped = conn.query_row("SELECT id FROM sport_sessions WHERE source = 'auto' AND status = 'ended'", [], |r| r.get(0)).optional().unwrap();
+            }
+            now += 60;
+        }
+        let id = stopped.expect("the workout was detected and closed");
+        let status = |c: &Connection| c.query_row("SELECT status FROM sport_sessions WHERE id = ?1", [&id], |r| r.get::<_, String>(0)).optional().unwrap();
+        assert_eq!(status(&conn).as_deref(), Some("ended"));
+        // history replays after the sauna (twice: the second one starts from where the first stopped)
+        for later in [end + 600, end + 1800] {
+            backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(1), now_unix: Some(later), age: Some(30.0), labels: vec![] }).unwrap();
+            let l = list(&ListArgs { database_path: dbs.clone(), days: Some(36500) }).unwrap();
+            assert_eq!(status(&conn).as_deref(), Some("ended"), "after the replay at +{} s: {}", later - end, l["sessions"]);
+        }
+        let (s, e): (i64, i64) = conn.query_row("SELECT start_ts, end_ts FROM sport_sessions WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(s - t0 <= 1800 && e - t0 >= if close_by_hand { 3600 } else { 3800 }, "kept bounds {} - {}", s - t0, e - t0);
+        // and nothing else was created inside the workout
+        let others: i64 = conn.query_row("SELECT COUNT(*) FROM sport_sessions WHERE id != ?1 AND source != ?2 AND status != 'discarded' AND start_ts < ?3 AND COALESCE(end_ts, start_ts) > ?4", params![id, heat::SAUNA_SOURCE, e, s], |r| r.get(0)).unwrap();
+        assert_eq!(others, 0);
     }
 
     #[test]
@@ -2974,7 +3152,7 @@ mod tests {
                         imu = restamp(&phase(imu_phase), s + offset);
                     }
                 }
-                let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu, optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false }).unwrap();
+                let r = update(&UpdateArgs { database_path: dbs.clone(), now_unix: Some(now), live: vec![], imu, optical: vec![], gps: vec![], age: Some(30.0), capturing: true, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
                 if r["event"] == "start" && start_at.is_none() {
                     start_at = Some(now);
                     sid = r["current"]["id"].as_str().unwrap().to_string();
@@ -3113,7 +3291,7 @@ mod tests {
         }
         let mut watched = false;
         for now in (t0 + 60..t0 + 3600).step_by(60) {
-            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false }).unwrap();
+            let r = update(&UpdateArgs { database_path: db.to_string_lossy().into(), now_unix: Some(now), live: vec![], imu: vec![], optical: vec![], gps: vec![], age: Some(30.0), capturing: false, paused: false, history_lag_s: None, replay: false, replay_from: None }).unwrap();
             watched |= r["state"] == "watch";
             assert_ne!(r["event"], "start", "at {}: {}", now - t0, r["signature"]);
         }
@@ -3276,3 +3454,45 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod bench {
+    //! Offline bench on the strap history (lab/sport/bench.py builds the database from the
+    //! whoop-lab raw export, runs `replay_real_day` and scores it against the labels).
+
+    /// GOOSE_DB: decoded frames -> typed tables (whoop5_r18 ...), as the phone does.
+    #[test]
+    #[ignore]
+    fn bench_ingest() {
+        let db = std::env::var("GOOSE_DB").unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        loop {
+            let s = crate::whoop5_store::ingest(&c).unwrap();
+            println!("{s:?}");
+            if s.frames_scanned == 0 {
+                break;
+            }
+        }
+    }
+
+    /// GOOSE_DB, GOOSE_RANGES ("from:to,from:to" unix): the engine's minutes and their scores.
+    #[test]
+    #[ignore]
+    fn bench_minutes() {
+        let db = std::env::var("GOOSE_DB").unwrap();
+        let ranges: Vec<(i64, i64)> = std::env::var("GOOSE_RANGES").unwrap().split(',').map(|r| {
+            let mut it = r.split(':').map(|x| x.parse::<i64>().unwrap());
+            (it.next().unwrap(), it.next().unwrap())
+        }).collect();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        super::ensure_tables(&c).unwrap();
+        for (a, b) in ranges {
+            let p = super::profile(&c, b, Some(30.0)).unwrap();
+            let secs = super::load_secs(&c, a, b).unwrap();
+            println!("== {a} rest {:.0} max {:.0}", p.rest, p.hrmax);
+            for m in super::minutes(&secs, &Default::default()) {
+                println!("{} n{:2} hr {:5.1} hrr {:.2} steps {:5.1} dyn {:.2} p90 {:.2} gv {:5.1} run {:.1} walk {:.1} sleep {:.1} score {:.2}", (m.t - a) / 60, m.n, m.hr.unwrap_or(0.0), m.hr.map(|h| p.hrr(h)).unwrap_or(0.0), m.steps, m.dyn_mean.unwrap_or(0.0), m.dyn_p90.unwrap_or(0.0), m.grav_var, m.run_frac, m.walk_frac, m.sleep_frac, super::minute_score(&m, &p));
+            }
+        }
+    }
+}
