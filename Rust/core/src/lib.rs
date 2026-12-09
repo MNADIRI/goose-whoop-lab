@@ -60,6 +60,7 @@ pub mod state_model;
 pub mod sport;
 pub mod training;
 pub mod training_plan;
+pub mod wear;
 pub mod weekly;
 pub mod whoop5_records;
 pub mod whoop5_store;

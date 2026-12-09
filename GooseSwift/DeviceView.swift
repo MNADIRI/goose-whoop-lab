@@ -305,6 +305,9 @@ private struct DeviceAdvancedPanel: View {
         DeviceFactRow(systemName: "gearshape", label: "Firmware", value: firmwareSummary)
         DeviceFactRow(systemName: "battery.25percent", label: "Battery", value: batterySummary)
         DeviceFactRow(systemName: ble.batteryIsCharging == true ? "bolt.fill" : "powerplug", label: "Charging", value: ble.batteryChargeDisplayStatus)
+        DeviceFactRow(systemName: "hourglass", label: "Battery life", value: batteryLifeSummary)
+        DeviceFactRow(systemName: "bolt", label: "Voltage", value: batteryVoltageSummary)
+        DeviceFactRow(systemName: "thermometer.medium", label: "Battery temp", value: batteryTempSummary)
         DeviceFactRow(systemName: "arrow.2.circlepath", label: "Last sync", value: relativeSummary(for: ble.lastSyncAt) ?? "Not synced")
         DeviceFactRow(systemName: "clock.arrow.circlepath", label: "Strap clock", value: clockSummary)
       }
@@ -346,6 +349,35 @@ private struct DeviceAdvancedPanel: View {
       return "\(battery)%\(status) [\(relative)]"
     }
     return "\(battery)%\(status)"
+  }
+
+  /// Battery history from the strap's own events (analysis `strap_battery`, Rust wear.rs).
+  private var strapBattery: [String: Any] {
+    model.labResults.raw["strap_battery"] as? [String: Any] ?? [:]
+  }
+
+  private func strapBatteryNumber(_ key: String) -> Double? {
+    (strapBattery[key] as? NSNumber)?.doubleValue
+  }
+
+  private var batteryLifeSummary: String {
+    if strapBattery["charging"] as? Bool == true { return "Charging" }
+    guard let hours = strapBatteryNumber("hours_left"), let rate = strapBatteryNumber("discharge_pct_per_h") else {
+      return "Not enough data"
+    }
+    let left = hours >= 48 ? String(format: "~%.1f days", hours / 24) : String(format: "~%.0f h", hours)
+    return left + String(format: " | %.2f %%/h", rate)
+  }
+
+  private var batteryVoltageSummary: String {
+    guard let mv = strapBatteryNumber("voltage_mv") else { return "Unknown" }
+    let at = strapBatteryNumber("measured_at").flatMap { relativeSummary(for: Date(timeIntervalSince1970: $0)) }
+    return String(format: "%.2f V", mv / 1000) + (at.map { " [\($0)]" } ?? "")
+  }
+
+  private var batteryTempSummary: String {
+    guard let t = strapBatteryNumber("temp_c") else { return "Unknown" }
+    return String(format: "%.1f °C (unvalidated)", t)
   }
 
   private var modelSummary: String {
