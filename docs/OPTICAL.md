@@ -165,10 +165,12 @@ blocs 1 et 2 (source 3, candidate infrarouge) s'allument pendant le sommeil.
 | Réponse `GET_HELLO` (145) | **numéro de série et identifiant du bracelet** | élevée | **volontairement non exploité** (vie privée) |
 | Journal du firmware (paquet 50) | `SLEEPFLAG`, `WEAR-DETECT V5`, `AFE configuration changed`, `SOC report`, capteur AS6221 | élevée | états internes du firmware |
 
-Validation encore nécessaire :
-- **SpO₂** : comparer une nuit à un oxymètre de doigt, et vérifier si la valeur WHOOP officielle de la même nuit correspond.
-- **Cadence** : compter des pas à cadence connue.
-- **FC de repos du firmware** : la comparer à notre estimation sur plusieurs nuits.
+Validation (8 déc., 27 nuits et 1 947 minutes de marche ou de course, docs/SENSOR_TESTS.md) :
+- **SpO₂** : reste à comparer à un oxymètre de doigt. Les fenêtres basses isolées ou instables sont maintenant écartées.
+- **Cadence** : **validée** contre le compteur de pas du bracelet : pas/min = 12 000 / `cadence_raw` (période en 1/200 s),
+  erreur moyenne 1,9 pas/min (marche 111 → 107 pas/min, course 82 → 146 pas/min). La lecture « 1/256 s » ci-dessus était fausse.
+- **FC de repos du firmware** : c'est la **médiane de la FC du sommeil** (r = 0,99, écart −0,1 ± 0,4 bpm sur 27 nuits),
+  5,6 bpm au-dessus de notre minimum sur 5 min : redondant, rien à ajouter.
 
 ## Activation pattern of the optical sensors (9–19 Nov)
 

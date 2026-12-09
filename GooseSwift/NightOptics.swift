@@ -205,7 +205,12 @@ final class NightOpticsController: ObservableObject {
         guard let self, let r else { return }
         self.next = r["next"] as? [[String: Any]] ?? []
         self.r20LastTs = r["r20_last_ts"] as? Int
-        self.status = r["reason"] as? String ?? ""
+        let reason = r["reason"] as? String ?? ""
+        // in the log: why a test night opened no window (19 Nov opened none and left no trace)
+        if reason != self.status, self.nights.contains(where: { $0.night == Self.nightKey(Int(Date().timeIntervalSince1970)) && $0.on }) {
+          self.ble?.record(source: "night_optics", title: "plan", body: "\(reason) next=\(self.next.count)")
+        }
+        self.status = reason
       }
     }
   }

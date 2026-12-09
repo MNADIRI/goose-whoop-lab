@@ -65,19 +65,23 @@ struct Strap {
 
 fn load_strap(conn: &Connection, from: i64, to: i64) -> GooseResult<Strap> {
     let mut s = Strap { hr: Default::default(), rr: vec![], cad: Default::default(), steps: vec![], skin: vec![] };
+    let mut r18_rr: Vec<(i64, f64)> = Vec::new();
     let has_r18: bool = conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whoop5_r18'", [], |_| Ok(true)).optional()?.unwrap_or(false);
     if has_r18 {
-        let mut st = conn.prepare_cached("SELECT ts, hr, steps, cadence_raw, skin_temp_c FROM whoop5_r18 WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
-        let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<f64>>(4)?)))?;
+        let mut st = conn.prepare_cached("SELECT ts, hr, steps, cadence_raw, skin_temp_c, rr_ms FROM whoop5_r18 WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
+        let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<f64>>(4)?, r.get::<_, Option<String>>(5)?)))?;
         for row in rows.flatten() {
-            let (ts, hr, steps, cad, skin) = row;
+            let (ts, hr, steps, cad, skin, rr) = row;
+            for v in rr.unwrap_or_default().split(',').filter_map(|x| x.trim().parse::<f64>().ok()) {
+                r18_rr.push((ts, v));
+            }
             if hr > 25 { s.hr.insert(ts, hr as f64); }
             if let Some(c) = cad.filter(|c| *c > 20) { s.cad.insert(ts, 60.0 * 200.0 / c as f64); }
             if let Some(st) = steps { s.steps.push((ts, st)); }
             if let Some(t) = skin.filter(|t| (20.0..45.0).contains(t)) { s.skin.push((ts, t)); }
         }
     }
-    // live heart rate (packet 40) wins: lower latency, same sensor; R-R only exists live
+    // live heart rate (packet 40) wins: lower latency, same sensor
     let mut st = conn.prepare_cached("SELECT ts, hr, rr FROM sport_live WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
     let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<f64>>(1)?, r.get::<_, Option<String>>(2)?)))?;
     for row in rows.flatten() {
@@ -87,6 +91,13 @@ fn load_strap(conn: &Connection, from: i64, to: i64) -> GooseResult<Strap> {
             s.rr.push((ts, v));
         }
     }
+    // The strap's own history (R18) carries the same beats whenever the wrist is still. The live
+    // stream stops at « Terminer », so the recovery minutes only exist there: 3-5 Dec runs, 0 live
+    // R-R after the stop but 29-45 % of the beats in R18 from 30 to 180 s. R18 beats fill the
+    // seconds with no live R-R within 3 s (same detector: no beat counted twice).
+    let live: std::collections::BTreeSet<i64> = s.rr.iter().map(|(t, _)| *t).collect();
+    s.rr.extend(r18_rr.into_iter().filter(|(t, _)| live.range(t - 3..=t + 3).next().is_none()));
+    s.rr.sort_by_key(|(t, _)| *t);
     Ok(s)
 }
 
@@ -99,17 +110,33 @@ fn mean_hr(s: &Strap, a: i64, b: i64) -> Option<f64> {
     mean(&s.hr.range(a..=b).map(|(_, v)| *v).collect::<Vec<_>>())
 }
 
+/// Recovery HRV: RMSSD over 2 minutes, from the 2nd minute after the stop. The strap only sends
+/// R-R once the wrist is still, which after a run is often later (3-5 Dec: 0-45 % of the beats
+/// between 30 and 180 s): the first 2-minute window with enough clean beats, starting from 60 s
+/// up to 8 min after the stop (30 s steps), is used, and its start is reported (`from_s`).
+/// last second after the stop that the recovery HRV window can reach (start <= 8 min, 2 min long)
+pub const RECOVERY_SEARCH_END_S: i64 = 600;
+
 fn recovery_hrv(rr: &[(i64, f64)], end: i64) -> Value {
     use crate::hrv_qc::{self, Beat};
-    let mut runs: Vec<Vec<Beat>> = Vec::new();
-    for &(ts, rr_ms) in rr.iter().filter(|(ts, _)| (end + 60..=end + 180).contains(ts)) {
-        let contiguous = runs.last().and_then(|r| r.last())
-            .is_some_and(|last| ts == last.ts || ts == last.ts + 1);
-        if !contiguous { runs.push(Vec::new()); }
-        runs.last_mut().unwrap().push(Beat { ts, rr_ms });
+    let window = |a: i64| -> Value {
+        let mut runs: Vec<Vec<Beat>> = Vec::new();
+        for &(ts, rr_ms) in rr.iter().filter(|(ts, _)| (a..=a + 120).contains(ts)) {
+            let contiguous = runs.last().and_then(|r| r.last())
+                .is_some_and(|last| ts == last.ts || ts == last.ts + 1);
+            if !contiguous { runs.push(Vec::new()); }
+            runs.last_mut().unwrap().push(Beat { ts, rr_ms });
+        }
+        let (segments, qc) = hrv_qc::clean(&runs);
+        let mut v = hrv_qc::time_domain(&segments, &qc);
+        v["from_s"] = json!(a - end);
+        v
+    };
+    let first = window(end + 60);
+    if first["rmssd_ms"].is_number() {
+        return first;
     }
-    let (segments, qc) = hrv_qc::clean(&runs);
-    hrv_qc::time_domain(&segments, &qc)
+    (1..=14).map(|k| window(end + 60 + 30 * k)).find(|v| v["rmssd_ms"].is_number()).unwrap_or(first)
 }
 
 /// Respiratory rate from R-R sinus arrhythmia on 64 s windows (4 Hz resampling, peak 6-45 /min,
@@ -165,7 +192,7 @@ fn respiration(rr: &[(i64, f64)]) -> (Option<f64>, usize) {
 }
 
 pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> GooseResult<Value> {
-    let mut strap = load_strap(conn, start - 120, end + 180)?;
+    let mut strap = load_strap(conn, start - 120, end + RECOVERY_SEARCH_END_S)?;
     let gps = load_gps(conn, start as f64, end as f64).unwrap_or_default();
     let dur = (end - start).max(1) as f64;
     let vmax = if ctx.running { 8.0 } else { 30.0 };
@@ -440,7 +467,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
         "physio": {
             "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
             "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
-            "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
+            "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "rmssd_recovery_from_s": recovery["rmssd_ms"].is_number().then(|| recovery["from_s"].clone()), "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
             "rr_coverage_pct": rr_cov, "rr_coverage_recovery_pct": rr_cov_post, "rr_optical": optical,
             "resp_recovery_rpm": resp_post.map(|v| round(v, 0)), "resp_recovery_windows": resp_post_n,
             "skin_start": skin_in.first().map(|x| round(x.1, 1)), "skin_max": skin_in.iter().map(|x| x.1).reduce(f64::max).map(|v| round(v, 1)),
@@ -490,6 +517,32 @@ mod tests {
         assert_eq!(gap["gps"]["coverage_pct"], 50.0);
         assert!(gap["gps"]["distance_m"].as_f64().unwrap() < 1250.0);
         assert!(gap["physio"]["vdot_est"].is_null());
+    }
+
+    #[test]
+    fn recovery_rr_come_from_the_strap_history_once_the_live_stream_stops() {
+        let c = db();
+        c.execute_batch("CREATE TABLE whoop5_r18 (ts INTEGER, hr INTEGER, steps INTEGER, cadence_raw INTEGER, skin_temp_c REAL, rr_ms TEXT)").unwrap();
+        // 10 min of effort at 150 bpm, no R-R anywhere; the live stream stops at the end (1600)
+        for ts in 1000..1600 {
+            c.execute("INSERT INTO sport_live (ts, hr, rr, arrival) VALUES (?1, 150, '', 0)", params![ts]).unwrap();
+            c.execute("INSERT INTO whoop5_r18 VALUES (?1, 150, 0, 0, 33.0, '')", params![ts]).unwrap();
+        }
+        // the athlete walks home for 3 min (no R-R), then stands still: the strap history carries
+        // R-R at ~85 bpm with some beat-to-beat variation
+        for (i, ts) in (1600..2200).enumerate() {
+            let rr = if ts < 1780 { String::new() } else { format!("{},{}", 700 + (i % 5) * 8, 712 - (i % 3) * 9) };
+            c.execute("INSERT INTO whoop5_r18 VALUES (?1, 85, 0, 0, 33.0, ?2)", params![ts, rr]).unwrap();
+        }
+        let m = session_metrics(&c, 1000, 1600, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: true }).unwrap();
+        assert!(m["physio"]["rmssd_recovery"].as_f64().is_some(), "{}", m["physio"]);
+        let from = m["physio"]["rmssd_recovery_from_s"].as_i64().unwrap();
+        assert!((120..=180).contains(&from), "{from}"); // the first window that reaches the still minutes
+        // a second with live R-R is never doubled by the same beats from the history
+        c.execute("INSERT OR REPLACE INTO sport_live (ts, hr, rr, arrival) VALUES (1500, 150, '400', 0)", []).unwrap();
+        c.execute("UPDATE whoop5_r18 SET rr_ms = '400' WHERE ts = 1501", []).unwrap();
+        let s = load_strap(&c, 1000, 2200).unwrap();
+        assert_eq!(s.rr.iter().filter(|(t, _)| (1495..=1505).contains(t)).count(), 1);
     }
 
     #[test]

@@ -346,7 +346,10 @@ struct PhysioCard: View {
     if let d = p["decoupling_pct"].d { rows.append(("Découplage cardiaque", "Variation du rapport vitesse/pouls entre les deux moitiés · interprétable surtout à effort et terrain réguliers", "\(FF.num(d, 1)) %")) }
     if let v = p["vdot_est"].d { rows.append(("Niveau de la séance", "VDOT équivalent : allure ajustée ÷ part de ta réserve cardiaque", FF.num(v, 1))) }
     if let a = p["hrr60"].d { rows.append(("Récupération cardiaque", "Baisse du pouls 1 min · 2 min après l'arrêt", "−\(FF.num(a)) · −\(FF.num(p["hrr120"].d)) bpm")) }
-    if let r = p["rmssd_recovery"].d { rows.append(("VFC de récupération", "RMSSD de la 2e à la 3e minute après l'effort", "\(FF.num(r)) ms")) }
+    if let r = p["rmssd_recovery"].d {
+      let from = (p["rmssd_recovery_from_s"].d ?? 60) / 60
+      rows.append(("VFC de récupération", "RMSSD sur 2 min, dès \(FF.num(from, from == from.rounded() ? 0 : 1)) min après l'arrêt : le bracelet n'envoie les intervalles qu'au poignet immobile", "\(FF.num(r)) ms"))
+    }
     if let r = p["resp_rpm"].d { rows.append(("Respiration", "Estimée par l'arythmie respiratoire du cœur (\(p["resp_windows"].i ?? 0) fenêtres calmes)", "\(FF.num(r)) /min")) }
     if let r = p["resp_recovery_rpm"].d { rows.append(("Respiration de récupération", "Pendant les 2 min immobiles après l'arrêt", "\(FF.num(r)) /min")) }
     if let c = p["rr_coverage_pct"].d {

@@ -228,12 +228,23 @@ struct FormeOpticalView: View {
         Spacer()
         NumberUnit(value: FF.num(s["median_pct"].d, 1), unit: "%", size: 22)
       }
-      Text(s["available"].b == true ? "\(s["valid_windows"].i ?? 0) mesures · minimum \(FF.num(s["min_window_pct"].d)) % · \(s["windows_below_90"].i ?? 0) sous 90 %" : "Pas de mesure cette nuit.")
+      Text(s["available"].b == true ? "\(s["valid_windows"].i ?? 0) mesures · minimum \(FF.num(s["min_window_pct"].d)) % · \(s["windows_below_90"].i ?? 0) sous 90 %" + spo2Discarded(s) : "Pas de mesure cette nuit.")
         .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
       Text("Une saturation continue demande une paire rouge + infrarouge mesurée en même temps : le bracelet ne la transmet pas (voir l'audit ci-dessous).")
         .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
     }
     .padding(.top, 12)
+  }
+
+  /// Windows left out of the median and the minimum (whoop_lab_analysis::spo2_summary): an unstable
+  /// window (spread > 8 points) or a single low one between normal neighbours, the artefact pattern
+  /// of every low window measured since 11 Nov.
+  private func spo2Discarded(_ s: J) -> String {
+    let iso = s["isolated_low_windows"].i ?? 0, unstable = s["unstable_windows"].i ?? 0
+    var parts: [String] = []
+    if iso > 0 { parts.append("\(iso) valeur\(iso > 1 ? "s" : "") basse\(iso > 1 ? "s" : "") isolée\(iso > 1 ? "s" : "") écartée\(iso > 1 ? "s" : "")") }
+    if unstable > 0 { parts.append("\(unstable) mesure\(unstable > 1 ? "s" : "") instable\(unstable > 1 ? "s" : "") écartée\(unstable > 1 ? "s" : "")") }
+    return parts.isEmpty ? "" : " · " + parts.joined(separator: " · ")
   }
 
   // MARK: audit

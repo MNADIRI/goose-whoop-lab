@@ -16,7 +16,8 @@ import SwiftUI
 //    1 627 s of running on 1 Dec). Each experiment switches one lever on, asks for 40 s of arm
 //    movement, counts the R-R received (packet 40 and the standard 0x2A37 profile), the packet
 //    types seen and the IMU motion, then switches the lever off. Level 1 = reversible commands
-//    (generic profile, R10/R11, R7, raw data, ECG "Labrador"); level 2 = writes of the device
+//    (R10/R11, R7, raw data, ECG "Labrador"; the generic profile is out since 8 Dec, measured on
+//    real runs); level 2 = writes of the device
 //    config / feature flags found by the reading campaign, one key at a time, with the original
 //    value written back and read again (Marwan's go-ahead of 7 Dec to bypass the safety gates).
 //    Never sent: firmware load (no image exists to load, and a wrong image is the one way to brick
@@ -376,9 +377,8 @@ final class StrapLabController: ObservableObject {
   private var levers: [Lever] {
     var l: [Lever] = [
       Lever(id: "control", title: "Témoin : FC en direct + IMU", level: 0, on: [], off: []),
-      Lever(id: "generic_hr", title: "Profil cardio standard 0x2A37 (cmd 14)", level: 1,
-            on: [Probe(number: 14, payload: [1], title: "toggle_generic_hr_profile_on")],
-            off: [Probe(number: 14, payload: [0], title: "toggle_generic_hr_profile_off")]),
+      // the generic heart-rate profile (cmd 14) is no longer tried: it ran during 4 runs and a strength
+      // session (1-5 Dec) and gave 0 R-R in motion (docs/SENSOR_TESTS.md)
       Lever(id: "r10_r11_rev", title: "R10/R11 en direct, forme 01 01 (cmd 63)", level: 1,
             on: [Probe(number: 63, payload: [1, 1], title: "send_r10_r11_on")],
             off: [Probe(number: 63, payload: [1, 0], title: "send_r10_r11_off")]),
@@ -563,10 +563,6 @@ final class StrapLabController: ObservableObject {
       autopilot = "Mesure R-R en mouvement : \(lever.title)"
       var r = await experiment(lever, stillSeconds: 0, movingSeconds: Self.windowSeconds, prompted: false)
       r["during_activity"] = !ownsStreams
-      // inside a session the sport engine keeps the standard profile on: give it back after its window
-      if !ownsStreams, lever.id == "generic_hr", UserDefaults.standard.object(forKey: SportController.standardHRKey) as? Bool ?? true {
-        _ = await send(Probe(number: 14, payload: [1], title: "toggle_generic_hr_profile_on"))
-      }
       windows.append(r)
       saveWindows()
       if nextLever() == nil { conclude() }

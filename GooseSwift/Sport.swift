@@ -219,7 +219,10 @@ final class SportController: ObservableObject {
   /// "stopped" (closed by the athlete) or "cancelled" (deleted, triple tap): sent before the state
   /// turns idle so the guidance can tell a summary from a removal
   let lifecycle = PassthroughSubject<String, Never>()
-  static let standardHRKey = "sport.standardHRProfile"
+  /// Off by default since 8 Dec: 4 runs and a strength session (1-5 Dec) with the profile on gave
+  /// 0 R-R in motion on every path (live, standard profile, strap history). New key, so the old
+  /// default (on) is not kept.
+  static let standardHRKey = "sport.standardHRProfile.v2"
   /// live optical stream (cmds 107 + 108) during sessions: the beats in motion come from it
   /// (Rust sport::ppg_motion), the strap's own R-R stopping as soon as the wrist moves
   static let opticalRRKey = "sport.opticalRR"
@@ -485,7 +488,7 @@ final class SportController: ObservableObject {
       typealias K = GooseBLEClient.SensorStreamCommandKind
       // the strap withholds R-R in motion on its own stream; the generic heart-rate profile (the
       // standard BLE broadcast, cmd 14) is a second path, tried during sessions only
-      let generic = UserDefaults.standard.object(forKey: Self.standardHRKey) as? Bool ?? true
+      let generic = UserDefaults.standard.object(forKey: Self.standardHRKey) as? Bool ?? false
       let optical = UserDefaults.standard.object(forKey: Self.opticalRRKey) as? Bool ?? true
       var cmds: [K] = self.capturing
         ? [K(commandNumber: 3, payload: [1], name: "TOGGLE_REALTIME_HR_ON"), K(commandNumber: 106, payload: K.revisionBoolean(true), name: "TOGGLE_IMU_MODE_ON")]
