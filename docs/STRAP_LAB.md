@@ -63,8 +63,8 @@ Un levier est jugé utile si `rr` en mouvement > 0 avec `moving_frames` élevé,
 
 - **Le labo n'avait jamais mesuré en mouvement.** La fenêtre « en mouvement » n'était ouverte que par l'ancienne
   capture manuelle. Elle s'ouvre maintenant aussi pendant une séance de sport (`active` ou `ending`). Pendant une
-  séance, les flux de sport restent allumés : le labo ne teste que les leviers qui ne les coupent pas, et le profil HR
-  générique (14 `[1]`) est renvoyé après sa mesure.
+  séance, les flux de sport restent allumés : le labo ne teste que les leviers qui ne les coupent pas. Le profil HR
+  générique (cmd 14) n'est plus essayé (0 R-R en mouvement sur 4 runs et une séance de force, voir SENSOR_TESTS.md).
 - **Constat sur les 5 runs depuis le 1er déc. :** 0 R-R en mouvement, ni par le paquet 40 ni par le profil 0x2A37.
   La campagne de lecture est complète (aucune clé de configuration trouvée). Le blocage est dans le micrologiciel.
 - **Contournement : les battements sont recalculés depuis le signal optique.** Pendant une séance, l'app allume le flux
