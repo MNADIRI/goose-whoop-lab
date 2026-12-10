@@ -229,6 +229,11 @@ struct TreadmillCard: View {
           photoButtons
           Button("Saisir") { draft = MachineStats() }.buttonStyle(.plain)
             .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.blue)
+          // an automatic call can be wrong: the athlete's "dehors" puts the GPS back
+          if indoor, session.indoorAnswer != "tapis" {
+            Button("C'était dehors") { sport.annotate("session", session.id, "indoor", "dehors") }.buttonStyle(.plain)
+              .font(Forme.sans(13, .semibold, relativeTo: .footnote)).foregroundStyle(Forme.muted)
+          }
         }
       }
       if reading {

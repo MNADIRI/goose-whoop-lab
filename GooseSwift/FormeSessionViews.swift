@@ -22,34 +22,7 @@ struct FormeSessionView: View {
         let m = s.metrics
         hero(s, kind).padding(.top, 24)
         if s.status == "ended", kind != .sauna, let end = s.end {
-          Menu {
-            ForEach(0...10, id: \.self) { value in
-              Button("\(value) / 10") { sport.annotate("session", s.id, "rpe", String(value)) }
-            }
-            if s.rpe != nil { Button("Effacer") { sport.annotate("session", s.id, "rpe") } }
-          } label: {
-            FrostCard(radius: 28, padding: 16, spacing: 4) {
-              HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                  Text(s.rpe.map { "Effort ressenti · \($0)/10" } ?? "Noter l’effort ressenti")
-                    .font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
-                  Group {
-                    if let rpe = s.rpe {
-                      let minutes = max(0, end.timeIntervalSince(s.start) / 60)
-                      Text("Charge perçue \(FF.num(Double(rpe) * minutes)) · note × \(FF.num(minutes)) min")
-                    } else {
-                      Text("0 repos · 5 difficile · 10 maximal · ajuste le plan du lendemain")
-                    }
-                  }
-                  .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Forme.muted)
-              }
-            }
-          }
-          .padding(.top, 12)
-          .accessibilityHint("Choisir une note de 0 à 10")
+          RPECard(session: s, end: end, sport: sport).padding(.top, 12)
         }
         if kind == .course {
           runSections(s, m)
@@ -212,6 +185,9 @@ struct FormeSessionView: View {
   }
 
   @ViewBuilder private func runSections(_ s: SportSession, _ m: J) -> some View {
+    if !s.indoor, s.status == "ended", s.treadmillCheck == "suspect", s.indoorAnswer == nil {
+      TreadmillQuestionCard(session: s, sport: sport).padding(.top, 12)
+    }
     if s.indoor {
       SectionTitle(title: "Course sur tapis", subtitle: "Distance et allure de la machine")
       TreadmillCard(session: s, sport: sport).padding(.top, 12)
@@ -242,7 +218,8 @@ struct FormeSessionView: View {
       SectionTitle(title: "Chiffres", subtitle: s.indoor ? "Capteurs du bracelet" : "GPS du téléphone et capteurs du bracelet")
       RunNumbersCard(m: m).padding(.top, 12)
     }
-    if !s.indoor, s.status == "ended" {
+    // a run the GPS really followed is never asked; an unclear one keeps the discreet card
+    if !s.indoor, s.status == "ended", s.treadmillCheck == "unknown" || s.treadmillCheck == nil, s.indoorAnswer == nil {
       SectionTitle(title: "Sur tapis ?", subtitle: "Les chiffres de la machine remplacent le GPS")
       TreadmillCard(session: s, sport: sport).padding(.top, 12)
     }
@@ -562,7 +539,7 @@ struct FormeLiveSessionView: View {
   @State private var confirmCancel = false
   /// after « Terminer »: 3 minutes standing still (the recovery HRV reads end+60…180 s), the only moment the strap sends its R-R intervals
   /// after a run (heart-rate recovery, recovery HRV and breathing)
-  @State private var recoveryUntil: Date?
+  private var recoveryUntil: Date? { sport.recoveryUntil }
 
   private var kind: SportKind { SportKind.of(sport.current["label_type"] as? String ?? sport.current["guess"] as? String) }
   private var start: Date { (sport.current["start_ts"] as? Int).map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date() }
@@ -698,7 +675,6 @@ struct FormeLiveSessionView: View {
           tracker.stop()
           sport.stopManual(gps: gps)
           UINotificationFeedbackGenerator().notificationOccurred(.success)
-          recoveryUntil = Date().addingTimeInterval(180)
         } label: {
           Label("Terminer la séance", systemImage: "stop.fill").font(Forme.sans(17, .semibold))
             .foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 56).background(Forme.strain, in: Capsule())
@@ -727,10 +703,10 @@ struct FormeLiveSessionView: View {
           try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow)))
           guard recoveryUntil == until else { return }
           UINotificationFeedbackGenerator().notificationOccurred(.success)
-          recoveryUntil = nil
+          sport.endRecoveryIfDue()
           dismiss()
         }
-        Button("Passer la mesure") { recoveryUntil = nil; dismiss() }
+        Button("Passer la mesure") { sport.setRecovery(nil); dismiss() }
           .font(Forme.sans(15, .semibold)).foregroundStyle(Forme.muted).frame(minHeight: 44).padding(.top, 6)
       } else {
         Button("Fermer") { dismiss() }.font(Forme.sans(17, .semibold)).foregroundStyle(Forme.canvas).frame(maxWidth: .infinity, minHeight: 56).background(Forme.ink, in: Capsule()).buttonStyle(.plain)
@@ -752,5 +728,91 @@ struct FormeLiveSessionView: View {
   private func elapsed(_ now: Date) -> String {
     let s = max(0, Int(now.timeIntervalSince(start)))
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%02d:%02d", s / 60, s % 60)
+  }
+}
+
+// MARK: - Perceived effort
+
+/// Effort ressenti 0-10. 10 Dec: the card was the label of a system Menu, which restyles and clips
+/// a custom label (tinted text, truncated lines, no full width); the 11 values are now plain
+/// buttons in the card, a second tap on the chosen value clears it.
+struct RPECard: View {
+  let session: SportSession
+  let end: Date
+  @ObservedObject var sport: SportController
+
+  var body: some View {
+    FrostCard(radius: 28, padding: 16, spacing: 10) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text(session.rpe.map { "Effort ressenti · \($0)/10" } ?? "Noter l’effort ressenti")
+          .font(Forme.sans(15, .semibold, relativeTo: .subheadline)).foregroundStyle(Forme.ink)
+        Group {
+          if let rpe = session.rpe {
+            let minutes = max(0, end.timeIntervalSince(session.start) / 60)
+            Text("Charge perçue \(FF.num(Double(rpe) * minutes)) · note × \(FF.num(minutes)) min")
+          } else {
+            Text("0 repos · 5 difficile · 10 maximal · ajuste le plan du lendemain")
+          }
+        }
+        .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
+        .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      HStack(spacing: 4) {
+        ForEach(0...10, id: \.self) { value in
+          let on = session.rpe == value
+          Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            if on { sport.annotate("session", session.id, "rpe") } else { sport.annotate("session", session.id, "rpe", String(value)) }
+          } label: {
+            Text("\(value)")
+              .font(Forme.sans(14, on ? .bold : .semibold, relativeTo: .footnote)).monospacedDigit()
+              .foregroundStyle(on ? Forme.canvas : Forme.ink)
+              .frame(maxWidth: .infinity, minHeight: 34)
+              .background(on ? Forme.ink : Forme.sunken, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("\(value) sur 10")
+          .accessibilityAddTraits(on ? .isSelected : [])
+        }
+      }
+    }
+  }
+}
+
+// MARK: - Treadmill question
+
+/// Asked at once when the GPS barely moved while the cadence and the heart rate said running
+/// (sport.rs treadmill_check "suspect", 10 Dec).
+struct TreadmillQuestionCard: View {
+  let session: SportSession
+  @ObservedObject var sport: SportController
+
+  var body: some View {
+    FrostCard(radius: 28, padding: 18, spacing: 10) {
+      Text("Course sur tapis ?").font(Forme.sans(17, .semibold, relativeTo: .headline)).foregroundStyle(Forme.ink)
+      Text(detail).font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.ink2).fixedSize(horizontal: false, vertical: true)
+      HStack(spacing: 8) {
+        Button { sport.annotate("session", session.id, "indoor", "tapis") } label: {
+          Text("Oui, sur tapis").font(Forme.sans(15, .semibold)).foregroundStyle(Forme.canvas)
+            .frame(maxWidth: .infinity, minHeight: 44).background(Forme.ink, in: Capsule())
+        }
+        Button { sport.annotate("session", session.id, "indoor", "dehors") } label: {
+          Text("Non, dehors").font(Forme.sans(15, .semibold)).foregroundStyle(Forme.ink)
+            .frame(maxWidth: .infinity, minHeight: 44).background(Forme.sunken, in: Capsule())
+        }
+      }
+      .buttonStyle(.plain)
+    }
+  }
+
+  private var detail: String {
+    let m = session.metrics
+    var parts: [String] = []
+    if let d = m["gps"]["distance_m"].d { parts.append("le GPS n'a avancé que de \(FF.num(d)) m") }
+    if let c = m["cadence"]["mean_spm"].d ?? session.cadence { parts.append("cadence \(FF.num(c)) pas/min") }
+    if let h = m["hr"]["mean"].d ?? session.hrMean { parts.append("pouls moyen \(FF.num(h)) bpm") }
+    let facts = parts.isEmpty ? "" : " (" + parts.joined(separator: ", ") + ")"
+    return "Tu courais presque sur place\(facts). Sur tapis, la distance et l'allure viennent de la machine ; ajoute ensuite la photo de son écran."
   }
 }

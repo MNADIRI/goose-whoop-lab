@@ -606,6 +606,12 @@ pub fn led_roles() -> Value {
 /// per mA of LED drive, pulsatility on the absolute level, pulse rate vs the strap, class; the R26
 /// channel is identified by sample identity; the SpO2 slots are reported as sampled or not.
 pub fn audit(conn: &Connection, hr_at: &dyn Fn(i64) -> Option<f64>) -> GooseResult<Value> {
+    audit_since(conn, hr_at, i64::MIN)
+}
+
+/// The audit over the R20 seconds from `from` on (the phone audits the latest 2 h: continuous
+/// nights hold 470 000 slot rows each, 10 Dec).
+pub fn audit_since(conn: &Connection, hr_at: &dyn Fn(i64) -> Option<f64>, from: i64) -> GooseResult<Value> {
     let exists: bool = conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whoop5_r20_slot'", [], |_| Ok(true)).optional()?.unwrap_or(false);
     if !exists {
         return Ok(json!({"r20_seconds": 0, "channels": [], "led_roles": led_roles(), "conclusions": ["Aucune trame optique complète (R20) enregistrée."]}));
@@ -613,8 +619,8 @@ pub fn audit(conn: &Connection, hr_at: &dyn Fn(i64) -> Option<f64>) -> GooseResu
     // (ts, block) -> active LEDs
     let mut rows: Vec<(i64, i64, String, i64, i64, i64, i64, i64, i64, Vec<u8>)> = Vec::new();
     {
-        let mut st = conn.prepare("SELECT ts, block, slot, source_raw, drive_raw, detector_raw, range_raw, offset_raw, count, samples FROM whoop5_r20_slot ORDER BY ts")?;
-        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
+        let mut st = conn.prepare("SELECT ts, block, slot, source_raw, drive_raw, detector_raw, range_raw, offset_raw, count, samples FROM whoop5_r20_slot WHERE ts >= ?1 ORDER BY ts")?;
+        let it = st.query_map([from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?;
         for row in it {
             rows.push(row?);
         }
@@ -754,23 +760,45 @@ pub fn audit(conn: &Connection, hr_at: &dyn Fn(i64) -> Option<f64>) -> GooseResu
 }
 
 /// Audit with the strap heart rate of the R20 seconds only.
+///
+/// 10 Dec: the audit read every R20 row at every analysis and was recomputed whenever a sync added
+/// frames. After the first continuous night (470 000 rows) the analysis took 27 to 69 s, several
+/// times in a row, and iOS killed the app for CPU use (80 % over 60 s). It now covers the latest 2 h
+/// of frames (the channel layout does not change within a night) and is recomputed at most every
+/// 6 h; the total number of recorded seconds comes from a count.
+pub const AUDIT_SPAN_S: i64 = 2 * 3600;
+pub const AUDIT_EVERY_S: i64 = 6 * 3600;
+
 pub fn audit_db(conn: &Connection) -> GooseResult<Value> {
+    audit_db_at(conn, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0))
+}
+
+pub fn audit_db_at(conn: &Connection, now: i64) -> GooseResult<Value> {
     let exists: bool = conn.query_row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whoop5_r20_slot'", [], |_| Ok(true)).optional()?.unwrap_or(false);
-    let (lo, hi): (Option<i64>, Option<i64>) = if exists { conn.query_row("SELECT MIN(ts), MAX(ts) FROM whoop5_r20_slot", [], |r| Ok((r.get(0)?, r.get(1)?)))? } else { (None, None) };
-    let n: i64 = if exists { conn.query_row("SELECT COUNT(*) FROM whoop5_r20_slot", [], |r| r.get(0))? } else { 0 };
-    // cached: recomputed only when new optical frames arrived
-    conn.execute("CREATE TABLE IF NOT EXISTS ppg_audit_cache (version TEXT NOT NULL, rows INTEGER NOT NULL, result TEXT NOT NULL)", [])?;
-    let cached: Option<String> = conn.query_row("SELECT result FROM ppg_audit_cache WHERE version = ?1 AND rows = ?2", params![ALGORITHM_VERSION, n], |r| r.get(0)).optional()?;
-    if let Some(v) = cached.and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
-        return Ok(v);
+    let hi: Option<i64> = if exists { conn.query_row("SELECT MAX(ts) FROM whoop5_r20_slot", [], |r| r.get(0))? } else { None };
+    conn.execute("DROP TABLE IF EXISTS ppg_audit_cache", [])?;
+    conn.execute("CREATE TABLE IF NOT EXISTS ppg_audit_cache2 (version TEXT NOT NULL, last_ts INTEGER NOT NULL, computed_at INTEGER NOT NULL, result TEXT NOT NULL)", [])?;
+    let cached: Option<(i64, i64, String)> = conn
+        .query_row("SELECT last_ts, computed_at, result FROM ppg_audit_cache2 WHERE version = ?1", [ALGORITHM_VERSION], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    if let Some((last, at, j)) = &cached {
+        if Some(*last) == hi || now - at < AUDIT_EVERY_S {
+            if let Ok(v) = serde_json::from_str::<Value>(j) {
+                return Ok(v);
+            }
+        }
     }
-    let hr = match (lo, hi) {
-        (Some(a), Some(b)) => hr_map(conn, a, b + 1)?,
-        _ => Default::default(),
+    let Some(b) = hi else {
+        return audit(conn, &|_| None);
     };
-    let v = audit(conn, &|t| hr.get(&t).copied())?;
-    conn.execute("DELETE FROM ppg_audit_cache", [])?;
-    conn.execute("INSERT INTO ppg_audit_cache (version, rows, result) VALUES (?1, ?2, ?3)", params![ALGORITHM_VERSION, n, v.to_string()])?;
+    let from = b - AUDIT_SPAN_S;
+    let hr = hr_map(conn, from, b + 1)?;
+    let mut v = audit_since(conn, &|t| hr.get(&t).copied(), from)?;
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM whoop5_r20_slot WHERE block = 0 AND slot = 'a'", [], |r| r.get(0))?;
+    v["r20_seconds_total"] = json!(total);
+    v["audit_span_s"] = json!(AUDIT_SPAN_S);
+    conn.execute("DELETE FROM ppg_audit_cache2", [])?;
+    conn.execute("INSERT INTO ppg_audit_cache2 (version, last_ts, computed_at, result) VALUES (?1, ?2, ?3, ?4)", params![ALGORITHM_VERSION, b, now, v.to_string()])?;
     Ok(v)
 }
 
@@ -783,6 +811,27 @@ pub fn hr_map(conn: &Connection, from: i64, to: i64) -> GooseResult<std::collect
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audit_is_bounded_and_cached() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::whoop5_store::ensure_tables(&c).unwrap();
+        let samples: Vec<u8> = (0..25).flat_map(|i: i32| (100_000 + (i % 5) * 100).to_le_bytes()).collect();
+        let put = |ts: i64| {
+            c.execute("INSERT INTO whoop5_r20_slot (ts, record_index, block, slot, frame_id, count, source_raw, drive_raw, detector_raw, range_raw, offset_raw, samples, padding_nonzero, status, decoder_version)
+                       VALUES (?1, ?1, 0, 'a', 'f', 25, 1, 100, 3, 32, 0, ?2, 0, 'ok', 't')", rusqlite::params![ts, samples]).unwrap();
+        };
+        for ts in 0..4 * 3600i64 {
+            put(ts);
+        }
+        let v = audit_db_at(&c, 100_000).unwrap();
+        assert_eq!(v["r20_seconds_total"], 4 * 3600);
+        assert!(v["r20_seconds"].as_i64().unwrap() <= AUDIT_SPAN_S + 1, "{}", v["r20_seconds"]);
+        // new frames within 6 h: the cached audit is served; after 6 h it is recomputed
+        put(99_999);
+        assert_eq!(audit_db_at(&c, 100_000 + 3600).unwrap()["r20_seconds_total"], 4 * 3600);
+        assert_eq!(audit_db_at(&c, 100_000 + AUDIT_EVERY_S + 1).unwrap()["r20_seconds_total"], 4 * 3600 + 1);
+    }
+
     use super::*;
     use std::f64::consts::PI;
 

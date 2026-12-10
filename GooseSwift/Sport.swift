@@ -92,6 +92,10 @@ struct SportSession: Identifiable, Hashable {
   let indoor: Bool
   /// treadmill console figures given by the athlete (summary.machine)
   let machine: J?
+  /// "outdoor" (the GPS followed a run), "suspect" (running in place: asked at once) or "unknown"
+  let treadmillCheck: String?
+  /// the athlete's answer to "sur tapis ?": "tapis" / "dehors"
+  let indoorAnswer: String?
 
   init(_ d: [String: Any]) {
     id = d["id"] as? String ?? ""
@@ -135,6 +139,8 @@ struct SportSession: Identifiable, Hashable {
     hrStart = s["hr_start"] as? Double
     indoor = (s["indoor"] as? String) != nil
     machine = (s["machine"] as? [String: Any]).map { J($0) }
+    treadmillCheck = s["treadmill_check"] as? String
+    indoorAnswer = s["indoor_answer"] as? String
     skinSeries = (s["temp_series"] as? [[Any]] ?? []).compactMap { p in
       guard p.count >= 2, let t = (p[0] as? Int).map(Double.init) ?? (p[0] as? Double), let v = p[1] as? Double else { return nil }
       return (Date(timeIntervalSince1970: t), v)
@@ -216,6 +222,26 @@ final class SportController: ObservableObject {
   @Published private(set) var dataset: [String: Int] = [:]
   @Published private(set) var capturing = false
   @Published private(set) var liveHR: Int?
+  /// End of the still recovery measurement after « Terminer » (3 min). Kept here and on disk, not
+  /// in the live sheet: leaving the app (or iOS relaunching it) closed the sheet and lost the panel,
+  /// 10 Dec. The streams stay on until then whatever the screen does.
+  @Published private(set) var recoveryUntil: Date? = {
+    let t = UserDefaults.standard.double(forKey: SportController.recoveryKey)
+    return t > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: t) : nil
+  }()
+  static let recoveryKey = "sport.recoveryUntil"
+
+  func setRecovery(_ until: Date?) {
+    recoveryUntil = until
+    UserDefaults.standard.set(until?.timeIntervalSince1970 ?? 0, forKey: Self.recoveryKey)
+  }
+
+  /// streams off once the recovery measurement is over (timer, or the next time the app runs)
+  func endRecoveryIfDue() {
+    if let u = recoveryUntil, u > Date() { return }
+    if recoveryUntil != nil { setRecovery(nil) }
+    if state == "idle", capturing { setStreams(false) }
+  }
   /// "stopped" (closed by the athlete) or "cancelled" (deleted, triple tap): sent before the state
   /// turns idle so the guidance can tell a summary from a removal
   let lifecycle = PassthroughSubject<String, Never>()
@@ -409,7 +435,9 @@ final class SportController: ObservableObject {
     let shownHR = newState == "idle" ? nil : newHR
     if shownHR != liveHR { liveHR = shownHR }
     followGPS(state: newState, signature: r["signature"] as? [String: Any], current: newCurrent)
-    let want = r["want_streams"] as? Bool ?? false
+    // the recovery measurement after « Terminer » keeps them on: the engine is already idle then and
+    // its 30-s tick switched them off before the 3 minutes were over (10 Dec)
+    let want = (r["want_streams"] as? Bool ?? false) || (recoveryUntil.map { $0 > Date() } ?? false)
     if want && !capturing { setStreams(true) }
     if !want && capturing { setStreams(false) }
     if let event = r["event"] as? String, event == "end" || event == "start" || event == "cancelled" || event == "reanalyzed" {
@@ -547,7 +575,10 @@ final class SportController: ObservableObject {
     if attempt == 0, let points = tracker?.drainPoints(), !points.isEmpty {
       call("sport.gps", ["points": points]) { _ in }
     }
-    if attempt == 0 { lifecycle.send("stopped") }
+    if attempt == 0 {
+      setRecovery(Date().addingTimeInterval(180))
+      lifecycle.send("stopped")
+    }
     call("sport.manual", ["action": "stop"], failed: { [weak self] in
       self?.ble?.record(level: .warn, source: "sport", title: "stop.retry", body: "attempt \(attempt + 1)")
       guard attempt < 5 else { return }
@@ -559,10 +590,9 @@ final class SportController: ObservableObject {
       }
       self?.state = "idle"
       self?.current = [:]
-      // keep the post-activity buffer: streams off 3 minutes later
-      DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
-        if self?.state == "idle", self?.capturing == true { self?.setStreams(false) }
-      }
+      // keep the post-activity buffer: streams off when the recovery measurement ends
+      let wait = max(0, (self?.recoveryUntil ?? Date()).timeIntervalSinceNow) + 1
+      DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.endRecoveryIfDue() }
       self?.refresh()
       self?.exportDataset()
     }
@@ -573,6 +603,7 @@ final class SportController: ObservableObject {
     call("sport.delete", ["id": id]) { [weak self] r in
       guard let self else { return }
       if r["stopped"] as? Bool == true {
+        self.setRecovery(nil)
         self.lifecycle.send("cancelled")
         self.state = "idle"
         self.current = [:]

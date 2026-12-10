@@ -482,7 +482,7 @@ struct LabIndicesCard: View {
                   status: score(ix?.fatigue?.score, higherIsBetter: false),
                   detail: ix?.fatigue?.score == nil ? "après quelques jours de données" : "VFC 7 j, FC repos, charge, dette")
         LabMetric(title: "VO₂max", value: labFmt(ix?.vo2max?.mlKgMin, 1), unit: "ml/kg/min", detail: "FC max / FC repos")
-        LabMetric(title: "VFC au réveil", value: labFmt(n.morningHrv?.rmssdMs), unit: "ms", detail: "10 dernières min de sommeil")
+        LabMetric(title: "VFC au réveil", value: labFmt(n.morningHrv?.rmssdMs), unit: "ms", detail: "fin de nuit")
         if n.available {
           LabMetric(title: "Sommeil stable", value: labFmt(n.cpc?.stablePct), unit: "%", detail: "couplage cardio-respiratoire")
           LabMetric(title: "Rapport LF/HF", value: labFmt(n.hrvSpectral?.night?.lfHf, 2), detail: "nuit ; HF \(labFmt(n.hrvSpectral?.night?.hfNu)) %")

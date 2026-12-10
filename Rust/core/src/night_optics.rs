@@ -313,6 +313,26 @@ pub struct Continuous {
     pub json: Value,
 }
 
+/// `continuous_night` once per closed, synced night: the report is refreshed every 20 min and the
+/// app keeps 14 nights (10 Dec: CPU budget)
+fn continuous_cached(conn: &Connection, from: i64, to: i64, closed: bool) -> GooseResult<Continuous> {
+    conn.execute("CREATE TABLE IF NOT EXISTS night_optics_continuous_cache (on_ts INTEGER NOT NULL, to_ts INTEGER NOT NULL, version TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY (on_ts, to_ts))", [])?;
+    let hit: Option<String> = conn
+        .query_row("SELECT result FROM night_optics_continuous_cache WHERE on_ts = ?1 AND to_ts = ?2 AND version = ?3", params![from, to, ALGORITHM_VERSION], |r| r.get(0))
+        .optional()?;
+    if let Some(v) = hit.and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
+        let pairs = |k: &str| -> Vec<(f64, f64)> { v[k].as_array().map(|a| a.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect()).unwrap_or_default() };
+        let ratios = pairs("ratios").into_iter().map(|(t, q)| (t as i64, q)).collect();
+        return Ok(Continuous { points: pairs("points"), ratios, json: v["json"].clone() });
+    }
+    let c = continuous_night(conn, from, to)?;
+    if closed {
+        let v = json!({"points": c.points.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>(), "ratios": c.ratios.iter().map(|p| [p.0 as f64, p.1]).collect::<Vec<_>>(), "json": c.json});
+        conn.execute("INSERT OR REPLACE INTO night_optics_continuous_cache (on_ts, to_ts, version, result) VALUES (?1, ?2, ?3, ?4)", params![from, to, ALGORITHM_VERSION, v.to_string()])?;
+    }
+    Ok(c)
+}
+
 pub fn continuous_night(conn: &Connection, from: i64, to: i64) -> GooseResult<Continuous> {
     let green = channel_seconds(conn, 0, from, to)?;
     let red = channel_seconds(conn, 1, from, to)?;
@@ -456,7 +476,7 @@ pub fn report(args: &ReportArgs) -> GooseResult<Value> {
         } else {
             (0, Vec::new())
         };
-        let cont = if is_continuous && has_r20 && synced { Some(continuous_night(&conn, on, to)?) } else { None };
+        let cont = if is_continuous && has_r20 && synced { Some(continuous_cached(&conn, on, to, w.off_at.is_some())?) } else { None };
         let (r20_seconds, spo2_seconds) = match &cont {
             Some(c) => (c.json["green_seconds"].as_u64().unwrap_or(0) as usize, c.json["pair_seconds"].as_u64().unwrap_or(0) as usize),
             None => (r20_seconds, spo2_seconds),

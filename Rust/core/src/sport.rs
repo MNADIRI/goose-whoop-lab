@@ -1174,6 +1174,48 @@ fn treadmill_like(summary: &Value, m: &Value) -> bool {
     gps_d.map_or(true, |d| d / dur < TREADMILL_MAX_GPS_SPEED)
 }
 
+/// 10 Dec (Marwan): an outdoor run whose GPS really moves is never asked "sur tapis ?"; a run whose
+/// GPS barely moves (or crawls) while the cadence and the heart rate say running is offered as a
+/// treadmill run straight away. Stride = GPS speed / step rate: a slow jog still covers 0.7-0.9 m per
+/// step at 150-170 steps/min, GPS drift indoors gives 0.1-0.4 m.
+const OUTDOOR_MIN_STRIDE_M: f64 = 0.6;
+const SUSPECT_MAX_STRIDE_M: f64 = 0.45;
+const SUSPECT_MAX_EXTENT_M: f64 = 150.0;
+
+/// largest distance (m) of the GPS track from its centre
+fn route_extent_m(m: &Value) -> Option<f64> {
+    let pts: Vec<(f64, f64)> = m["route"].as_array()?.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect();
+    if pts.len() < 4 {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let (la, lo) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let k = la.to_radians().cos() * 111_320.0;
+    pts.iter().map(|p| (((p.1 - lo) * k).powi(2) + ((p.0 - la) * 110_540.0).powi(2)).sqrt()).reduce(f64::max)
+}
+
+/// "outdoor" (the GPS followed a run: nothing to ask), "suspect" (running in place: ask "sur tapis ?"
+/// at once) or "unknown"
+fn treadmill_check(summary: &Value, m: &Value, p: &Profile) -> &'static str {
+    let dur = m["gps"]["elapsed_s"].as_f64().or(summary["duration_min"].as_f64().map(|v| v * 60.0)).unwrap_or(0.0);
+    let cad = m["cadence"]["mean_spm"].as_f64().or(summary["cadence_spm"].as_f64()).unwrap_or(0.0);
+    let Some(d) = m["gps"]["distance_m"].as_f64().filter(|_| m["gps"]["available"] == true && dur > 0.0) else {
+        return "unknown";
+    };
+    let speed = d / dur;
+    let stride = if cad > 0.0 { speed / (cad / 60.0) } else { f64::INFINITY };
+    let extent = route_extent_m(m);
+    let running = cad >= TREADMILL_MIN_CADENCE && dur >= 8.0 * 60.0;
+    let hard = m["hr"]["mean"].as_f64().or(summary["hr_mean"].as_f64()).is_some_and(|h| (h - p.rest) / (p.hrmax - p.rest).max(20.0) >= 0.5);
+    if running && hard && (stride < SUSPECT_MAX_STRIDE_M || extent.is_some_and(|e| e < SUSPECT_MAX_EXTENT_M)) {
+        "suspect"
+    } else if stride >= OUTDOOR_MIN_STRIDE_M && extent.map_or(true, |e| e >= SUSPECT_MAX_EXTENT_M) {
+        "outdoor"
+    } else {
+        "unknown"
+    }
+}
+
 /// Indoor run: the GPS drift is dropped (distance, pace, route, splits, pace series) and replaced by
 /// the machine's figures when the athlete gave them (photo of the console or typed). Efficiency and
 /// VDOT then come from the machine's mean speed and the session's mean heart rate. A belt without
@@ -1259,8 +1301,16 @@ pub fn analyze_session(conn: &Connection, id: &str, age: Option<f64>) -> GooseRe
     let lthr = crate::training_plan::threshold_hr(conn, p.rest, p.hrmax);
     if let Ok(mut m) = metrics::session_metrics(conn, start, end, &metrics::Ctx { rest: p.rest, hrmax: p.hrmax, lthr, running }) {
         let machine = state_get(conn, &format!("machine:{id}"))?;
-        if running && (machine.is_some() || treadmill_like(&summary, &m)) {
+        // the athlete's answer to "sur tapis ?" wins over the automatic call, both ways
+        let said = state_get(conn, &format!("indoor:{id}"))?.and_then(|v| v.as_str().map(str::to_string));
+        let said_outdoor = said.as_deref() == Some("dehors");
+        if running && !said_outdoor && (machine.is_some() || said.as_deref() == Some("tapis") || treadmill_like(&summary, &m)) {
             indoor_run(&mut summary, &mut m, machine.as_ref(), &p);
+        } else if running {
+            summary["treadmill_check"] = json!(if said_outdoor { "outdoor" } else { treadmill_check(&summary, &m, &p) });
+        }
+        if let Some(a) = &said {
+            summary["indoor_answer"] = json!(a);
         }
         if summary["gps"].is_null() && m["gps"]["available"] == true {
             summary["gps"] = json!({"distance_m": m["gps"]["distance_est_m"].as_f64().or(m["gps"]["distance_m"].as_f64()), "pace_s_per_km": m["gps"]["pace_s_km"], "elevation_gain_m": m["gps"]["elev_gain_m"], "source": "auto"});
@@ -1988,6 +2038,16 @@ pub fn annotate(args: &AnnotateArgs) -> GooseResult<Value> {
             annotate_row(&conn, "session", &args.id, "machine", None, v, "athlete")?;
             analyze_session(&conn, &args.id, None)?;
         }
+        ("session", "indoor") => {
+            // "tapis" / "dehors": the athlete's answer to "sur tapis ?"; no value clears it
+            let key = format!("indoor:{}", args.id);
+            match v.filter(|s| *s == "tapis" || *s == "dehors") {
+                Some(a) => state_set(&conn, &key, &json!(a))?,
+                None => { conn.execute("DELETE FROM sport_state WHERE key = ?1", [&key])?; }
+            }
+            annotate_row(&conn, "session", &args.id, "indoor", None, v, "athlete")?;
+            analyze_session(&conn, &args.id, None)?;
+        }
         ("session", "reject") => {
             conn.execute("UPDATE sport_sessions SET label_type = 'aucune', label_status = 'rejected', updated_at = ?2 WHERE id = ?1", params![args.id, now])?;
             annotate_row(&conn, "session", &args.id, "type", None, Some("aucune"), "reject")?;
@@ -2450,6 +2510,14 @@ pub fn list(args: &ListArgs) -> GooseResult<Value> {
             "SELECT new_value FROM sport_annotations WHERE target='session' AND target_id=?1 AND field='rpe' ORDER BY id DESC LIMIT 1",
             [&id], |r| r.get(0)).optional()?.flatten();
         s["rpe"] = json!(rating.and_then(|v| v.parse::<u8>().ok()));
+        // runs analysed before the check (10 Dec): computed from the stored metrics, no re-analysis
+        let is_run = s["label_type"].as_str().or(s["predicted_type"].as_str()) == Some("course");
+        if is_run && s["summary"]["treadmill_check"].is_null() && s["summary"]["indoor"].is_null() && s["summary"]["metrics"].is_object() {
+            let sm = &s["summary"];
+            let p = Profile { rest: sm["profile"]["rest_hr"].as_f64().unwrap_or(55.0), hrmax: sm["profile"]["hr_max"].as_f64().unwrap_or(190.0) };
+            let c = treadmill_check(sm, &sm["metrics"], &p);
+            s["summary"]["treadmill_check"] = json!(c);
+        }
     }
     // review queue: unlabelled finished sessions, least confident first
     let mut queue: Vec<&Value> = sessions.iter().filter(|s| s["label_status"] == "pending" && s["status"] == "ended").collect();
@@ -3349,6 +3417,24 @@ mod tests {
         for s in r["sessions"].as_array().unwrap() {
             println!("  {} {}..{} {} {} label {} {}", s["id"], s["start_ts"], s["end_ts"], s["status"], s["predicted_type"], s["label_type"], s["label_status"]);
         }
+    }
+
+    #[test]
+    fn treadmill_question_only_for_running_in_place() {
+        let p = Profile { rest: 52.0, hrmax: 187.0 };
+        // outdoor: 4.95 km in 24 min at 160 steps/min (stride 1.29 m), a 2 km wide track
+        let route: Vec<Value> = (0..40).map(|i| json!([50.85 + i as f64 * 0.0004, 4.35, 300])).collect();
+        let outdoor = json!({"gps": {"available": true, "distance_m": 4950.0, "elapsed_s": 1430.0}, "cadence": {"mean_spm": 160.0}, "hr": {"mean": 150.0}, "route": route});
+        assert_eq!(treadmill_check(&json!({}), &outdoor, &p), "outdoor");
+        // 1.5 km of drift in 25 min (1 m/s, above the automatic call) at 165 steps/min and 160 bpm,
+        // inside 80 m: running in place
+        let drift: Vec<Value> = (0..40).map(|i| json!([50.85 + (i % 7) as f64 * 0.0001, 4.35 + (i % 5) as f64 * 0.0001, 900])).collect();
+        let crawl = json!({"gps": {"available": true, "distance_m": 1500.0, "elapsed_s": 1500.0}, "cadence": {"mean_spm": 165.0}, "hr": {"mean": 160.0}, "route": drift});
+        assert!(!treadmill_like(&json!({}), &crawl), "1 m/s is above the automatic call");
+        assert_eq!(treadmill_check(&json!({}), &crawl, &p), "suspect");
+        // a slow walk with the same drift and a low heart rate is not a run
+        let walk = json!({"gps": {"available": true, "distance_m": 900.0, "elapsed_s": 1500.0}, "cadence": {"mean_spm": 110.0}, "hr": {"mean": 85.0}, "route": [[50.85, 4.35, 0]]});
+        assert_ne!(treadmill_check(&json!({}), &walk, &p), "suspect");
     }
 
     #[test]

@@ -381,26 +381,34 @@ pub fn sedentary(s: &[S1]) -> Value {
 
 /// HRV in the last 10 min of sleep before the final wake (still, motion flags removed): a
 /// standardised "on waking" measurement, more comparable day to day than the whole-night mean.
+/// 10 Dec: the strap sent fewer R-R that night (31 successive differences in the last 10 min, 60
+/// needed) and the tile stayed empty. The window now widens to 20, then 30 min of final sleep until
+/// it holds 60 differences; `window_min` says which one was used.
 pub fn morning_hrv(s: &[S1], wake_ts: i64) -> Value {
-    let win: Vec<&S1> = s.iter().filter(|x| x.ts > wake_ts - 600 && x.ts <= wake_ts && !x.motion_flag).collect();
-    let mut runs: Vec<Vec<Beat>> = Vec::new();
-    let mut prev: Option<i64> = None;
-    for x in win {
-        if x.rr.is_empty() { continue; }
-        if prev.is_none_or(|p| x.ts != p + 1 && x.ts != p) { runs.push(Vec::new()); }
-        prev = Some(x.ts);
-        runs.last_mut().unwrap().extend(x.rr.iter().map(|v| Beat { ts: x.ts, rr_ms: *v }));
+    let mut last = json!({"available": false, "successive_diffs": 0});
+    for minutes in [10i64, 20, 30] {
+        let win: Vec<&S1> = s.iter().filter(|x| x.ts > wake_ts - minutes * 60 && x.ts <= wake_ts && !x.motion_flag).collect();
+        let mut runs: Vec<Vec<Beat>> = Vec::new();
+        let mut prev: Option<i64> = None;
+        for x in win {
+            if x.rr.is_empty() { continue; }
+            if prev.is_none_or(|p| x.ts != p + 1 && x.ts != p) { runs.push(Vec::new()); }
+            prev = Some(x.ts);
+            runs.last_mut().unwrap().extend(x.rr.iter().map(|v| Beat { ts: x.ts, rr_ms: *v }));
+        }
+        let (segs, qc) = hrv_qc::clean(&runs);
+        let d: Vec<f64> = segs.iter().flat_map(|s| s.windows(2).map(|p| p[1].rr_ms - p[0].rr_ms)).collect();
+        if d.len() < 60 {
+            last = json!({"available": false, "successive_diffs": d.len(), "window_min": minutes});
+            continue;
+        }
+        let rmssd = (d.iter().map(|x| x * x).sum::<f64>() / d.len() as f64).sqrt();
+        let nn: Vec<f64> = segs.iter().flatten().map(|b| b.rr_ms).collect();
+        return json!({"available": true, "rmssd_ms": round(rmssd, 1), "ln_rmssd": round(rmssd.ln(), 3),
+               "hr_bpm": round(60_000.0 / mean(&nn).unwrap(), 1), "successive_diffs": d.len(), "artifact_pct": qc.artifact_pct,
+               "window_min": minutes, "window": format!("last {minutes} min of sleep before the final wake")});
     }
-    let (segs, qc) = hrv_qc::clean(&runs);
-    let d: Vec<f64> = segs.iter().flat_map(|s| s.windows(2).map(|p| p[1].rr_ms - p[0].rr_ms)).collect();
-    if d.len() < 60 {
-        return json!({"available": false, "successive_diffs": d.len()});
-    }
-    let rmssd = (d.iter().map(|x| x * x).sum::<f64>() / d.len() as f64).sqrt();
-    let nn: Vec<f64> = segs.iter().flatten().map(|b| b.rr_ms).collect();
-    json!({"available": true, "rmssd_ms": round(rmssd, 1), "ln_rmssd": round(rmssd.ln(), 3),
-           "hr_bpm": round(60_000.0 / mean(&nn).unwrap(), 1), "successive_diffs": d.len(), "artifact_pct": qc.artifact_pct,
-           "window": "last 10 min of sleep before the final wake"})
+    last
 }
 
 /// Distal (wrist) skin warming at sleep onset: mean 20-40 min after onset minus mean of the
@@ -932,6 +940,21 @@ pub fn workout_type(steps_per_min: f64, cadence_spm: Option<f64>, dyn_mean: f64,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wake_hrv_widens_its_window_when_beats_are_sparse() {
+        // 30 min before waking at t = 1800: a 12-s run of R-R every 2 min (5 runs, 55 differences
+        // in the last 10 min)
+        let s: Vec<S1> = (0..=1800)
+            .map(|t| S1 { ts: t, hr: 60.0, rr: if t % 120 < 12 { vec![if t % 2 == 0 { 1000.0 } else { 1040.0 }] } else { vec![] }, sleep: true, ..Default::default() })
+            .collect();
+        let v = morning_hrv(&s, 1800);
+        assert_eq!(v["available"], true, "{v}");
+        assert!(v["window_min"].as_i64().unwrap() > 10, "{v}");
+        // dense beats: the standard 10 min
+        let dense: Vec<S1> = (0..=1800).map(|t| S1 { ts: t, hr: 60.0, rr: vec![if t % 2 == 0 { 1000.0 } else { 1040.0 }], sleep: true, ..Default::default() }).collect();
+        assert_eq!(morning_hrv(&dense, 1800)["window_min"], 10);
+    }
+
     use super::*;
     use std::f64::consts::PI;
 

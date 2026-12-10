@@ -15,7 +15,7 @@ struct FormeRecoveryView: View {
         components(day)
         HStack(spacing: 12) {
           MetricTile(label: "Fatigue", value: FF.num(day.fatigue), unit: "/100", note: day.fatigue.map { $0 < 40 ? "Basse · VFC et charge sur 7 j" : ($0 < 65 ? "Modérée · VFC et charge sur 7 j" : "Élevée · lève le pied") } ?? day.fatiguePending, noteColor: (day.fatigue ?? 0) < 40 ? Forme.posInk : Forme.muted)
-          MetricTile(label: "VFC au réveil", value: FF.num(day.morningHRV), unit: "ms", note: "10 dernières min de sommeil")
+          MetricTile(label: "VFC au réveil", value: FF.num(day.morningHRV), unit: "ms", note: "\(day.night["morning_hrv"]["window_min"].i ?? 10) dernières min de sommeil")
         }
         .padding(.top, 12)
         trend(day)

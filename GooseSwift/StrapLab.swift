@@ -97,6 +97,19 @@ final class StrapLabTap: @unchecked Sendable {
 
   /// Every notification of the strap: packet type (and layout for data streams), IMU motion.
   func observe(_ value: Data) {
+    // outside an experiment only a live optical frame (43/20, 2 140 bytes) is kept: the frames are
+    // not split and copied for every notification (10 Dec, CPU)
+    if !isActive {
+      guard value.count >= 2140 else { return }
+      for frame in GooseBLEClient.v5Frames(in: value) where frame.count == 2140 {
+        let i = frame.startIndex
+        guard frame[i + 8] == 43, frame[i + 9] == 20, let p = GooseBLEClient.v5Payload(in: frame) else { continue }
+        lock.lock()
+        lastR20 = (Date(), p)
+        lock.unlock()
+      }
+      return
+    }
     for frame in GooseBLEClient.v5Frames(in: value) {
       guard let p = GooseBLEClient.v5Payload(in: frame), let type = p.first else { continue }
       if type == 43, p.count == 2128, p[1] == 20 {
@@ -104,7 +117,6 @@ final class StrapLabTap: @unchecked Sendable {
         lastR20 = (Date(), p)
         lock.unlock()
       }
-      guard isActive else { continue }
       var key = "\(type)"
       if [43, 47, 52].contains(type), p.count > 1 { key += "/\(p[1])" }
       let motion: Double? = (type == 43 && p.count > 1 && p[1] == 21) ? Self.motionG(p) : nil

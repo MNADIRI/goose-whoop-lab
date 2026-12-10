@@ -47,7 +47,7 @@ struct AppShellView: View {
       EdgeVeil(edge: .bottom, extra: 44)
 
       FormeTabBar(selection: tabSelection, sport: model.sport, planned: router.selectedTab == .sport ? router.plannedStart : nil) {
-        if model.sport.state == "active" || model.sport.state == "ending" {
+        if model.sport.state == "active" || model.sport.state == "ending" || model.sport.recoveryUntil != nil {
           router.liveSessionOpen = true
         } else if router.selectedTab == .sport, let p = router.plannedStart {
           // today's session is on screen: start it at once (GPS for a run), straight to the live view
@@ -94,7 +94,12 @@ struct AppShellView: View {
     .onAppear {
       // back from the background: the live sheet reopens with the views if the session is still
       // running; a session that ended meanwhile is in the Sport list instead
-      if router.liveSessionOpen, !["active", "ending"].contains(model.sport.state) { router.liveSessionOpen = false }
+      model.sport.endRecoveryIfDue()
+      if model.sport.recoveryUntil != nil {
+        router.liveSessionOpen = true // relaunched mid-measurement: the panel comes back
+      } else if router.liveSessionOpen, !["active", "ending"].contains(model.sport.state) {
+        router.liveSessionOpen = false
+      }
       // the packet-derived inputs (15-40 s, 5 Dec) only feed the technical screens, which refresh
       // them when they open: no longer at every launch
       model.labResults.refreshIfOlder(than: 120)
@@ -103,7 +108,9 @@ struct AppShellView: View {
     }
     .onReceive(model.ble.$lastHistoricalSyncCompletedAt.compactMap { $0 }) { _ in
       if UIApplication.shared.applicationState != .background {
-        model.labResults.refresh(force: true)
+        // a catch-up ends a sync every minute or two: one analysis per 90 s at most (10 Dec, four
+        // runs of 24-69 s in a row made the phone crawl and iOS killed the app for CPU use)
+        model.labResults.refreshIfOlder(than: 90)
       } else {
         // the analysis follows the strap all day and night (widget and screens ready at opening)
         model.labResults.refreshInBackgroundIfDue()
@@ -115,6 +122,8 @@ struct AppShellView: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
       healthStore.refreshHeartRateTimeline()
+      model.sport.endRecoveryIfDue()
+      if model.sport.recoveryUntil != nil { router.liveSessionOpen = true }
       // usually analysed minutes ago in the background; the sync on opening triggers the next one
       model.labResults.refreshIfOlder(than: 120)
     }
