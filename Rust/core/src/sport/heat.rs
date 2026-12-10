@@ -227,6 +227,35 @@ pub fn sync(conn: &Connection, from: i64, to: i64, rest_hr: f64, now: i64) -> Go
     Ok(created)
 }
 
+/// Heat analysis of a stored sauna again (the sport engine's analyses route saunas here): the
+/// detection over the session +- 15 min, the block overlapping it. A sauna labelled by hand that the
+/// thermometers do not show keeps its bounds and gets the temperature series only.
+pub fn reanalyze(conn: &Connection, id: &str, start: i64, end: i64, rest_hr: f64, now: i64) -> GooseResult<Value> {
+    let mins = load_minutes(conn, start - 15 * 60, end + 15 * 60)?;
+    let found = detect(&mins, rest_hr, &[]).into_iter().filter(|s| s.start < end && s.end > start).max_by_key(|s| s.end.min(end) - s.start.max(start));
+    let summary = match found {
+        Some(s) => s.summary,
+        None => {
+            let inside: Vec<&TempMinute> = mins.iter().filter(|m| m.t >= start && m.t < end).collect();
+            let hr: Vec<f64> = inside.iter().filter_map(|m| m.hr).collect();
+            let mx = |f: &dyn Fn(&TempMinute) -> Option<f64>| inside.iter().filter_map(|m| f(m)).reduce(f64::max).map(|v| round(v, 1));
+            json!({"kind": "sauna", "duration_min": round((end - start) as f64 / 60.0, 1), "hr_mean": mean(&hr).map(|v| round(v, 0)),
+                   "hr_max": mx(&|m| m.hr_max),
+                   "heat": {"skin_max_c": mx(&|m| m.skin), "outer_max_c": mx(&|m| m.aux1), "inner_max_c": mx(&|m| m.aux2),
+                            "skin_above_38_min": inside.iter().filter(|m| m.skin.is_some_and(|v| v >= 38.0)).count(), "hot_minutes": inside.iter().filter(|m| m.hot()).count()},
+                   "profile": {"rest_hr": round(rest_hr, 0)},
+                   "hr_series": inside.iter().filter_map(|m| m.hr.map(|h| json!([m.t, round(h, 0)]))).collect::<Vec<_>>(),
+                   "temp_series": inside.iter().map(|m| json!([m.t, m.skin.map(|v| round(v, 2)), m.aux1.map(|v| round(v, 1))])).collect::<Vec<_>>(),
+                   "method": "labelled sauna, thermometers below the detection thresholds"})
+        }
+    };
+    conn.execute(
+        "UPDATE sport_sessions SET predicted_type = 'sauna', probs_json = ?2, confidence = 0.9, summary_json = ?3, model_version = 'heat-1', engine_version = ?4, analyzed_at = ?5, updated_at = ?5 WHERE id = ?1",
+        params![id, json!({"sauna": 1.0}).to_string(), summary.to_string(), ENGINE_VERSION, now],
+    )?;
+    Ok(json!({"id": id, "predicted": "sauna", "summary": summary}))
+}
+
 /// The last minutes are a hot room (used to keep the sport engine from opening an "effort
 /// soutenu" session on the sauna's heart rate).
 pub fn hot_now(conn: &Connection, now: i64) -> GooseResult<bool> {

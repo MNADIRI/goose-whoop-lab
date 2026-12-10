@@ -1265,6 +1265,12 @@ pub fn analyze_session(conn: &Connection, id: &str, age: Option<f64>) -> GooseRe
     let now = now_s();
     let end = end.unwrap_or(now);
     let p = profile(conn, now, age)?;
+    // a sauna found by the thermometers keeps its heat analysis: the sport classifier reads a hot,
+    // still wrist with a rising heart rate as weight training (10 Dec: the 19:29 sauna, re-analysed
+    // by the post-session pass 9 min after it was found, became "musculation" and lost its heat)
+    if source == heat::SAUNA_SOURCE {
+        return heat::reanalyze(conn, id, start, end, p.rest, now);
+    }
     let imu = load_imu(conn, (start - PRE_BUFFER_S) as f64, (end + POST_BUFFER_S) as f64)?;
     let secs = load_secs(conn, start, end + 1)?;
     let mins = minutes(&secs, &imu_dyn_per_minute(&imu));
@@ -1841,8 +1847,8 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
         // are (the strap sends R-R only when the wrist is still, often a few minutes after a run).
         let last = metrics::RECOVERY_SEARCH_END_S;
         let pending: Vec<(String, i64, i64)> = conn
-            .prepare("SELECT id, end_ts, COALESCE(analyzed_at, 0) FROM sport_sessions WHERE status = 'ended' AND end_ts BETWEEN ?1 AND ?2 AND COALESCE(analyzed_at, 0) < end_ts + ?3")?
-            .query_map(params![now - 6 * 3600, now - POST_BUFFER_S, last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .prepare("SELECT id, end_ts, COALESCE(analyzed_at, 0) FROM sport_sessions WHERE status = 'ended' AND source != ?4 AND end_ts BETWEEN ?1 AND ?2 AND COALESCE(analyzed_at, 0) < end_ts + ?3")?
+            .query_map(params![now - 6 * 3600, now - POST_BUFFER_S, last, heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (id, end, analyzed) in pending {
             let upto = if analyzed < end + POST_BUFFER_S { POST_BUFFER_S } else { last };
@@ -2483,6 +2489,12 @@ pub fn list(args: &ListArgs) -> GooseResult<Value> {
         .prepare("SELECT id FROM sport_sessions WHERE status = 'ended' AND engine_version != ?1 AND source != ?2")?
         .query_map([ENGINE_VERSION, heat::SAUNA_SOURCE], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
+    // saunas the classifier overwrote before 10 Dec get their heat analysis back
+    let broken: Vec<String> = conn
+        .prepare("SELECT id FROM sport_sessions WHERE status = 'ended' AND source = ?1 AND COALESCE(model_version, '') != 'heat-1'")?
+        .query_map([heat::SAUNA_SOURCE], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let stale: Vec<String> = stale.into_iter().chain(broken).collect();
     let reanalyzed = stale.len();
     for id in stale {
         let _ = analyze_session(&conn, &id, None);
@@ -3201,6 +3213,13 @@ mod tests {
         // and nothing else was created inside the workout
         let others: i64 = conn.query_row("SELECT COUNT(*) FROM sport_sessions WHERE id != ?1 AND source != ?2 AND status != 'discarded' AND start_ts < ?3 AND COALESCE(end_ts, start_ts) > ?4", params![id, heat::SAUNA_SOURCE, e, s], |r| r.get(0)).unwrap();
         assert_eq!(others, 0);
+        // the sauna stays a sauna with its heat analysis after the post-session pass and the
+        // replays (10 Dec: re-analysed by the sport classifier, it became weight training)
+        let (ty, model, sm): (String, String, String) = conn
+            .query_row("SELECT predicted_type, model_version, summary_json FROM sport_sessions WHERE source = ?1", [heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("the sauna was found");
+        assert_eq!((ty.as_str(), model.as_str()), ("sauna", "heat-1"));
+        assert!(serde_json::from_str::<Value>(&sm).unwrap()["heat"]["outer_max_c"].as_f64().unwrap() > 40.0, "{sm}");
     }
 
     #[test]
