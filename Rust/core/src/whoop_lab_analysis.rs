@@ -1448,16 +1448,15 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
     let mut run_hrr: std::collections::BTreeMap<String, f64> = Default::default();
     crate::sport::ensure_tables(&conn)?;
     {
-        let mut st = conn.prepare("SELECT start_ts, summary_json FROM sport_sessions WHERE status = 'ended' AND label_status != 'rejected' AND COALESCE(label_type, predicted_type) = 'course'")?;
+        let mut st = conn.prepare("SELECT end_ts, summary_json FROM sport_sessions WHERE end_ts IS NOT NULL AND status = 'ended' AND label_status != 'rejected' AND COALESCE(label_type, predicted_type) = 'course' ORDER BY end_ts, id")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
-        for (start, summary) in rows.flatten() {
+        for (finish, summary) in rows.flatten() {
             let Some(v) = summary.and_then(|x| serde_json::from_str::<Value>(&x).ok()) else { continue };
             let p = &v["metrics"]["physio"];
             if let (Some(h), Some(end)) = (p["hrr60"].as_f64(), p["hr_end"].as_f64()) {
                 if end >= 130.0 {
-                    let k = crate::training_plan::key_of((start + off).div_euclid(86_400));
-                    let e = run_hrr.entry(k).or_insert(h);
-                    *e = e.max(h);
+                    let k = crate::training_plan::key_of((finish + 65 + off).div_euclid(86_400));
+                    run_hrr.insert(k, h);
                 }
             }
         }
@@ -1473,6 +1472,8 @@ pub fn analyze(options: &AnalyzeOptions) -> GooseResult<Value> {
         hi::DaySeries {
             ln_rmssd: n["hrv_night"]["ln_rmssd"].as_f64(), rhr: n["resting_hr_bpm"].as_f64(), resp: n["respiration"]["rpm"].as_f64(),
             skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: if n["sleep_duration_status"] == "INCOMPLETE_LOWER_BOUND" { None } else { n["asleep_min"].as_f64() },
+            load_missing: d["day"]["coverage_h"].as_f64().is_none_or(|h| h < crate::weekly::MIN_COVERAGE_H)
+                || d["day"]["edwards_trimp"].as_f64().is_none(),
             need_min: 480.0, trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: hrr,
             morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
             // quality without duration (continuity, regularity, architecture): duration is its own component
