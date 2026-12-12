@@ -4,11 +4,11 @@ Rust: `Rust/core/src/health_indices.rs` (`recovery_v3`), `Rust/core/src/training
 `training.checkin`; the plan is part of `whoop_lab.analyze` → `training`) · Swift: `GooseSwift/FormeTrainingView.swift`
 (Plan tab), Today → "Ta journée", widget card "Journée" (`daily_context.rs` metric `workout`).
 
+Current policy, rationale, test cases and next experiments are documented in [the plan-7 review](review/PLAN_7.md). Older numbered sections record the evolution of the engine.
+
 ## 1. Recovery v3 (`indices.recovery`; v2 kept as `indices.recovery_v2`)
 
-Every signal is a z-score against the person's own history (previous ≤ 30 nights), never a population norm. From 7
-nights of history the z is robust (median and 1.4826 × MAD, analysis v20): one aberrant night no longer shifts the
-reference.
+Night physiology uses the previous ≤ 30 nights. From seven values the reference uses the median and 1.4826 × MAD. Sleep duration, debt, load and subjective ratings have separate scales. These weights are engineering priors.
 
 | Signal | Weight | Direction | Literature |
 |---|---|---|---|
@@ -25,13 +25,11 @@ reference.
 | Morning check-in: energy + legs (1–5) | 0.15 | ((e−3)+(l−3))/2 × 1.2 | Saw 2016, Hooper & Mackinnon 1995 |
 | Vascular: night diastolic delay adjusted on HR, respiration and HRV (`blood_pressure.rs`) | 0 (shadow) → 0.04 | longer = better | Vlachopoulos 2005 |
 
-**Validation on the person (`recovery_validation`, analysis v20).** The criterion is the morning check-in (energy +
-legs), the one signal the strap does not measure (Saw 2016). For each component: Pearson r between its z and the
-check-in over the days that have both, the components of each day being computed with the history up to that day only.
-From 30 paired days the weight is multiplied by 1 + 2 r n / (n + 60), bounded 0.5–1.5 (the day's own weights use only
-the days before it). The vascular component stays in shadow (weight 0, shown) until its partial r with the check-in,
-night HRV held constant, reaches 0.30 over ≥ 30 days; it then counts 0.04. The full report is `recovery_validation`
-at the top of the analysis. 8 check-ins on 8 Dec: nothing moves yet.
+**Personalisation** (`recovery_validation`). Fit each eligible component on at least 30 paired mornings before the last 10.
+Retain the bounded multipliers only if the positive correlation of the objective composite with reported energy/legs
+improves by ≥0.02 on the reserved mornings. Pulse shape additionally requires partial r ≥0.30 in training and incremental
+benefit on all ten paired mornings. Neither predictor includes the subjective component. This is model selection.
+The check-in still counts in the displayed score. HRR and load are taken from prior days only.
 
 Weighted mean of the available z (clamped ±3, weights renormalised), score = 100 / (1 + e^(−1.6 (z + 0.3))) so z = 0 → 62.
 Caps: early-warning "alert" → 33, "watch" → 60, < 5 h of sleep → 50, HRV ≤ −2 SD with resting HR ≥ +1 SD → 40. No score
@@ -93,7 +91,7 @@ Rules by session type (each change is written out with its cause):
 - **Long run**: red nervous system or muscles −40 %; amber −15 % / −10 %; red sleep or load −25 %; easy pace only.
 - **Easy run**: red nervous system or sleep, or amber health → recovery run (70 %).
 - **Strength**: red muscles / nervous system or amber health → upper body + core only.
-- All green with a rising 7-night HRV and a non-negative balance → "one more repetition possible".
+- Optional increases require the joint evidence and dose checks in section 8.
 - A key session missed earlier in the week is caught up on an easy day when everything is green, yesterday was not hard
   and tomorrow is not key. Levels: go (all green) / kept (unchanged, something to watch) / modulated / easy / rest.
 
@@ -213,10 +211,10 @@ the same sessions feed all three), 2 = morning energy. Within a group the strong
 an intensity notch covers its whole group; < 60 % left → endurance and the key session moves. In a recovery week the
 amber cuts count half (the volume is already −30 %).
 
-**Upside.** Every dimension observed and green, at least one physiological positive (7-night HRV ≥ +0.5 SD, yesterday
-≥ 3 bpm below the usual heart rate at the same speed, Banister balance ≥ +0.1), ACWR ≤ 1.3, not a recovery or taper
-week → the key session gets one more repetition (or +10 % on a continuous block), level `boosted`. A key session
-held yesterday is mentioned but never enough alone.
+**Upside (plan-7).** Require all dimensions green and observed, good night RR quality, five HRV nights,
+7-night HRV ≥ +0.5 SD, supportive load balance or exercise response and both reports ≥4/5.
+Respect existing shift, ACWR, deload and taper exclusions. Simulate the resulting week, check single-run exposure
+and prevent a second increase in accelerated weeks. The same optional limits guard new catch-ups.
 
 **Goal vs state.** The goal acts on the paces (at most +2 VDOT above the measured level, toward the trajectory), the
 volume curve, the number of runs and the goal-pace sessions; the state only acts on the day (and on the week through
@@ -273,8 +271,8 @@ such, or with a GPS track at running pace, update the level.
   opener the day before, recovery after the race. **Taper** = 40–60 % less than the volume really run over the
   three previous weeks (Wang 2023), intensity kept.
 - **Intensity envelope**: prescribed hard minutes (efforts of repeated blocks, continuous blocks faster than easy,
-  a long run's fast finish) ≤ 25 % of the week's running time outside taper and race weeks; above it the key
-  sessions other than the long run are trimmed in proportion (at most by half). `week.dose` reports run_min,
+  a long run's fast finish) target ≤ 25 % of the week's running time outside taper and race weeks; above it the key
+  sessions other than the long run are re-evaluated at 1% intervals down to half dose. Tests and races are fixed. Infeasibility is explicit. `week.dose` reports run_min,
   hard_min, hard_pct, hard days and whether it trimmed.
 - **A race of the last 4 weeks sets the level at once** (the model's 70 % step is skipped upward).
 - Estimated distance counts recoveries at a trot (35 % slower than the effort).
@@ -295,10 +293,10 @@ contacts).
   or 10 % longer efforts on a fully green morning); a key session harder than expected for the heart is the cardiac
   channel of the « Dernière séance » dimension (counted once with the heart rate at equal speed).
 - **Week to week**: the loading volume grows from last week's (`load_target`): +15 % when last week was absorbed —
-  done ≥ 95 %, ≥ 1 key session easy for the heart, long run without cardiac drift (decoupling ≤ 5 %), mean recovery
-  ≥ 60, Banister balance ≥ −0.1 — otherwise +10 % (+7 % standard); a recovery week keeps it for the week after.
-- **Heart-rate recovery** in the recovery score: only after recorded runs ending above 130 bpm (comparable from one
-  run to the next), no longer the largest drop after the day's walks.
+  done ≥ 95 %, ≥ 1 key session easy for the heart, measured long-run absolute decoupling ≤ 5 %, mean recovery
+  ≥ 60, calibrated Banister balance ≥ −0.1 with all conditions observed — otherwise +10 % (+7 % standard); a recovery week keeps it for the week after.
+- **Heart-rate recovery** in the recovery score: latest eligible run in the preceding seven days ending at ≥130 bpm.
+  Each new HRR window requires ≥8 of 11 seconds. Recovery conditions can still differ.
 
 Measured but not available during runs on this strap: R-R intervals (none sent in motion, so no recovery HRV and no
 respiration while running). Wrist cadence is recorded (≈ 146 steps/min at 4'49"/km on 1 Dec, consistent with the step

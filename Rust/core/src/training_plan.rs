@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::dsp::{mean, median, round};
 use crate::GooseResult;
 
-pub const PLAN_VERSION: &str = "plan-6";
+pub const PLAN_VERSION: &str = "plan-7";
 const DAY: i64 = 86_400;
 
 // ------------------------------------------------------------------ settings
@@ -617,7 +617,11 @@ fn hard_minutes(x: &Value, easy: &Band) -> f64 {
         let reps = st["reps"].as_f64().unwrap_or(1.0).max(1.0);
         let m = st["minutes"].as_f64().unwrap_or(0.0);
         if let Some(w) = st["work_min"].as_f64() { return reps * w.min(m) }
-        let faster = match (st["pace_hi"].as_f64(), easy.pace) {
+        let label = st["label"].as_str().unwrap_or("");
+        let faster = (x["kind"] == "test" && label.starts_with("30 min"))
+            || (x["kind"] == "race" && label.ends_with(" km"))
+            || (x["kind"] == "long" && label.starts_with("Fin à"));
+        let faster = faster || match (st["pace_hi"].as_f64(), easy.pace) {
             (Some(hi), Some((fast, _))) => hi < fast - 10.0,
             _ => st["hr_lo"].as_f64().is_some_and(|lo| easy.hr.1 > 0.0 && lo > easy.hr.1),
         };
@@ -625,40 +629,8 @@ fn hard_minutes(x: &Value, easy: &Band) -> f64 {
     }).sum()).unwrap_or(0.0)
 }
 
-/// Keeps the week's prescribed hard time within 25 % of its running time (most of an endurance
-/// runner's training is easy: Seiler 2010, Haugen 2022 — an envelope, not a rule of 80/20 per week):
-/// above it, the key sessions other than the long run are trimmed in proportion (at most by half).
-/// Returns the dose summary.
-fn intensity_envelope(days: &mut [Value], easy: &Band, applies: bool) -> Value {
-    let runs = |days: &[Value]| -> Vec<(usize, usize)> {
-        days.iter().enumerate().flat_map(|(d, day)| day["sessions"].as_array().map(|a| a.iter().enumerate().filter(|(_, x)| x["run"] == true).map(|(k, _)| (d, k)).collect::<Vec<_>>()).unwrap_or_default()).collect()
-    };
-    let measure = |days: &[Value]| -> (f64, f64, usize) {
-        let idx = runs(days);
-        let total: f64 = idx.iter().map(|(d, k)| days[*d]["sessions"][*k]["minutes"].as_f64().unwrap_or(0.0)).sum();
-        let hard: f64 = idx.iter().map(|(d, k)| hard_minutes(&days[*d]["sessions"][*k], easy)).sum();
-        let hard_days = days.iter().filter(|day| day["sessions"].as_array().is_some_and(|a| a.iter().any(|x| hard_minutes(x, easy) >= 5.0))).count();
-        (total, hard, hard_days)
-    };
-    let (total, hard, _) = measure(days);
-    let mut trimmed = false;
-    if applies && total > 0.0 && hard > 0.25 * total {
-        let excess = hard - 0.25 * total;
-        let keys: Vec<(usize, usize, f64)> = runs(days).into_iter()
-            .filter(|(d, k)| days[*d]["sessions"][*k]["key"] == true && days[*d]["sessions"][*k]["kind"] != "long" && days[*d]["sessions"][*k]["kind"] != "race")
-            .map(|(d, k)| (d, k, hard_minutes(&days[d]["sessions"][k], easy))).filter(|x| x.2 > 0.0).collect();
-        let pool: f64 = keys.iter().map(|x| x.2).sum();
-        for (d, k, h) in keys {
-            let f = (1.0 - excess * (h / pool) / h).max(0.5);
-            let x = scale(&days[d]["sessions"][k], f);
-            days[d]["sessions"][k] = x;
-            trimmed = true;
-        }
-    }
-    let (total, hard, hard_days) = measure(days);
-    json!({"run_min": total.round(), "hard_min": hard.round(), "hard_pct": (total > 0.0).then(|| (100.0 * hard / total).round()),
-           "hard_days": hard_days, "envelope_pct": 25, "trimmed": trimmed})
-}
+mod dose;
+use dose::{intensity_envelope, refresh_dose, within_budget};
 
 // ------------------------------------------------------------------ on-call duties
 
@@ -901,7 +873,7 @@ fn build_week(s: &PlanSettings, c: &WeekCtx, p: &Paces) -> Vec<Vec<Session>> {
             days[i].push(match race_wd - d as i64 {
                 0 => race_day(s, p),
                 1 => run_session("easy", "Déblocage", "Activer sans fatiguer, la veille de la course.", "facile", false,
-                    vec![step("Footing", 15.0, 1, Some(p.easy)), step("Accélération 20 s", 1.0, 3, Some(p.rep))], "15 min + 3 accélérations".into()),
+                    vec![step("Footing", 15.0, 1, Some(p.easy)), named(work_step("Accélération 20 s", 1.0 / 3.0, 1.0, 3, Some(p.rep)), "Accélération", "Trot")], "15 min + 3 accélérations".into()),
                 2 => rest("Repos complet avant la course"),
                 3 => strides(p, 25.0, 4),
                 5 => race_pace(p, 3, 5.0),
@@ -1196,7 +1168,7 @@ fn execution(run: &Value, planned: &Value) -> Option<Value> {
         (elapsed >= 0.0 && elapsed < cycle * reps && phase >= hr_lead && phase + 0.25 <= work_minutes).then(|| v.as_f64()).flatten()
     }).collect()).unwrap_or_default();
     let work_pace = if by_pace { median(&work) } else { None };
-    let work_hr = (hr_work.len() >= 4).then(|| median(&hr_work)).flatten();
+    let work_hr = (work_minutes >= 3.0 && hr_work.len() >= 4 && hr_work.len() as f64 * 0.25 >= 0.7 * (work_minutes - hr_lead) * reps).then(|| median(&hr_work)).flatten();
     let cardio = match (by_pace, work_hr, main["hr_lo"].as_f64(), main["hr_hi"].as_f64()) {
         (true, Some(h), Some(a), Some(b)) if verdict == "held" || verdict == "too_fast" =>
             Some(if h < a - 2.0 { "easy" } else if h > b + 2.0 { "hard" } else { "expected" }),
@@ -1320,17 +1292,12 @@ pub fn hr_speed_level(runs: &[&Value], lthr: f64, rest: f64) -> Option<(f64, f64
     let mut bins: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
     let mut used = 0;
     for r in runs {
-        let (t, p, h) = (r["series"]["t"].as_array(), r["series"]["pace"].as_array(), r["series"]["hr"].as_array());
-        let (Some(t), Some(p), Some(h)) = (t, p, h) else { continue };
-        let t0 = t.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let mut n = 0;
-        for i in 0..t.len().min(p.len()).min(h.len()) {
-            let (Some(tt), Some(pp), Some(hh)) = (t[i].as_f64(), p[i].as_f64(), h[i].as_f64()) else { continue };
-            if tt - t0 < 300.0 || !(150.0..600.0).contains(&pp) || hh < rest + 20.0 { continue }
-            bins.entry((hh / 4.0).floor() as i64).or_default().push(60_000.0 / pp);
-            n += 1;
+        let samples = hr_speed_samples(r, rest);
+        if samples.len() < 20 { continue }
+        for (v, h) in samples {
+            bins.entry((h / 4.0).floor() as i64).or_default().push(v);
         }
-        if n > 0 { used += 1 }
+        used += 1;
     }
     let pts: Vec<(f64, f64, f64)> = bins.iter().filter(|(_, v)| v.len() >= 6).map(|(k, v)| (*k as f64 * 4.0 + 2.0, median(v).unwrap_or(0.0), v.len() as f64)).collect();
     if pts.len() < 3 || pts.last()?.0 - pts[0].0 < 12.0 { return None }
@@ -1344,6 +1311,7 @@ pub fn hr_speed_level(runs: &[&Value], lthr: f64, rest: f64) -> Option<(f64, f64
     let v_t = my + b * (lthr - mx);
     // extrapolating far above the observed heart rates is less certain
     let reach = (lthr - pts.last()?.0).max(0.0);
+    if reach > 25.0 { return None }
     let confidence = if reach > 15.0 { 0.5 } else { 1.0 };
     (v_t > 100.0).then(|| (vo2_of_speed(v_t) / 0.88, confidence, used))
 }
@@ -1353,12 +1321,19 @@ pub fn hr_speed_level(runs: &[&Value], lthr: f64, rest: f64) -> Option<(f64, f64
 /// (|grade| <= 3 % between the neighbouring bins when the altitude is known). (speed m/min, bpm)
 fn hr_speed_samples(r: &Value, rest: f64) -> Vec<(f64, f64)> {
     let (Some(t), Some(p), Some(h)) = (r["series"]["t"].as_array(), r["series"]["pace"].as_array(), r["series"]["hr"].as_array()) else { return vec![] };
+    if r["level_ok"] == false || r["gps_coverage_pct"].as_f64().is_some_and(|pct| pct < 90.0) { return vec![] }
     let alt = r["series"]["alt"].as_array();
     let t0 = t.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
     let n = t.len().min(p.len()).min(h.len());
     (0..n).filter_map(|i| {
         let (tt, pp, hh) = (t[i].as_f64()?, p[i].as_f64()?, h[i].as_f64()?);
         if !(300.0..2700.0).contains(&(tt - t0)) || !(150.0..600.0).contains(&pp) || hh < rest + 20.0 { return None }
+        // Reject abrupt transitions, missing time bins and the first minute after a change
+        // in pace. Heart rate lags external work, especially in short repetitions.
+        for j in i.checked_sub(4)?..i {
+            if (t[j].as_f64()? - tt + 15.0 * (i - j) as f64).abs() > 1.0
+                || (p[j].as_f64()? / pp - 1.0).abs() > 0.06 { return None }
+        }
         let v = 60_000.0 / pp;
         if let Some(a) = alt {
             if let (Some(a0), Some(a1)) = (i.checked_sub(1).and_then(|k| a.get(k)).and_then(|x| x.as_f64()), a.get(i + 1).and_then(|x| x.as_f64())) {
@@ -1375,19 +1350,29 @@ fn hr_speed_samples(r: &Value, rest: f64) -> Vec<(f64, f64)> {
 /// result is the median difference over >= 5 matched minutes. Positive = heart higher than usual:
 /// fatigue, heat, dehydration or illness; negative = more economical (fitness, or freshness).
 fn hr_response(run: &Value, reference: &[&Value], rest: f64) -> Option<Value> {
-    let mut bins: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
-    let mut ref_runs = 0;
-    for r in reference {
+    // Each run contributes one median per speed bin. A second run at an unrelated
+    // speed cannot turn a single reference into a supported comparison.
+    let mut bins: std::collections::BTreeMap<i64, Vec<(usize, f64)>> = Default::default();
+    for (id, r) in reference.iter().enumerate() {
         let smp = hr_speed_samples(r, rest);
-        if smp.len() >= 20 { ref_runs += 1 }
-        for (v, h) in smp { bins.entry((v / 5.0).floor() as i64).or_default().push(h) }
+        if smp.len() < 20 { continue }
+        let mut per_run: std::collections::BTreeMap<i64, Vec<f64>> = Default::default();
+        for (v, h) in smp { per_run.entry((v / 5.0).floor() as i64).or_default().push(h) }
+        for (k, values) in per_run {
+            if values.len() >= 4 { bins.entry(k).or_default().push((id, median(&values)?)); }
+        }
     }
-    if ref_runs < 2 { return None }
-    let expected: std::collections::BTreeMap<i64, f64> = bins.iter().filter(|(_, v)| v.len() >= 8).filter_map(|(k, v)| Some((*k, median(v)?))).collect();
-    let deltas: Vec<f64> = hr_speed_samples(run, rest).iter()
-        .filter_map(|(v, h)| expected.get(&((v / 5.0).floor() as i64)).map(|e| h - e)).collect();
+    let expected: std::collections::BTreeMap<i64, f64> = bins.iter().filter(|(_, v)| v.len() >= 2)
+        .filter_map(|(k, v)| Some((*k, median(&v.iter().map(|x| x.1).collect::<Vec<_>>())?))).collect();
+    let mut matched = std::collections::BTreeSet::new();
+    let deltas: Vec<f64> = hr_speed_samples(run, rest).iter().filter_map(|(v, h)| {
+        let k = (v / 5.0).floor() as i64;
+        let e = expected.get(&k)?;
+        matched.extend(bins.get(&k)?.iter().map(|x| x.0));
+        Some(h - e)
+    }).collect();
     if deltas.len() < 20 { return None }
-    Some(json!({"delta_bpm": round(median(&deltas)?, 1), "matched_min": round(deltas.len() as f64 * 0.25, 1), "ref_runs": ref_runs}))
+    Some(json!({"delta_bpm": round(median(&deltas)?, 1), "matched_min": round(deltas.len() as f64 * 0.25, 1), "ref_runs": matched.len()}))
 }
 
 /// Critical speed and D' (Jones & Vanhatalo 2017; distance = CS x time + D') from the best efforts
@@ -1419,7 +1404,7 @@ fn critical_speed(efforts: &[(&str, f64, f64, i64)], threshold_speed: Option<f64
 
 /// Highest mean heart rate over 20 continuous minutes in the recent runs (15 s samples).
 fn best_20min_hr(runs: &[&Value]) -> Option<f64> {
-    runs.iter().filter_map(|r| {
+    runs.iter().filter(|r| r["level_ok"] != false).filter_map(|r| {
         let h: Vec<f64> = r["series"]["hr"].as_array()?.iter().map(|v| v.as_f64().unwrap_or(f64::NAN)).collect();
         if h.len() < 80 { return None }
         (0..=h.len() - 80).filter_map(|i| {
@@ -1623,56 +1608,68 @@ fn intensity_class(kind: &str) -> &'static str {
     }
 }
 
-/// Scales the repeated blocks of a session (never below 2 repetitions) or its main block.
+/// Retain whole repetitions when possible. A small reduction on 2 × 25 min
+/// otherwise rounds back to the original dose, so shorten work only, preserving rests.
 fn scale(sess: &Value, f: f64) -> Value {
     let mut x = sess.clone();
-    let before = sess["minutes"].as_f64().unwrap_or(0.0);
-    let mut summary = sess["summary"].as_str().unwrap_or("").to_string();
     if let Some(steps) = x["steps"].as_array_mut() {
-        for st in steps.iter_mut() {
-            let label = st["label"].as_str().unwrap_or("").to_string();
+        for st in steps {
+            if st["work_min"].as_f64().is_none() { continue }
             let reps = st["reps"].as_u64().unwrap_or(1);
-            if reps >= 2 {
-                let new = ((reps as f64 * f).round() as u64).max(2);
+            let new = ((reps as f64 * f).round() as u64).max(2);
+            if reps >= 2 && new != reps {
                 st["reps"] = json!(new);
-                summary = summary.replacen(&format!("{reps} ×"), &format!("{new} ×"), 1);
-            } else if !label.starts_with("Échauffement") && !label.starts_with("Retour") {
-                let old = st["minutes"].as_f64().unwrap_or(0.0);
-                let new = (old * f).round().max(10.0);
-                st["minutes"] = json!(new);
-                // a single block of work (continuous threshold): its work time follows
-                if let Some(w) = st["work_min"].as_f64() { st["work_min"] = json!((w * new / old.max(1e-9)).min(new)) }
-                summary = summary.replacen(&format!("{old} min"), &format!("{new} min"), 1);
+            } else {
+                resize_work(st, f);
             }
         }
     }
-    let total: f64 = x["steps"].as_array().map(|a| a.iter().map(|s| s["minutes"].as_f64().unwrap_or(0.0) * s["reps"].as_f64().unwrap_or(1.0).max(1.0)).sum()).unwrap_or(0.0);
-    x["minutes"] = json!(total.round());
-    x["summary"] = json!(summary);
-    if let Some(km) = sess["km_est"].as_f64().filter(|_| before > 0.0) { x["km_est"] = json!(round(km * total / before, 1)) }
+    finish_resize(x)
+}
+
+fn resize_work(st: &mut Value, f: f64) {
+    if let (Some(w), Some(m)) = (st["work_min"].as_f64(), st["minutes"].as_f64()) {
+        let new = (w * f * 60.0).round().max(1.0) / 60.0;
+        st["work_min"] = json!(new);
+        st["minutes"] = json!(new + (m - w).max(0.0));
+    }
+}
+
+fn finish_resize(mut x: Value) -> Value {
+    let mut total = 0.0;
+    let mut km = 0.0;
+    let mut summary = None;
+    for st in x["steps"].as_array_mut().into_iter().flatten() {
+        let m = st["minutes"].as_f64().unwrap_or(0.0);
+        let reps = st["reps"].as_u64().unwrap_or(1);
+        total += m * reps as f64;
+        let work = st["work_min"].as_f64();
+        if let (Some(a), Some(b)) = (st["pace_lo"].as_f64(), st["pace_hi"].as_f64()) {
+            let w = work.unwrap_or(m);
+            km += (w + (m - w) / 1.35) * reps as f64 * 120.0 / (a + b);
+        }
+        if let Some(w) = work {
+            let duration = if w.fract() == 0.0 { format!("{w} min") } else { say_duration(60.0 * w) };
+            let rest = if m - w > 0.01 { format!(" · {} {}", st["rest_label"].as_str().unwrap_or("Repos"), say_duration((m - w) * 60.0)) } else { String::new() };
+            let name = st["work_label"].as_str().unwrap_or("Effort");
+            let target = cue_target(st).map(|v| format!(" · {v}")).unwrap_or_default();
+            let count = if reps > 1 { format!("{reps} × ") } else { String::new() };
+            summary = Some(format!("{count}{duration} {name}{target}{rest}"));
+            st["label"] = json!(format!("{duration} {name}{rest}"));
+        }
+    }
+    if let Some(summary) = summary {
+        x["minutes"] = json!(total.round());
+        x["km_est"] = json!((km > 0.0).then(|| round(km, 1)));
+        x["summary"] = json!(summary);
+    }
     x
 }
 
-/// Each effort of the main block longer by `f`, recoveries unchanged (a continuous block: longer).
 fn lengthen(sess: &Value, f: f64) -> Value {
     let mut x = sess.clone();
-    let before = sess["minutes"].as_f64().unwrap_or(0.0);
-    if let Some(steps) = x["steps"].as_array_mut() {
-        for st in steps.iter_mut() {
-            let label = st["label"].as_str().unwrap_or("").to_string();
-            if label.starts_with("Échauffement") || label.starts_with("Retour") || label.starts_with("Footing") { continue }
-            let m = st["minutes"].as_f64().unwrap_or(0.0);
-            match st["work_min"].as_f64() {
-                Some(w) => { st["work_min"] = json!(round(w * f, 2)); st["minutes"] = json!(round(m + w * (f - 1.0), 2)) }
-                None => st["minutes"] = json!((m * f).round()),
-            }
-        }
-    }
-    let total: f64 = x["steps"].as_array().map(|a| a.iter().map(|s| s["minutes"].as_f64().unwrap_or(0.0) * s["reps"].as_f64().unwrap_or(1.0).max(1.0)).sum()).unwrap_or(0.0);
-    x["minutes"] = json!(total.round());
-    if let Some(km) = sess["km_est"].as_f64().filter(|_| before > 0.0) { x["km_est"] = json!(round(km * total / before, 1)) }
-    x["summary"] = json!(format!("{} · efforts allongés de {:.0} %", sess["summary"].as_str().unwrap_or(""), (f - 1.0) * 100.0));
-    x
+    for st in x["steps"].as_array_mut().into_iter().flatten() { resize_work(st, f); }
+    finish_resize(x)
 }
 
 /// What happens to each planned session today, with the reason for every change.
@@ -1738,7 +1735,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
     // sleep loss lowers endurance performance; shift workers recover over 24-48 h)
     // health first: an illness alert outranks every other rule, the post-shift one included
     if health == 2 {
-        let moved = planned.iter().find(|x| x["key"] == true).cloned();
+        let moved = planned.iter().find(|x| x["key"] == true && x["kind"] != "race").cloned();
         return Adapted {
             sessions: vec![as_value(rest("Repos complet : pas d'effort tant que les signaux de maladie persistent. Hydrate-toi, dors."))],
             level: "rest", changes: vec![format!("Santé : {}. S'entraîner malade prolonge la maladie et expose à des complications.", why("health"))],
@@ -1809,7 +1806,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                         // HRV below its band: lower the intensity one notch rather than only the volume
                         if kind == "intervals" {
                             let reps = sess["steps"][1]["reps"].as_u64().unwrap_or(5) as u32;
-                            let len = sess["steps"][1]["label"].as_str().and_then(|l| l.split(' ').next()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
+                            let len = sess["steps"][1]["work_min"].as_f64().unwrap_or(3.0);
                             // same work time at a lower intensity: a real reduction (5 x 3 min VO2max
                             // used to become 5 x 5 min at threshold, 25 min of work instead of 15)
                             x = as_value(threshold(p, reps.max(2), len));
@@ -1822,7 +1819,7 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                     }
                     if sleep == 1 {
                         if notch { changes.push(format!("Sommeil : {} → déjà couvert par la baisse d'intensité (même cause).", why("sleep"))) }
-                        else { cuts.push(Cut::new(0, 0.85, "Sommeil", why("sleep"), "15 % de volume en moins, échauffement allongé")) }
+                        else { cuts.push(Cut::new(0, 0.85, "Sommeil", why("sleep"), "objectif de réduction de 15 % du travail intense")) }
                     }
                     if muscle == 1 {
                         if kind == "hills" {
@@ -1842,11 +1839,11 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                     cuts.extend(duty_cut());
                     let (f, notes) = combine_cuts(&cuts, r.recovery_week);
                     changes.extend(notes);
-                    if f < 0.6 {
+                    if f < 0.6 || (f < 1.0 && matches!(kind, "test" | "race")) {
                         // too many cuts: a diluted key session brings little; endurance today, the key
                         // session moves to a fresher day
                         out.push(as_value(easy(p, (mins * 0.7).clamp(25.0, 45.0), "Footing facile")));
-                        changes.push("Trop de signaux de fatigue en même temps : endurance aujourd'hui, la séance clé est reportée.".into());
+                        changes.push("Séance maintenue en endurance car le format intense ne peut pas être réduit suffisamment.".into());
                         reschedule = Some(sess.clone());
                         level = "easy";
                     } else {
@@ -1860,9 +1857,13 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
                     }
                 }
             }
+            "long" | "easy" if health == 1 => {
+                out.push(as_value(recovery_run(p, 20.0)));
+                changes.push(format!("Santé : {} → 20 min très faciles au plus, seulement sans fièvre, courbatures ni gêne respiratoire. Sinon repos.", why("health")));
+                level = "easy";
+            }
             "long" => {
                 let mut cuts: Vec<Cut> = Vec::new();
-                if health == 1 { cuts.push(Cut::new(0, 0.5, "Santé", why("health"), "sortie courte et très lente, seulement sans fièvre, courbatures ni gêne respiratoire")) }
                 match auto { 2 => cuts.push(Cut::new(0, 0.6, "Système nerveux", why("autonomic"), "40 % plus courte")),
                              1 => cuts.push(Cut::new(0, 0.85, "Système nerveux", why("autonomic"), "15 % plus courte, allure facile stricte")), _ => {} }
                 if sleep == 2 { cuts.push(Cut::new(0, 0.75, "Sommeil", why("sleep"), "25 % plus courte")) }
@@ -1906,12 +1907,17 @@ fn adapt_day(planned: &[Value], dims: &[Dimension], p: &Paces, r: &ReadinessInpu
     if r.tsb_ratio.is_some_and(|t| t >= 0.1) { positives.push("fraîcheur (forme de Banister positive)".into()) }
     if r.key_cardio_easy { positives.push("dernière séance clé facile pour le cœur (pouls sous sa cible à l'allure prévue)".into()) }
     if r.hrr_z_yesterday.is_some_and(|z| z >= 1.0) { positives.push("pouls redescendu plus vite que d'habitude après la course d'hier".into()) }
-    let physiological = !positives.is_empty();
+    // Do not treat several measurements of the same run as independent votes.
+    let response_positive = r.key_cardio_easy || r.hr_response_yesterday.is_some_and(|v| v <= -3.0)
+        || r.hrr_z_yesterday.is_some_and(|v| v >= 1.0);
+    let physiological = r.hrv7_z.is_some_and(|v| v >= 0.5)
+        && (response_positive || r.tsb_ratio.is_some_and(|v| v >= 0.1))
+        && r.energy.is_some_and(|v| v >= 4.0) && r.legs.is_some_and(|v| v >= 4.0);
     if matches!(r.yesterday_key_verdict.as_deref(), Some("held") | Some("too_fast")) { positives.push("séance clé d'hier tenue".into()) }
     let mut boost = None;
     let green = dims.iter().all(|d| d.observed && d.status == 0);
     if level == "go" && green && physiological && duty_cut().is_none() && !r.recovery_week && !r.taper && r.acwr.is_none_or(|a| a <= 1.3) {
-        if let Some(i) = out.iter().position(|x| intensity_class(x["kind"].as_str().unwrap_or("")) == "high") {
+        if let Some(i) = out.iter().position(|x| matches!(x["kind"].as_str(), Some("threshold" | "intervals" | "race_pace" | "goal_pace" | "fartlek"))) {
             let x = &out[i];
             let reps = x["steps"].as_array().and_then(|a| a.iter().filter_map(|s| s["reps"].as_u64()).max()).unwrap_or(1);
             // at most +20 % of work: a whole repetition only when there are 5 or more (2 x 25 min
@@ -2363,8 +2369,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         let pw = paces_for(w_idx as f64);
         let days = build_week(&sw, &ctx, &pw);
         let mut days_json: Vec<Value> = days.iter().enumerate().map(|(d, list)| json!({"date": key_of(mon + d as i64), "weekday": d + 1, "label": WD[d], "sessions": list})).collect();
-        let dose = intensity_envelope(&mut days_json, &pw.easy, !matches!(ph_, "taper" | "race"));
         let duty_notes = place_around_duties(&mut days_json, mon, &duties, ff, &pw);
+        let dose = intensity_envelope(&mut days_json, &pw.easy, !matches!(ph_, "taper" | "race"));
         json!({
             "start": key_of(mon), "phase": ctx.phase, "phase_name": phase_name(ctx.phase), "weeks_out": ctx.weeks_out, "index": w_idx,
             "recovery_week": recovery, "target_min": target, "rev": s.rev, "version": PLAN_VERSION, "vdot": train_vdot(w_idx as f64).map(|v| round(v, 1)),
@@ -2396,7 +2402,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             && w["basis_band"].as_str().is_none_or(|b| b == band) => w,
         // the level moved during the week (new paces) or last week's total changed band after a late
         // sync (new volume); the kind of week stays as decided on its first day, so it does not flip-flop
-        Some(w) if w["rev"].as_u64() == Some(s.rev as u64) && w["version"] == PLAN_VERSION => {
+        Some(w) if w["rev"].as_u64() == Some(s.rev as u64) && matches!(w["version"].as_str(), Some(PLAN_VERSION | "plan-6")) => {
             let band_changed = w["basis_band"].as_str().is_some_and(|b| b != band);
             let recovery = w["recovery_week"].as_bool();
             let (target, note) = if band_changed {
@@ -2431,11 +2437,12 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             let last_runs: Vec<&Value> = actuals.range(week0 - 7..week0).flat_map(|(_, a)| a.runs.iter()).collect();
             let easy_keys = last_runs.iter().filter(|r| r["prescription"].is_object())
                 .filter_map(|r| execution(r, &r["prescription"])).filter(|e| e["key"] == true && e["cardio"] == "easy").count();
-            let long_drift = last_runs.iter().filter(|r| r["moving_min"].as_f64().unwrap_or(0.0) >= 60.0).filter_map(|r| r["decoupling_pct"].as_f64()).last();
+            let long_drift = last_runs.iter().filter(|r| r["level_ok"] != false && r["moving_min"].as_f64().unwrap_or(0.0) >= 60.0).filter_map(|r| r["decoupling_pct"].as_f64().map(f64::abs)).reduce(f64::max);
             let rec7: Vec<f64> = (1..=7).filter_map(|k| by_key(&key_of(today - k)).and_then(|d| d["indices"]["recovery"]["score"].as_f64())).collect();
             let rec7_mean = (rec7.len() >= 4).then(|| mean(&rec7)).flatten();
-            let absorbed = compliance.is_some_and(|c| c >= 0.95) && easy_keys >= 1 && long_drift.is_none_or(|d| d <= 5.0)
-                && rec7_mean.is_none_or(|m| m >= 60.0) && tsb_ratio.is_none_or(|t| t >= -0.1);
+            let absorbed = s.ambitious && compliance.is_some_and(|c| c >= 0.95) && easy_keys >= 1
+                && long_drift.is_some_and(|d| d <= 5.0) && rec7_mean.is_some_and(|m| m >= 60.0)
+                && tsb_ratio.is_some_and(|t| t >= -0.1);
             let growth = if !s.ambitious { 1.07 } else if absorbed { 1.15 } else { 1.10 };
             let load = match prev_load {
                 Some(l) if prev_recovery => l,
@@ -2552,7 +2559,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             // only runs ending at a real effort (>= 130 bpm) compare
             let hrr = |r: &Value| r["hrr60"].as_f64().filter(|_| r["hr_end"].as_f64().is_some_and(|h| h >= 130.0));
             let refs: Vec<f64> = actuals.range(today - 43..today - 1).flat_map(|(_, a)| a.runs.iter()).filter_map(hrr).collect();
-            let last = yday.runs.iter().filter_map(hrr).reduce(f64::max);
+            let last = yday.runs.iter().rev().find_map(hrr);
             match (last, refs.len() >= 3) {
                 (Some(h), true) => mean(&refs).map(|m| (h - m) / crate::dsp::std_sample(&refs).unwrap_or(0.0).max(3.0)),
                 _ => None,
@@ -2568,18 +2575,46 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let moved_today = moves.iter().find(|m| m["kind"] == "reschedule" && m["from"] == json!(today_key)).cloned();
     let mut ad = match &moved_today {
         // the key session already left today this morning: keep that decision as it was announced
-        Some(m) if !done_today => Adapted { sessions: m["replacement"].as_array().cloned().unwrap_or_default(), level: "easy",
+        Some(m) if !done_today && ri.early_warning == "none" => Adapted { sessions: m["replacement"].as_array().cloned().unwrap_or_default(), level: if m["replacement"][0]["kind"] == "rest" { "rest" } else { "easy" },
             changes: m["changes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(), boost: None, reschedule: None },
         _ => adapt_day(&planned_today, &dims, &p, &ri),
     };
+    let distance_history: Vec<_> = actuals.range(today - 30..today).flat_map(|(_, a)| &a.runs)
+        .filter(|r| r["level_ok"] == true && r["gps_available"] == true
+            && r["gps_coverage_pct"].as_f64().is_some_and(|pct| pct >= 95.0))
+        .filter_map(|r| r["distance_m"].as_f64().filter(|d| *d > 0.0).map(|d| d / 1000.0)).collect();
+    let distance_jump = |sessions: &[Value]| dose::exposure(&distance_history, sessions)["above_reference"] == true;
+    let untouched = !done_today && actuals.get(&today).is_none_or(|a| a.run_min == 0.0);
+    let optional_limit = |proposal: &[Value]| -> Option<&'static str> {
+        if !untouched { return Some("course déjà commencée") }
+        if week["growth"].as_f64().is_some_and(|g| g > 1.10) { return Some("progression hebdomadaire déjà accélérée") }
+        if today_day.is_none_or(|d| d["night"]["hrv_qc"]["grade"] != "good")
+            || rec["hrv_nights_7d"].as_u64().unwrap_or(0) < 5 {
+            return Some("qualité ou couverture de la VFC insuffisante")
+        }
+        if distance_jump(proposal) { return Some("distance inhabituelle sur une seule sortie") }
+        if !within_budget(&week, td, proposal, &p.easy) { return Some("part de travail intense trop élevée sur la semaine") }
+        None
+    };
+    if ad.boost.is_some() && let Some(reason) = optional_limit(&ad.sessions) {
+        ad.sessions = planned_today.clone();
+        ad.level = "go";
+        ad.boost = None;
+        ad.changes = vec![format!("Séance maintenue sans supplément ({reason}).")];
+    }
+    // Compute eligibility before any edits to the week. Catch-up also requires a
+    // green, unchanged easy day, so a reschedule cannot trigger a second move.
+    let can_catch_up = optional_limit(&planned_today).is_none();
     let is_key = |d: &Value| d["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["key"] == true && x["run"] == true));
     let mut moved_to: Option<usize> = None;
-    if let Some(k) = ad.reschedule.clone() {
+    if let Some(k) = ad.reschedule.clone().filter(|x| untouched && !ri.taper && x["kind"] != "race") {
         let days = week["days"].as_array().cloned().unwrap_or_default();
         let mut eased_note: Option<String> = None;
         // never onto a duty day where a key session cannot be done (shift, night, day after a night)
         let open_day = |d: usize| duties.get(&(week0 + d as i64)).is_none_or(|k| matches!(duty_info(k).2, Slot::Full | Slot::NoLong));
-        let free = |d: usize| !is_key(&days[d]) && !is_key(&days[d - 1]) && open_day(d);
+        let free = |d: usize| !is_key(&days[d]) && !is_key(&days[d - 1]) && open_day(d)
+            && (k["kind"] != "long" || duties.get(&(week0 + d as i64)).is_none_or(|v| duty_info(v).2 == Slot::Full))
+            && (d < 6 || !is_key(&next["days"][0]));
         let is_long = |d: usize| days[d]["sessions"].as_array().is_some_and(|a| a.iter().any(|x| x["kind"] == "long"));
         // a free day >= 48 h later; else the day before the long run, which then becomes easy (hard / easy)
         moved_to = (td + 2..7).find(|&d| free(d) && (d + 1 >= 7 || !is_key(&days[d + 1])))
@@ -2618,7 +2653,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
     let missed: Option<(usize, Value)> = (0..td).rev().find_map(|d| {
         let day = &week["days"][d];
         if day["date"].as_str().is_some_and(|k| caught.iter().any(|c| c == k)) || day["moved_to"].is_string() { return None }
-        (day["status"] == "missed" || day["status"] == "replaced").then(|| day["sessions"].as_array().and_then(|a| a.iter().find(|x| x["key"] == true && x["run"] == true && x["kind"] != "long")).cloned().map(|x| (d, x))).flatten()
+        (day["status"] == "missed" || day["status"] == "replaced").then(|| day["sessions"].as_array().and_then(|a| a.iter().find(|x| x["key"] == true && x["run"] == true && x["kind"] != "long" && x["kind"] != "race")).cloned().map(|x| (d, x))).flatten()
     });
     if let (Some((d, sess)), true) = (&missed, ad.level == "go" && dims.iter().all(|x| x.observed && x.status == 0)) {
         let easy_today = !planned_today.iter().any(|x| x["key"] == true)
@@ -2626,7 +2661,9 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         // across the end of the week too: on Sunday, Monday's key session counts
         let tomorrow_key = if td + 1 < 7 { is_key(&week["days"][td + 1]) } else { is_key(&next["days"][0]) };
         let yesterday_hard = ri.hard_run_yesterday;
-        if easy_today && !tomorrow_key && !yesterday_hard {
+        if can_catch_up && !distance_jump(std::slice::from_ref(sess)) && !ri.taper && !ri.recovery_week && easy_today && !tomorrow_key && !yesterday_hard
+            && planned_today.iter().any(|x| x["run"] == true)
+            && within_budget(&week, td, std::slice::from_ref(sess), &p.easy) {
             let mut x = sess.clone();
             x["title"] = json!(format!("{} (rattrapage de {})", sess["title"].as_str().unwrap_or("Séance"), WD_LONG[*d]));
             let others: Vec<Value> = ad.sessions.iter().filter(|s| s["run"] != true && s["kind"] != "rest").cloned().collect();
@@ -2643,6 +2680,14 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         week["days"][td]["planned_sessions"] = json!(planned_today);
         week["days"][td]["sessions"] = json!(ad.sessions);
     }
+    let exposure = dose::exposure(&distance_history, &ad.sessions);
+    if !done_today && exposure["above_reference"] == true && !ri.taper {
+        ad.changes.push(format!("Distance estimée {:.1} km. Ta plus longue sortie GPS sur les 30 derniers jours faisait {:.1} km.",
+            exposure["planned_km_est"].as_f64().unwrap_or_default(), exposure["longest_km_30d"].as_f64().unwrap_or_default()));
+    }
+    refresh_dose(&mut prev, &p.easy);
+    refresh_dose(&mut week, &p.easy);
+    refresh_dose(&mut next, &p.easy);
     // "go" only when every dimension is green; an unchanged day with something to watch is "kept"
     let level = if done_today { "done" } else if ad.level == "go" && dims.iter().any(|d| !d.observed || d.status > 0) { "kept" } else { ad.level };
     let duty_today = duties.get(&today).map(|k| duty_info(k));
@@ -2721,7 +2766,7 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
         "version": PLAN_VERSION,
         "today": {
             "date": today_key, "weekday": weekday(today), "level": level, "reason": reason, "score": rec["score"], "band": rec["band"],
-            "dimensions": dims, "changes": ad.changes, "changed": (!ad.changes.is_empty()).then(|| ad.changes.join(" ")), "boost": ad.boost,
+            "distance_exposure": exposure, "dimensions": dims, "changes": ad.changes, "changed": (!ad.changes.is_empty()).then(|| ad.changes.join(" ")), "boost": ad.boost,
             "moved_to": moved_to.map(|d| WD_LONG[d]),
             "planned": planned_today, "sessions": week["days"][td]["sessions"], "done": done_today, "status": week["days"][td]["status"],
             "checkin": ck.map(|c| json!({"energy": c.0, "legs": c.1})),
@@ -2753,7 +2798,8 @@ pub fn plan(i: &PlanInputs) -> GooseResult<Value> {
             "Cheung K et al. 2003 · Burke LM et al. 2011 — dommages musculaires, glycogène, délais de récupération",
             "Gabbett TJ 2016 · Impellizzeri FM et al. 2020 — ratio de charge aigu/chronique et ses limites",
             "Foster C 1998 — monotonie et contrainte d'entraînement",
-            "Eichner ER 1993 — s'entraîner malade : la règle du cou",
+            "Schaffarczyk & Sperlich 2026 — individualisation du guidage par la VFC",
+            "Frandsen et al. 2025 — distance par séance et sortie la plus longue sur 30 jours",
             "Seiler S 2010 · Stöggl T & Sperlich B 2014 — distribution ~80/20",
             "Bosquet L et al. 2007 — affûtage de 2 semaines",
             "Rønnestad BR & Mujika I 2014 · Blagrove RC et al. 2018 — force et économie de course",
@@ -2908,6 +2954,7 @@ mod tests {
             crate::health_indices::DaySeries {
                 ln_rmssd: n["hrv_night"]["ln_rmssd"].as_f64(), rhr: n["resting_hr_bpm"].as_f64(), resp: n["respiration"]["rpm"].as_f64(),
                 skin: n["skin_temp_c"].as_f64(), spo2: n["spo2"]["median_pct"].as_f64(), asleep_min: n["asleep_min"].as_f64(), need_min: 480.0,
+                load_missing: d["day"]["coverage_h"].as_f64().is_none_or(|h| h < crate::weekly::MIN_COVERAGE_H),
                 trimp: d["day"]["edwards_trimp"].as_f64().unwrap_or(0.0), hrr60: None, morning_ln_rmssd: n["morning_hrv"]["ln_rmssd"].as_f64(),
                 sleep_score: n["sleep_score"]["quality_score"].as_f64(), energy: ck.and_then(|c| c.0), legs: ck.and_then(|c| c.1),
                 vascular: None,
@@ -3011,6 +3058,14 @@ mod tests {
         assert!(hr_response(&steady_run(0.0, &[(240.0, 165.0)]), &refs, 50.0).is_none());
         // one reference run is not enough
         assert!(hr_response(&tired, &refs[..1], 50.0).is_none());
+        let other = steady_run(0.0, &[(240.0, 165.0)]);
+        assert!(hr_response(&tired, &[refs[0], &other], 50.0).is_none());
+        let mut sparse = tired.clone();
+        sparse["gps_coverage_pct"] = json!(60);
+        assert!(hr_response(&sparse, &refs, 50.0).is_none());
+        let mut unstable = tired.clone();
+        unstable["series"]["pace"] = json!((0..160).map(|i| if i % 2 == 0 { 300 } else { 270 }).collect::<Vec<_>>());
+        assert!(hr_response(&unstable, &refs, 50.0).is_none());
     }
 
     #[test]
@@ -3363,14 +3418,16 @@ mod tests {
         // in a recovery week the amber cut counts half
         let soft = ReadinessInputs { recovery_week: true, ..auto.clone() };
         assert_eq!(reps(&adapt_day(&[key.clone()], &assess(&soft), &p, &soft)), 9);
-        // every dimension observed and green, HRV rising: one more repetition, applied
+        // every dimension observed and green, HRV and form rising: one more repetition, applied
         let green = ReadinessInputs { hrv_z: Some(0.3), hrv7_z: Some(0.6), rhr_z: Some(-0.2), asleep_min: Some(470.0), legs: Some(4.0),
-            energy: Some(4.0), acwr: Some(1.0), tsb_ratio: Some(0.0), ..base.clone() };
+            energy: Some(4.0), acwr: Some(1.0), tsb_ratio: Some(0.1), ..base.clone() };
         let a = adapt_day(&[key.clone()], &assess(&green), &p, &green);
         assert_eq!(a.level, "boosted");
         assert_eq!(reps(&a), 11);
         assert!(a.boost.as_deref().is_some_and(|b| b.contains("VFC")), "{:?}", a.boost);
         // not in a recovery week, not on a load spike, not on adherence alone
+        let isolated = ReadinessInputs { tsb_ratio: Some(0.0), ..green.clone() };
+        assert_eq!(adapt_day(&[key.clone()], &assess(&isolated), &p, &isolated).level, "go");
         let r = ReadinessInputs { recovery_week: true, ..green.clone() };
         assert_eq!(adapt_day(&[key.clone()], &assess(&r), &p, &r).level, "go");
         let r = ReadinessInputs { acwr: Some(1.4), ..green.clone() };
@@ -3567,7 +3624,7 @@ mod tests {
         assert!((work(&a.sessions[0]) - work(&vo2)).abs() < 1e-6, "{} vs {}", work(&a.sessions[0]), work(&vo2));
         // a green day on 2 x 25 min: each effort 10 % longer, not a third repetition (+50 %)
         let green = ReadinessInputs { hrv_z: Some(0.3), hrv7_z: Some(0.6), rhr_z: Some(-0.2), asleep_min: Some(470.0), legs: Some(4.0),
-            energy: Some(4.0), acwr: Some(1.0), tsb_ratio: Some(0.0), ..base.clone() };
+            energy: Some(4.0), acwr: Some(1.0), tsb_ratio: Some(0.1), ..base.clone() };
         let two = serde_json::to_value(threshold(&p, 2, 25.0)).unwrap();
         let a = adapt_day(&[two.clone()], &assess(&green), &p, &green);
         assert_eq!(a.level, "boosted");
@@ -3586,6 +3643,17 @@ mod tests {
             st["minutes"].as_f64().unwrap() * st["reps"].as_f64().unwrap() * 60.0 / pace
         }).sum();
         assert!(vo2["km_est"].as_f64().unwrap() < all_fast);
+    }
+
+    #[test]
+    fn watch_applies_to_long_runs_and_easy_days_too() {
+        let p = paces(Some(45.0), 170.0, 190.0, Some(300.0), 225.0);
+        let r = ReadinessInputs { early_warning: "watch".into(), ..Default::default() };
+        for s in [long_run(&p, 110.0, 20.0), easy(&p, 60.0, "EF")] {
+            let ad = adapt_day(&[json!(s)], &assess(&r), &p, &r);
+            assert_eq!(ad.sessions[0]["kind"], "recovery");
+            assert_eq!(ad.sessions[0]["minutes"], 20.0);
+        }
     }
 
     #[test]
@@ -3681,7 +3749,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_session_easy_for_the_heart_lifts_the_level_and_the_volume() {
+    fn a_key_session_can_lift_level_but_cannot_replace_missing_load_and_drift() {
         let setup = |work_hr: f64| -> Value {
             let conn = Connection::open_in_memory().unwrap();
             ensure_tables(&conn).unwrap();
@@ -3712,8 +3780,8 @@ mod tests {
         assert!(easy["fitness"]["vdot"].as_f64().unwrap() > expected["fitness"]["vdot"].as_f64().unwrap() + 1.0,
             "{} vs {}", easy["fitness"]["vdot"], expected["fitness"]["vdot"]);
         assert!(easy["fitness"]["trace"].to_string().contains("pouls sous la cible"));
-        // a week done in full with an easy key session: +15 %; otherwise +10 %
-        assert_eq!(easy["week"]["load_target"], 115.0, "{}", easy["week"]["volume_note"]);
+        // Neither a long-run comparison nor a calibrated load is available.
+        assert_eq!(easy["week"]["load_target"], 110.0, "{}", easy["week"]["volume_note"]);
         assert_eq!(expected["week"]["load_target"], 110.0);
     }
 

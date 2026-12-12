@@ -670,7 +670,9 @@ struct FormeSportView: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       if let pct = week["dose"]["hard_pct"].d, (week["dose"]["run_min"].d ?? 0) > 0 {
-        Text("Prévu : \(FF.num(week["dose"]["hard_min"].d)) min d'effort sur \(FF.num(week["dose"]["run_min"].d)) min de course (\(FF.num(pct)) %, plafond 25 %)" + (week["dose"]["trimmed"].b == true ? " · séances clés ajustées pour rester dessous" : ""))
+        let dose = week["dose"]
+        let note = dose["applies"].b == false ? "" : (dose["over_budget"].b == true ? " · au-dessus du repère de 25 %" : " · repère 25 %")
+        Text("Plan ajusté · \(FF.num(dose["hard_min"].d)) min d’effort sur \(FF.num(dose["run_min"].d)) min de course (\(FF.num(pct, 1)) %)" + note)
           .font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted)
           .fixedSize(horizontal: false, vertical: true)
       }

@@ -370,9 +370,14 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
         }
         _ => None,
     };
-    let around = |ts: i64| mean(&strap.hr.range(ts - 5..=ts + 5).map(|(_, v)| *v).collect::<Vec<_>>());
-    let hr_end = mean(&strap.hr.range(end - 10..=end).map(|(_, v)| *v).collect::<Vec<_>>());
-    let (h60, h120) = (around(end + 60), around(end + 120));
+    // Eleven one-second slots per window. A single returning HR packet is not HRR.
+    let window = |ts: i64| {
+        let v: Vec<_> = strap.hr.range(ts - 5..=ts + 5).map(|(_, h)| *h).collect();
+        (v.len(), mean(&v).filter(|_| v.len() >= 8))
+    };
+    let (end_n, hr_end) = window(end - 5);
+    let (n60, h60) = window(end + 60);
+    let (n120, h120) = window(end + 120);
     let recovery = recovery_hrv(&strap.rr, end);
     // Share of the beats that came with their R-R interval: the strap withholds R-R in motion, so this
     // says how far the HRV and respiration of the effort can be trusted (or computed at all).
@@ -427,7 +432,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
             match (ia, ib) { (Some(a), Some(z)) if z > a && d[z] - d[a] > 5.0 => Some(round((t[z] - t[a]) / ((d[z] - d[a]) / 1000.0), 0)).filter(|p| *p < 1200.0), _ => None }
         } else { None };
         let a = if has_gps { t.iter().position(|x| *x >= b as f64).and_then(|i| alt_s[i]).map(|v| round(v, 0)) } else { None };
-        for (k, v) in [("t", json!(b)), ("pace", json!(pace)), ("hr", json!(mean_hr(&strap, b, e).map(|v| round(v, 0)))),
+        for (k, v) in [("t", json!(b)), ("pace", json!(pace)), ("hr", json!(mean_hr(&strap, b, e - 1).filter(|_| strap.hr.range(b..e).count() >= 10).map(|v| round(v, 0)))),
                        ("cad", json!(mean(&strap.cad.range(b..e).map(|(_, v)| *v).collect::<Vec<_>>()).map(|v| round(v, 0)))), ("alt", json!(a))] {
             series[k].as_array_mut().unwrap().push(v);
         }
@@ -470,6 +475,7 @@ pub fn session_metrics(conn: &Connection, start: i64, end: i64, ctx: &Ctx) -> Go
                     "stride_m": stride.map(|v| round(v, 2)), "steps": steps_total},
         "physio": {
             "ef": ef.map(|v| round(v, 3)), "decoupling_pct": decoupling, "vdot_est": vdot_est,
+            "hrr_samples": {"end": end_n, "at_60": n60, "at_120": n120, "required": 8},
             "hr_end": hr_end.map(|v| round(v, 0)), "hrr60": hr_end.zip(h60).map(|(a, b)| round(a - b, 0)), "hrr120": hr_end.zip(h120).map(|(a, b)| round(a - b, 0)),
             "rmssd_recovery": recovery["rmssd_ms"], "rmssd_recovery_qc": recovery["qc"], "rmssd_recovery_from_s": recovery["rmssd_ms"].is_number().then(|| recovery["from_s"].clone()), "resp_rpm": resp.map(|v| round(v, 0)), "resp_windows": resp_n,
             "rr_coverage_pct": rr_cov, "rr_coverage_recovery_pct": rr_cov_post, "rr_optical": optical, "dfa": dfa,
@@ -521,6 +527,26 @@ mod tests {
         assert_eq!(gap["gps"]["coverage_pct"], 50.0);
         assert!(gap["gps"]["distance_m"].as_f64().unwrap() < 1250.0);
         assert!(gap["physio"]["vdot_est"].is_null());
+    }
+
+    #[test]
+    fn heart_rate_recovery_needs_both_windows() {
+        let c = db();
+        let sample = |ts: i64, hr: i64| {
+            c.execute("INSERT INTO sport_live (ts, hr, rr, arrival) VALUES (?1, ?2, '', 0)", params![ts, hr]).unwrap();
+        };
+        let measure = || session_metrics(&c, 1000, 1600, &Ctx { rest: 50.0, hrmax: 190.0, lthr: 170.0, running: true }).unwrap();
+        for ts in 1000..=1600 { sample(ts, 150); }
+        sample(1660, 125);
+        assert!(measure()["physio"]["hrr60"].is_null());
+        for ts in 1661..=1665 { sample(ts, 125); }
+        for ts in 1658..=1659 { sample(ts, 125); }
+        let m = measure();
+        assert_eq!(m["physio"]["hrr60"], 25.0);
+        assert_eq!(m["physio"]["hrr_samples"]["at_60"], 8);
+        assert!(m["physio"]["hrr120"].is_null());
+        c.execute("DELETE FROM sport_live WHERE ts BETWEEN 1590 AND 1595", []).unwrap();
+        assert!(measure()["physio"]["hrr60"].is_null());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# Modèle d'état unique (`state-1`)
+# Modèle d'état unique (`state-2`)
 
 `Rust/core/src/state_model.rs`. Calculé dans `whoop_lab::analyze` sous la clé `state_model`, en mode
 **ombre** : rien dans l'app ne l'affiche encore, il tourne à côté des moteurs à règles pour être comparé.
@@ -24,7 +24,10 @@ résidu par un modèle de niveau local ; le bruit estimé est aussi le plus peti
 ## Ajustement et sorties
 
 - Constantes de temps ajustées par grille sur la vraisemblance (τ_F, τ_M, τ_S).
-- Score de compétence par canal contre une prévision naïve (Imbach 2022).
+- Évaluation chronologique distincte de l’estimation courante, décrite dans [la revue du plan](review/PLAN_7.md).
+  Dès 42 jours, le moteur réserve les 14 derniers, ajuste paramètres et normalisation sur le passé et écarte le VDOT
+  du rejeu. Le modèle connaît le sommeil écoulé et la charge antérieure. Il évalue tous les canaux sur le même état
+  a priori, avant toute mise à jour des observations du matin. Une erreur de référence nulle donne un gain indéfini.
 - Par jour : capacité, charge cardio et équilibre, charge mécanique, stress systémique, niveau et
   probabilités rouge/orange par dimension, probabilité d'être prêt pour une séance clé.
 - Scénarios : 3 jours de repos, séance clé demain.
