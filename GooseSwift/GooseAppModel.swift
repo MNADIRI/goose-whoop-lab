@@ -157,6 +157,7 @@ final class GooseAppModel: ObservableObject {
   var lastPacketImportRevisionPublishedAt = Date.distantPast
   var lastHealthPacketCaptureUIUpdatedAt = Date.distantPast
   var lastHealthPacketCaptureSummaryLoggedAt = Date.distantPast
+  var lastTargetSummaryAt = Date.distantPast
   var lastParsedFrameSummaryUpdatedAt = Date.distantPast
   var lastRestingHeartRateFrameWriteAt = Date.distantPast
   var lastMovementPacketStatusUpdatedAt = Date.distantPast

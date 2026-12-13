@@ -55,6 +55,7 @@ pub mod ppg;
 pub mod night_optics;
 pub mod debug_export;
 pub mod db_maintenance;
+pub mod db_pool;
 pub mod interrupt;
 pub mod smart_wake;
 pub mod state_model;

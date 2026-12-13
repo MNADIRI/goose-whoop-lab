@@ -1659,8 +1659,7 @@ fn log_acq(conn: &Connection, session: Option<&str>, on: bool, now: i64, reason:
 /// One online step. Returns what the phone should do: streams on/off, sync interval, UI state.
 pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
     let t0 = std::time::Instant::now();
-    let conn = Connection::open(&args.database_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let conn = crate::db_pool::open(&args.database_path)?;
     ensure_tables(&conn)?;
     let now = args.now_unix.unwrap_or_else(now_s);
     let stored = store_live(&conn, args, now as f64)?;

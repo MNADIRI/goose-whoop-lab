@@ -310,12 +310,26 @@ extension GooseAppModel {
   }
 
   func updateHealthPacketCaptureTargetSummary(rows: [HealthPacketCaptureFamily]? = nil) {
+    // a diagnostic line, rebuilt every second while frames arrive: once every 5 s and in one pass
+    // over the families (13 Dec: 13 filters over all families was 10 % of the main thread)
+    let now = Date()
+    if rows != nil, now.timeIntervalSince(lastTargetSummaryAt) < 5 { return }
+    lastTargetSummaryAt = now
     let rows = rows ?? Array(healthPacketCaptureFamilyRowsByID.values)
-    func countForIDs(_ prefixes: String...) -> Int {
-      rows
-        .filter { row in prefixes.contains(where: { row.id.hasPrefix($0) }) }
-        .reduce(0) { $0 + $1.count }
+    var byPrefix: [String: Int] = [:]
+    for row in rows {
+      let id = row.id
+      let key: String
+      if id.hasPrefix("event.unknown.TEMPERATURE_LEVEL") {
+        key = "event.17."
+      } else if let a = id.firstIndex(of: "."), let b = id[id.index(after: a)...].firstIndex(of: ".") {
+        key = String(id[...b])
+      } else {
+        key = id
+      }
+      byPrefix[key, default: 0] += row.count
     }
+    func countForIDs(_ prefixes: String...) -> Int { prefixes.reduce(0) { $0 + (byPrefix[$1] ?? 0) } }
     let motion = countForIDs("data.k10.")
     let rawStream = countForIDs("data.k11.")
     let realtimeStatus = countForIDs("data.k2.")
@@ -333,13 +347,15 @@ extension GooseAppModel {
     let unresolved = rows
       .filter { $0.status == .unresolved || $0.status == .unknown }
       .reduce(0) { $0 + $1.count }
+    let summary: String
     if activeHealthPacketCapture?.mode == .temperature {
-      healthPacketCaptureTargetSummary = "frames \(healthPacketCaptureFrameCount) | K18 \(k18History) | K24 \(k24History) | K47 \(k47History) | event17 \(eventTemperature) | metadata \(metadataEvents) | temp \(temperature) | unknown \(unresolved)"
+      summary = "frames \(healthPacketCaptureFrameCount) | K18 \(k18History) | K24 \(k24History) | K47 \(k47History) | event17 \(eventTemperature) | metadata \(metadataEvents) | temp \(temperature) | unknown \(unresolved)"
     } else if r21 + optical + pulse + temperature > 0 {
-      healthPacketCaptureTargetSummary = "frames \(healthPacketCaptureFrameCount) | motion \(motion) | K11 \(rawStream) | K20 \(rawResearch) | K2 \(realtimeStatus) | HR \(heartRate) | R21 \(r21) | optical \(optical) | pulse \(pulse) | K47 \(k47History) | metadata \(metadataEvents) | temp \(temperature) | unknown \(unresolved)"
+      summary = "frames \(healthPacketCaptureFrameCount) | motion \(motion) | K11 \(rawStream) | K20 \(rawResearch) | K2 \(realtimeStatus) | HR \(heartRate) | R21 \(r21) | optical \(optical) | pulse \(pulse) | K47 \(k47History) | metadata \(metadataEvents) | temp \(temperature) | unknown \(unresolved)"
     } else {
-      healthPacketCaptureTargetSummary = "frames \(healthPacketCaptureFrameCount) | motion \(motion) | K11 \(rawStream) | K20 \(rawResearch) | K2 \(realtimeStatus) | HR \(heartRate) | K47 \(k47History) | metadata \(metadataEvents) | activity \(activityDetectionStatus) | unknown \(unresolved)"
+      summary = "frames \(healthPacketCaptureFrameCount) | motion \(motion) | K11 \(rawStream) | K20 \(rawResearch) | K2 \(realtimeStatus) | HR \(heartRate) | K47 \(k47History) | metadata \(metadataEvents) | activity \(activityDetectionStatus) | unknown \(unresolved)"
     }
+    if summary != healthPacketCaptureTargetSummary { healthPacketCaptureTargetSummary = summary }
   }
 
   static func extractHeartRate(from parsed: [String: Any]) -> Int? {

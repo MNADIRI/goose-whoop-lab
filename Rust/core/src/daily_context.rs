@@ -1165,7 +1165,7 @@ pub fn snapshot(args: &SnapshotArgs) -> GooseResult<Value> {
     let off = args.utc_offset_seconds;
     let s = &args.settings;
     let conn = match &args.database_path {
-        Some(p) if std::path::Path::new(p).exists() => Some(Connection::open(p)?),
+        Some(p) if std::path::Path::new(p).exists() => Some(crate::db_pool::open(p)?),
         _ => None,
     };
     // plan for the actual alarm (read-only): computed here when the app did not pass one

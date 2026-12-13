@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct RootView: View {
-  @EnvironmentObject private var model: GooseAppModel
+  // not observed: RootView only needs onboarding, and observing the model re-rendered the root at
+  // every published change (several a second, 13 Dec profile)
+  private var model: GooseAppModel { GooseAppModel.current }
   @AppStorage(OnboardingStorage.onboardingComplete) private var onboardingComplete = false
   @AppStorage(OnboardingStorage.onboardingRedoRequested) private var onboardingRedoRequested = false
 

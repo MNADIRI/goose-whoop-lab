@@ -158,7 +158,7 @@ const ALLOWED_SLEEP_CORRECTION_LABEL_TYPES: [&str; 5] = [
 
 #[derive(Debug)]
 pub struct GooseStore {
-    conn: Connection,
+    conn: crate::db_pool::PooledConnection,
 }
 
 type DecodedWindowCache = Option<(String, std::time::Instant, std::sync::Arc<Vec<DecodedFrameRow>>)>;
@@ -900,14 +900,11 @@ pub struct DebugEventRow {
 
 impl GooseStore {
     pub fn open(path: &Path) -> GooseResult<Self> {
-        let conn = Connection::open(path)?;
         // whoop-lab: the app writes frames continuously while metric extraction and exports read
         // large windows. In rollback-journal mode those readers blocked frame writes (and vice
         // versa); WAL lets them run concurrently, and the busy timeout absorbs short write overlaps.
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        crate::interrupt::install(&conn);
-        let store = Self { conn };
+        // The connection is kept between calls (db_pool: 40 % of the app's CPU went to open/close).
+        let store = Self { conn: crate::db_pool::open(path)? };
         // The schema is created once per file and process; every bridge call opens the store, and
         // re-running the whole CREATE IF NOT EXISTS batch for each frame batch was ~5 % of the
         // app's background CPU (20 Nov). foreign_keys is per connection, so it stays.
@@ -929,12 +926,12 @@ impl GooseStore {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         crate::interrupt::install(&conn);
-        Ok(Self { conn })
+        Ok(Self { conn: crate::db_pool::PooledConnection::unpooled(conn) })
     }
 
     pub fn open_in_memory() -> GooseResult<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self { conn: crate::db_pool::PooledConnection::unpooled(conn) };
         store.migrate()?;
         Ok(store)
     }
@@ -2037,8 +2034,19 @@ impl GooseStore {
         validate_required("evidence_id", input.evidence_id)?;
         validate_required("parser_version", input.parser_version)?;
 
-        let parsed_payload_json = serde_json::to_string(&input.parsed.parsed_payload)
+        let mut parsed_payload = serde_json::to_value(&input.parsed.parsed_payload)
             .map_err(|error| GooseError::message(error.to_string()))?;
+        // optical (K20, 2 140 B) and IMU (K21) frames: the typed tables decode them from payload_hex,
+        // nothing reads their parsed body. Its hex copy made each optical second ~4.5 kB of JSON on
+        // top of the two hex copies: 17 GB written to the phone's flash in the 13 Dec catch-up.
+        if parsed_payload["kind"] == "data_packet"
+            && matches!(parsed_payload["packet_k"].as_u64(), Some(20 | 21))
+            && let Some(o) = parsed_payload.as_object_mut()
+            && let Some(hex) = o.remove("body_hex")
+        {
+            o.insert("body_hex_len".into(), serde_json::json!(hex.as_str().map(str::len)));
+        }
+        let parsed_payload_json = parsed_payload.to_string();
         let warnings_json = serde_json::to_string(&input.parsed.warnings)
             .map_err(|error| GooseError::message(error.to_string()))?;
 

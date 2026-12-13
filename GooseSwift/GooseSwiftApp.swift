@@ -3,7 +3,12 @@ import SwiftUI
 @main
 struct GooseSwiftApp: App {
   @Environment(\.scenePhase) private var scenePhase
-  @StateObject private var model = GooseAppModel()
+  // held, not observed (13 Dec): as a @StateObject every one of the model's 47 published values
+  // (heart rate, sync counters, capture summary: several a second) re-evaluated the whole scene
+  // body. The screens observe the parts they show (sport, labResults, ble...) themselves.
+  // created in init, after the background tasks are registered (submitting one before its
+  // registration aborts the app)
+  @State private var model: GooseAppModel
   @StateObject private var router = AppRouter()
   @AppStorage(Forme.appearanceKey) private var appearance = "system"
   /// In the background the view tree is swapped for an empty one (3 s after, once iOS has taken the
@@ -18,6 +23,7 @@ struct GooseSwiftApp: App {
     Forme.registerFonts()
     DatabaseMaintenance.register()
     WhoopLabResultsStore.registerBackgroundTask()
+    _model = State(initialValue: GooseAppModel())
   }
 
   var body: some Scene {

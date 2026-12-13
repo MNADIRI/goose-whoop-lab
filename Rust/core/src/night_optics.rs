@@ -131,7 +131,7 @@ pub fn plan_from(spo2: &[i64], onset: Option<i64>, now: i64, off: i64) -> Value 
 
 pub fn plan(args: &PlanArgs) -> GooseResult<Value> {
     let now = now_or(args.now_unix);
-    let conn = Connection::open(&args.database_path)?;
+    let conn = crate::db_pool::open(&args.database_path)?;
     // latest recorded optical frame: lets the app notice a recording left on
     let r20_last: Option<i64> = if table_exists(&conn, "whoop5_r20_slot")? { conn.query_row("SELECT MAX(ts) FROM whoop5_r20_slot", [], |r| r.get(0))? } else { None };
     let (spo2, bands): (Vec<i64>, Vec<(i64, bool)>) = if table_exists(&conn, "whoop5_r18")? {
