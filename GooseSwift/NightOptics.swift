@@ -152,7 +152,7 @@ final class NightOpticsController: ObservableObject {
     if Self.isNightHours() {
       offAttempts = 0
       if onUntil == nil {
-        windows.append(Window(night: Self.nightKey(now), kind: "continuous", start: now, end: Self.nightEnd(now), mode: mode))
+        windows.append(Window(night: Self.nightKey(now), kind: "continuous", start: now, end: Self.nightEnd(now), mode: "live"))
         onUntil = Self.nightEnd(now)
         save()
         lastAssert = Date()
@@ -182,7 +182,17 @@ final class NightOpticsController: ObservableObject {
       // the record flag alone records nothing (17 Nov): the optical feed (107) goes with it, and the
       // live optical mode (108) in mode B; OFF closes all three, recording flag first
       let live = (self.modeOverride ?? self.mode) == "B"
-      let cmds: [K] = on
+      // 13 Dec: the night runs on the live optical stream (107 + 108), stored by the app as it comes,
+      // and the strap's recording (153) is switched OFF at every assert. On 12 Dec the link was lost
+      // at 08:11 with the recording on: the OFF due at 10 h could not be sent, the strap recorded
+      // R20 (one 2 140-B frame a second) for 29 h: ~100 000 frames to download at ~12 frames/s. A live stream
+      // stops when the link drops; nothing piles up on the strap.
+      let continuous = self.windows.last?.kind == "continuous" && self.modeOverride == nil
+      let cmds: [K] = on && continuous
+        ? [K(commandNumber: 107, payload: K.revisionBoolean(true), name: "ENABLE_OPTICAL_DATA_ON"),
+           K(commandNumber: 108, payload: K.revisionBoolean(true), name: "TOGGLE_OPTICAL_MODE_ON"),
+           K(commandNumber: 153, payload: K.revisionBoolean(false), name: "TOGGLE_PERSISTENT_R20_OFF")]
+        : on
         ? [K(commandNumber: 107, payload: K.revisionBoolean(true), name: "ENABLE_OPTICAL_DATA_ON")]
           + (live ? [K(commandNumber: 108, payload: K.revisionBoolean(true), name: "TOGGLE_OPTICAL_MODE_ON")] : [])
           + [K(commandNumber: 153, payload: K.revisionBoolean(true), name: "TOGGLE_PERSISTENT_R20_ON")]

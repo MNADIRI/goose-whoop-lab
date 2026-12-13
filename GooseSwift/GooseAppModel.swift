@@ -357,7 +357,8 @@ final class GooseAppModel: ObservableObject {
     // the optical stream is never switched off at night nor during a session (Marwan, 9 Dec)
     GooseBLEClient.opticalOffBlocked = {
       if StrapLabController.shared.activityActive() { return [107, 108, 153] }
-      return NightOpticsController.isNightHours() ? [107, 153] : []
+      // night: the live stream (107 + 108) is kept; the strap's recording (153) may be switched off
+      return NightOpticsController.isNightHours() ? [107, 108] : []
     }
     let heartRateSamplePipeline = self.heartRateSamplePipeline
     heartRateSamplePipeline.onHeartRateTimelineSnapshot = { [weak self] snapshot in

@@ -209,6 +209,10 @@ extension GooseAppModel {
       if !keepLiveIMU, Self.isLiveIMUFrameHex(frame.hex) {
         return false
       }
+      // the night's live optical stream replaces the strap's recording (13 Dec): every frame is kept
+      if Self.isLiveOpticalFrameHex(frame.hex), NightOpticsController.isNightHours() {
+        return true
+      }
       return captureActive && shouldWriteCapturedFrame(at: event.capturedAt)
     }
     guard !framesToWrite.isEmpty else {
