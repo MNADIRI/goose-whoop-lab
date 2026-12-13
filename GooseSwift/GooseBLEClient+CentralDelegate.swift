@@ -214,6 +214,7 @@ extension GooseBLEClient: CBCentralManagerDelegate {
     lastSyncAt = now
     updateConnectionState("discovering")
     updateReconnectState("connected")
+    pairingLost = false
     record(source: "ble", title: "connect.succeeded", body: "\(peripheral.name ?? fallbackName ?? "WHOOP") \(peripheral.identifier.uuidString) evidence=\(evidence)")
     peripheral.discoverServices(serviceDiscoveryIDs)
     processCachedServicesIfAvailable(peripheral, reason: "connect.\(reason)")
@@ -238,6 +239,12 @@ extension GooseBLEClient: CBCentralManagerDelegate {
     updateConnectionState("connect failed")
     updateReconnectState("connect failed")
     record(level: .error, source: "ble", title: "connect.failed", body: error?.localizedDescription ?? "unknown")
+    // the strap forgot the iPhone: retries keep going (they succeed as soon as the user has forgotten
+    // the strap in iOS Settings and comes back), the app shows how to pair again
+    if (error as? CBError)?.code == .peerRemovedPairingInformation, !pairingLost {
+      pairingLost = true
+      record(level: .error, source: "ble", title: "pairing.lost", body: "forget the strap in iOS Settings > Bluetooth, then pair again")
+    }
     // transient (encryption timeout, strap busy): retry silently with backoff
     if rememberedDeviceID == peripheral.identifier { scheduleReconnectRetry(reason: "connect_failed") }
   }

@@ -42,6 +42,9 @@ final class GooseBLEClient: NSObject, ObservableObject {
   @Published var liveHRVUpdatedAt: Date?
   @Published var liveHRVRMSSDSampleCount = 0
   @Published var reconnectState = "idle"
+  /// the strap erased its Bluetooth bond (CBError.peerRemovedPairingInformation): only forgetting it
+  /// in iOS Settings and pairing again brings the link back
+  @Published var pairingLost = false
   @Published var rememberedDeviceDescription = "none"
   @Published var activeDeviceName = "WHOOP"
   @Published var activeDeviceIdentifier: UUID?

@@ -28,7 +28,7 @@ pub mod heat;
 pub mod metrics;
 pub mod ppg_motion;
 
-pub const ENGINE_VERSION: &str = "sport-6"; // 6: recovery R-R from the strap history (R18) after the live stream stops, recovery HRV window found up to 8 min after the stop; 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
+pub const ENGINE_VERSION: &str = "sport-7"; // 7: coverage gates for HRR and 15-second HR bins. 6: recovery R-R from the strap history (R18) after the live stream stops, recovery HRV window found up to 8 min after the stop; 4: session metrics (GPS track, splits, GAP, zones, cadence, decoupling, HRR, respiration); // 3: neutral-palm walking excluded, strength signature = 3 named sets + cardiac load; 2: repetition-based sets
 pub const RULES_MODEL: &str = "rules-v1";
 pub const CLASSES: [&str; 4] = ["course", "tennis", "musculation", "autre"];
 /// Session feature vector (order is the contract with lab/sport/train.py and installed models).

@@ -28,7 +28,7 @@ use crate::dsp::{median, round};
 use crate::ppg::{bandpass, i32s, ADC_FULL, FS, OFFSET_UA};
 use crate::GooseResult;
 
-pub const ALGORITHM_VERSION: &str = "night-optics-3"; // 3: continuous nights (9 Dec)
+pub const ALGORITHM_VERSION: &str = "night-optics-4"; // 4: sensor timeline (13 Dec); 3: continuous nights (9 Dec)
 /// strap SpO2 schedule
 pub const SPO2_PERIOD_S: i64 = 1200;
 pub const SPO2_LEN_S: i64 = 30;
@@ -384,8 +384,85 @@ pub fn continuous_night(conn: &Connection, from: i64, to: i64) -> GooseResult<Co
         "green_seconds": green.len(), "pair_seconds": pair.len(), "pair_outside_seconds": outside,
         "strap_measurements": meas.len(), "spo2_points": points.len(),
         "green_pi_median": median(&pis).map(|v| round(v, 3)), "green_pi_minutes": pis.len(), "green_pi_hourly": hourly,
+        // descriptive: an older table without the status columns leaves it empty, never the report
+        "timeline": sensor_timeline(conn, from, to).unwrap_or(Value::Null),
     });
     Ok(Continuous { points, ratios, json })
+}
+
+/// runs of consecutive seconds (gaps <= 3 s): (start, length s)
+fn runs_of(ts: &[i64]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for &t in ts {
+        match out.last_mut() {
+            Some(r) if t - (r.0 + r.1 - 1) <= 3 => r.1 = t - r.0 + 1,
+            _ => out.push((t, 1)),
+        }
+    }
+    out
+}
+
+fn runs_json(r: &[(i64, i64)]) -> Value {
+    let gaps: Vec<f64> = r.windows(2).map(|w| (w[1].0 - w[0].0) as f64).collect();
+    json!({"count": r.len(), "median_s": median(&r.iter().map(|x| x.1 as f64).collect::<Vec<_>>()).map(|v| round(v, 0)),
+           "period_s": median(&gaps).map(|v| round(v, 0)), "starts": r.iter().map(|x| [x.0, x.1]).collect::<Vec<_>>()})
+}
+
+/// What the strap's sensors did over the night, second by second (13 Dec, docs/OPTICAL.md):
+/// - SpO2 measurements: R18 status words 1/2 leave 3073/3074 (2817 / 1890 or 1378) for the 30 s of
+///   each measurement, every night, without any R20;
+/// - green bursts (R26, 40 s);
+/// - red LED sampled (R20 block 1, when recorded) and the green LED drive / range / offset changes;
+/// - overlaps, and the share of still-sleep seconds that carry R-R inside and outside each.
+pub fn sensor_timeline(conn: &Connection, from: i64, to: i64) -> GooseResult<Value> {
+    if !table_exists(conn, "whoop5_r18")? {
+        return Ok(Value::Null);
+    }
+    let r18: Vec<(i64, Option<i64>, bool, bool)> = conn
+        .prepare_cached("SELECT ts, status1_raw, rr_ms IS NOT NULL AND rr_ms != '', band_state = 'sleep' AND COALESCE(dyn_accel_g, 1) < 0.05 FROM whoop5_r18 WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?
+        .query_map(params![from, to], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let spo2_ts: Vec<i64> = r18.iter().filter(|x| x.1 == Some(2817)).map(|x| x.0).collect();
+    let burst_ts: Vec<i64> = if table_exists(conn, "whoop5_r26")? {
+        conn.prepare_cached("SELECT DISTINCT ts FROM whoop5_r26 WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts")?
+            .query_map(params![from, to], |r| r.get(0))?.collect::<Result<_, _>>()?
+    } else { Vec::new() };
+    let (red_ts, green_cfg): (Vec<i64>, Vec<Value>) = if table_exists(conn, "whoop5_r20_slot")? {
+        let red = conn.prepare_cached("SELECT ts FROM whoop5_r20_slot WHERE block = 1 AND slot = 'a' AND count > 0 AND ts >= ?1 AND ts <= ?2 ORDER BY ts")?
+            .query_map(params![from, to], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        let mut cfg = Vec::new();
+        let mut prev: Option<(i64, i64, i64)> = None;
+        let mut st = conn.prepare_cached("SELECT ts, drive_raw, range_raw, offset_raw FROM whoop5_r20_slot WHERE block = 0 AND slot = 'a' AND ts >= ?1 AND ts <= ?2 ORDER BY ts")?;
+        let rows = st.query_map(params![from, to], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))?;
+        for row in rows {
+            let (ts, d, rg, off) = row?;
+            if prev.is_some_and(|p| p != (d, rg, off)) || prev.is_none() {
+                cfg.push(json!({"ts": ts, "drive_ma": round(d as f64 / 100.0, 1), "range_ua": rg, "offset_ua": round(off as f64 * OFFSET_UA, 1)}));
+            }
+            prev = Some((d, rg, off));
+        }
+        (red, cfg)
+    } else { (Vec::new(), Vec::new()) };
+    let spo2 = runs_of(&spo2_ts);
+    let bursts = runs_of(&burst_ts);
+    let inside = |r: &[(i64, i64)], t: i64| r.iter().any(|x| t >= x.0 && t < x.0 + x.1);
+    let overlap = spo2_ts.iter().filter(|t| inside(&bursts, **t)).count();
+    let still: Vec<&(i64, Option<i64>, bool, bool)> = r18.iter().filter(|x| x.3).collect();
+    let pct = |f: &dyn Fn(i64) -> bool| -> Option<f64> {
+        let sel: Vec<_> = still.iter().filter(|x| f(x.0)).collect();
+        (sel.len() >= 30).then(|| round(100.0 * sel.iter().filter(|x| x.2).count() as f64 / sel.len() as f64, 0))
+    };
+    Ok(json!({
+        "from": from, "to": to,
+        "spo2": runs_json(&spo2), "bursts": runs_json(&bursts), "red_on": runs_json(&runs_of(&red_ts)),
+        "overlap_spo2_burst_s": overlap,
+        "green_config": green_cfg, "green_config_changes": green_cfg.len().saturating_sub(1),
+        "rr_still_sleep_pct": {
+            "outside": pct(&|t| !inside(&spo2, t) && !inside(&bursts, t)),
+            "spo2": pct(&|t| inside(&spo2, t)),
+            "burst": pct(&|t| inside(&bursts, t)),
+        },
+    }))
 }
 
 /// desaturations on a saturation series (10-s steps): a drop of >= 3 points under the median of the
@@ -678,6 +755,33 @@ mod tests {
         put(2, 1030, 1060);
         let r = report(&args(&w)).unwrap();
         assert_eq!(r["windows"][0]["spo2_seconds"], 30, "{}", r["windows"][0]);
+    }
+
+    #[test]
+    fn timeline_reads_the_strap_sequence() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::whoop5_store::ensure_tables(&c).unwrap();
+        // 2 h asleep and still; SpO2 30 s every 20 min (status 2817), bursts 40 s every 1 161 s
+        for t in 0..7200i64 {
+            let spo2 = t % 1200 < 30;
+            let rr = if t % 4 == 0 { "" } else { "1000" };
+            c.execute("INSERT INTO whoop5_r18 (ts, record_index, frame_id, hr, rr_ms, steps, dyn_accel_g, activity, band_state, status1_raw, decoder_version) VALUES (?1, ?1, 'f', 60, ?2, 0, 0.01, 'still', 'sleep', ?3, 'v')",
+                params![t, rr, if spo2 { 2817 } else { 3073 }]).unwrap();
+        }
+        for b in 0..6i64 {
+            for k in 0..40 {
+                c.execute("INSERT INTO whoop5_r26 (ts, record_index, frame_id, time_word, burst, base, deltas, samples, motion, status_raw, on_wrist_raw, acceptance_raw, decoder_version) VALUES (?1, ?2, 'f', 0, ?3, 0, '', '', 0, 0, 1, 1, 'v')",
+                    params![b * 1161 + k, b * 100 + k, b]).unwrap();
+            }
+        }
+        let v = sensor_timeline(&c, 0, 7200).unwrap();
+        assert_eq!(v["spo2"]["count"], 6);
+        assert_eq!(v["spo2"]["period_s"], 1200.0);
+        assert_eq!(v["spo2"]["median_s"], 30.0);
+        assert_eq!(v["bursts"]["count"], 6);
+        // 0-29 inside the first burst, 1200 inside the one starting at 1161
+        assert_eq!(v["overlap_spo2_burst_s"], 31, "{v}");
+        assert_eq!(v["rr_still_sleep_pct"]["outside"], 75.0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! One model of the athlete's state (`state-1`, shadow mode).
+//! One model of the athlete's state (`state-2`, shadow mode).
 //!
 //! The morning engine (training_plan.rs) reads a dozen signals through separate rules and
 //! thresholds. This module estimates, every day, four hidden states with their uncertainty, from
@@ -18,7 +18,7 @@
 //! walk level + night noise, the "smallest worthwhile change" coming from the measured noise, not a
 //! generic 0.5 SD). The residuals and the check-in then update the states. The time constants are
 //! fitted to the person by maximum likelihood over a small grid (one-step-ahead innovations), and
-//! every channel reports its one-day-ahead prediction skill against the naive baseline
+//! the validation block reports morning prediction errors against a naive baseline
 //! (Imbach et al. 2022: judge a load-response model on what it predicts, not on its fit).
 //!
 //! Shadow mode: the result is published as `state_model` in `whoop_lab.analyze`; no decision of the
@@ -26,7 +26,7 @@
 
 use serde_json::{json, Value};
 
-pub const MODEL_VERSION: &str = "state-1";
+pub const MODEL_VERSION: &str = "state-2";
 const N: usize = 4;
 const IP: usize = 0;
 const IF: usize = 1;
@@ -186,9 +186,16 @@ fn scale_of(v: impl Iterator<Item = f64>) -> f64 {
 
 /// Run the filter over the days in order.
 pub fn run(obs: &[DayObs], p: Params) -> Run {
-    let trimp_scale = scale_of(obs.iter().map(|o| o.trimp));
-    let mech_scale = scale_of(obs.iter().map(|o| o.mech));
-    let ch = |f: fn(&DayObs) -> Option<f64>| obs.iter().map(f).collect::<Vec<_>>();
+    run_frozen(obs, p, obs.len())
+}
+
+/// Freeze scales, noise and the initial capacity on the calibration prefix. Score the
+/// suffix from the morning prior, before assimilating any channel of the same morning.
+fn run_frozen(obs: &[DayObs], p: Params, split: usize) -> Run {
+    let calibration = &obs[..split];
+    let trimp_scale = scale_of(calibration.iter().map(|o| o.trimp));
+    let mech_scale = scale_of(calibration.iter().map(|o| o.mech));
+    let ch = |f: fn(&DayObs) -> Option<f64>| calibration.iter().map(f).collect::<Vec<_>>();
     let mut hrv = LocalLevel::new(&ch(|o| o.ln_rmssd));
     let mut rhr = LocalLevel::new(&ch(|o| o.rhr));
     let mut skin = LocalLevel::new(&ch(|o| o.skin));
@@ -205,7 +212,7 @@ pub fn run(obs: &[DayObs], p: Params) -> Run {
     let q: Vecn = [0.03f64.powi(2), 0.15f64.powi(2), 0.15f64.powi(2), 0.35f64.powi(2)];
 
     // state: P starts at the first VDOT observation (or unknown, large variance); loads at 1 typical day
-    let first_vdot = obs.iter().flat_map(|o| o.vdot.iter()).map(|v| v.0).next();
+    let first_vdot = calibration.iter().flat_map(|o| o.vdot.iter()).map(|v| v.0).next();
     let mut x: Vecn = [first_vdot.unwrap_or(45.0), 1.0, 1.0, 0.0];
     let mut pm: Mat = [[0.0; N]; N];
     pm[IP][IP] = if first_vdot.is_some() { 4.0 } else { 400.0 };
@@ -237,6 +244,7 @@ pub fn run(obs: &[DayObs], p: Params) -> Run {
             cm = ac * cm + (1.0 - ac) * lm;
         }
         let prior_x = x;
+        let prior_pm = pm;
 
         // ---- observations of the morning (and the day's runs)
         let mut rows: Vec<Row> = Vec::new();
@@ -265,12 +273,14 @@ pub fn run(obs: &[DayObs], p: Params) -> Run {
             let s = dot(&row.h, &ph) + row.r;
             let innov = row.y - pred;
             loglik += -0.5 * ((2.0 * std::f64::consts::PI * s).ln() + innov * innov / s);
-            let sk = skill.entry(row.name).or_default();
-            if row.name != "vdot" {
+            if t >= split && row.name != "vdot" {
+                let err = row.y - dot(&row.h, &prior_x) - row.d;
+                let variance = dot(&row.h, &matvec(&prior_pm, &row.h)) + row.r;
+                let sk = skill.entry(row.name).or_default();
                 sk.n += 1;
-                sk.abs_model += innov.abs();
+                sk.abs_model += err.abs();
                 sk.abs_naive += row.y.abs();
-                sk.nis += innov * innov / s;
+                sk.nis += err * err / variance;
             }
             let k: Vecn = std::array::from_fn(|i| ph[i] / s);
             for i in 0..N {
@@ -425,15 +435,27 @@ pub fn analyze(obs: &[DayObs]) -> Value {
     if obs.len() < 7 {
         return json!({"version": MODEL_VERSION, "available": false, "reason": "fewer than 7 days"});
     }
+    // Fit today's descriptive state on all available history. Evaluate a separate,
+    // frozen replay so validation cannot delay the live estimate by two weeks.
     let r = fit(obs);
-    let skill: serde_json::Map<String, Value> = r.skill.iter().filter(|(_, s)| s.n >= 5).map(|(k, s)| {
+    let validate = obs.len() >= 42;
+    let split = if validate { obs.len() - 14 } else { obs.len() };
+    let mut validation_params = Value::Null;
+    let held_out = if validate {
+        // Historical pace-derived observations may have been recalculated using today's
+        // thresholds. Omit them from the physiological validation replay.
+        let mut replay = obs.to_vec();
+        for day in &mut replay { day.vdot.clear(); }
+        let params = fit(&replay[..split]).params;
+        validation_params = json!({"tau_cardio_d": params.tau_f, "tau_mech_d": params.tau_m, "tau_systemic_d": params.tau_s});
+        run_frozen(&replay, params, split).skill
+    } else { Default::default() };
+    let skill: serde_json::Map<String, Value> = held_out.iter().filter(|(_, s)| s.n >= 5).map(|(k, s)| {
         (k.to_string(), json!({
             "n": s.n,
             "mae_model": round(s.abs_model / s.n as f64, 3),
             "mae_baseline": round(s.abs_naive / s.n as f64, 3),
-            // > 0: the model predicts tomorrow better than "same as the personal baseline"
-            "skill": round(1.0 - s.abs_model / s.abs_naive.max(1e-9), 3),
-            // ~ 1 when the stated uncertainty is honest
+            "skill": (s.abs_naive > 1e-9).then(|| round(1.0 - s.abs_model / s.abs_naive, 3)),
             "normalised_innovation": round(s.nis / s.n as f64, 2),
         }))
     }).collect();
@@ -447,6 +469,9 @@ pub fn analyze(obs: &[DayObs]) -> Value {
         "params": {"tau_cardio_d": r.params.tau_f, "tau_mech_d": r.params.tau_m, "tau_systemic_d": r.params.tau_s, "tau_chronic_d": r.params.tau_c},
         "loglik": round(r.loglik, 1),
         "smallest_worthwhile_change": r.swc,
+        "validation": {"available": validate, "fit_days": split, "evaluation_days": obs.len() - split,
+            "first_evaluation_date": obs.get(split).map(|o| &o.date), "params": validation_params, "vdot_excluded": true,
+            "conditioned_on": "previous loads and last sleep; all current channels held out together"},
         "skill": skill,
         "today": today,
         "what_if": {"rest_3_days": rest, "key_session_tomorrow": key},
@@ -470,6 +495,20 @@ mod tests {
 
     fn steady(n: usize) -> Vec<DayObs> {
         (0..n).map(|i| day(i, if i % 7 == 6 { 0.0 } else { 80.0 }, 4.0 + 0.08 * noise(i, 1.0), 50.0 + 1.5 * noise(i, 2.0))).collect()
+    }
+
+    #[test]
+    fn held_out_error_is_independent_of_other_channels_this_morning() {
+        let mut d = steady(42);
+        let before = analyze(&d);
+        d[41].ln_rmssd = Some(2.0);
+        d[41].vdot = vec![(80.0, 3.0)];
+        let after = analyze(&d);
+        assert_eq!(before["validation"]["fit_days"], 28);
+        assert_eq!(before["skill"]["rhr"]["n"], 14);
+        assert_eq!(before["skill"]["rhr"], after["skill"]["rhr"]);
+        assert_eq!(before["validation"], after["validation"]);
+        assert!(analyze(&d[..41])["skill"].as_object().unwrap().is_empty());
     }
 
     #[test]

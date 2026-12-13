@@ -46,6 +46,9 @@ struct AppShellView: View {
       // content fades out under the floating bar
       EdgeVeil(edge: .bottom, extra: 44)
 
+      PairingLostBanner(ble: model.ble)
+        .frame(maxHeight: .infinity, alignment: .top)
+
       FormeTabBar(selection: tabSelection, sport: model.sport, planned: router.selectedTab == .sport ? router.plannedStart : nil) {
         if model.sport.state == "active" || model.sport.state == "ending" || model.sport.recoveryUntil != nil {
           router.liveSessionOpen = true
@@ -317,4 +320,27 @@ private struct FormeDestinations: ViewModifier {
 
 extension View {
   func formeDestinations(healthStore: HealthDataStore) -> some View { modifier(FormeDestinations(healthStore: healthStore)) }
+}
+
+/// The strap erased its Bluetooth bond with the iPhone (12 Dec, strap lab command 15): nothing the
+/// app can do alone, iOS keeps the old keys until the strap is forgotten there.
+struct PairingLostBanner: View {
+  @ObservedObject var ble: GooseBLEClient
+
+  var body: some View {
+    if ble.pairingLost {
+      FrostCard(radius: 24, padding: 16, spacing: 8) {
+        Text("Le bracelet a oublié l'iPhone").font(Forme.sans(16, .semibold, relativeTo: .headline)).foregroundStyle(Forme.ink)
+        Text("Réglages → Bluetooth → ⓘ à côté de WHOOP → « Oublier cet appareil », puis reviens ici : iOS proposera de l'appairer à nouveau.")
+          .font(Forme.sans(13, .medium, relativeTo: .footnote)).foregroundStyle(Forme.ink2).fixedSize(horizontal: false, vertical: true)
+        Button("Ouvrir les Réglages") {
+          if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+        }
+        .font(Forme.sans(14, .semibold)).foregroundStyle(Forme.blue).buttonStyle(.plain)
+      }
+      .padding(.horizontal, 16)
+      .padding(.top, 8)
+      .transition(.move(edge: .top).combined(with: .opacity))
+    }
+  }
 }

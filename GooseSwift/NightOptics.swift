@@ -351,6 +351,9 @@ struct FormeNightOpticsCard: View {
           FormeRow(label: FF.day(NightOpticsController.nightDate(n.night), "EEE d MMM") + (x?["continuous"].exists == true ? " · continu" : n.on ? " · avec fenêtres" : " · référence"),
                    sub: sub(x, on: n.on),
                    value: x?["battery_pct_per_h"].d.map { "\(FF.num($0, 2)) %/h" } ?? "—")
+          if let t = x?["continuous"]["timeline"], t.exists {
+            SensorTimelineView(t: t).padding(.bottom, 6)
+          }
         }
         ForEach(Array(r["conclusions"].arr.enumerated()), id: \.offset) { i, c in
           if i == 0 { FormeDivider() }
@@ -384,5 +387,54 @@ struct FormeNightOpticsCard: View {
     }
     if let h = x["battery_hours"].d { parts.append("batterie sur \(FF.num(h, 1)) h") }
     return parts.isEmpty ? "en cours" : parts.joined(separator: " · ")
+  }
+}
+
+/// One night of the strap's sensor sequence (Rust night_optics::sensor_timeline): SpO2 measurements
+/// (red), green bursts (green), the green LED setting changes (ticks), then the counts in words.
+struct SensorTimelineView: View {
+  let t: J
+
+  var body: some View {
+    let from = t["from"].d ?? 0, to = t["to"].d ?? 1
+    VStack(alignment: .leading, spacing: 6) {
+      Canvas { ctx, size in
+        let x = { (ts: Double) in CGFloat((ts - from) / max(1, to - from)) * size.width }
+        ctx.fill(Path(roundedRect: CGRect(x: 0, y: size.height / 2 - 1, width: size.width, height: 2), cornerRadius: 1), with: .color(Forme.sunken))
+        for (key, color, y) in [("bursts", Color.green, 0.0), ("spo2", Color.red, size.height / 2)] as [(String, Color, CGFloat)] {
+          for s in t[key]["starts"].arr {
+            let a = s[0].d ?? 0, len = s[1].d ?? 1
+            ctx.fill(Path(CGRect(x: x(a), y: y, width: max(1.5, x(a + len) - x(a)), height: size.height / 2)), with: .color(color.opacity(0.8)))
+          }
+        }
+        for c in t["green_config"].arr.dropFirst() {
+          let a = x(c["ts"].d ?? 0)
+          ctx.stroke(Path { p in p.move(to: CGPoint(x: a, y: 0)); p.addLine(to: CGPoint(x: a, y: size.height)) }, with: .color(Forme.ink), lineWidth: 1)
+        }
+      }
+      .frame(height: 16)
+      .accessibilityLabel(summary)
+      Text(summary).font(Forme.sans(12, .medium, relativeTo: .caption)).foregroundStyle(Forme.muted).fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  private var summary: String {
+    var parts: [String] = []
+    let s = t["spo2"], b = t["bursts"]
+    if let n = s["count"].i, n > 0 {
+      parts.append("\(n) mesures SpO₂ de \(FF.num(s["median_s"].d)) s" + (s["period_s"].d.map { " toutes les \(FF.num($0 / 60)) min" } ?? ""))
+    }
+    if let n = b["count"].i, n > 0 {
+      parts.append("\(n) rafales vertes de \(FF.num(b["median_s"].d)) s" + (b["period_s"].d.map { " toutes les \(FF.num($0 / 60)) min" } ?? ""))
+    }
+    if let o = t["overlap_spo2_burst_s"].i, o > 0 { parts.append("\(o) s de chevauchement") }
+    if let c = t["green_config_changes"].i, t["green_config"].arr.count > 0 { parts.append("vert réglé \(c) fois") }
+    let rr = t["rr_still_sleep_pct"]
+    if let o = rr["outside"].d {
+      var r = "R-R \(FF.num(o)) % hors mesures"
+      if let m = rr["spo2"].d { r += ", \(FF.num(m)) % pendant la SpO₂" }
+      parts.append(r)
+    }
+    return parts.joined(separator: " · ")
   }
 }

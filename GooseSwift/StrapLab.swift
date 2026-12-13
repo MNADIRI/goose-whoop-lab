@@ -548,6 +548,13 @@ final class StrapLabController: ObservableObject {
 
   static let afeRevision = 1
   static let sweepRevision = 1
+  /// 12 Dec 08:11: unknown command 15 (payload 01) made the strap drop the link and erase its
+  /// Bluetooth bond with the iPhone (every reconnection then failed with "Peer removed pairing
+  /// information" until the strap was forgotten in iOS and paired again). The sweep can reach
+  /// commands that unpair, reset or erase: it no longer runs on its own nor from the button.
+  static let sweepEnabled = false
+  /// numbers seen doing damage: never sent again, whatever runs the sweep
+  static let dangerous: Set<Int> = [15]
   /// command numbers of Rust/core/src/commands.rs (the APK catalogue); the sweep sends the others
   static let catalogue: Set<Int> = [1, 2, 3, 7, 10, 11, 14, 16, 19, 20, 22, 23, 25, 26, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42,
     43, 44, 45, 52, 53, 63, 66, 67, 68, 69, 76, 77, 79, 80, 81, 82, 83, 84, 96, 97, 98, 105, 106, 107, 108, 115, 116, 117,
@@ -560,7 +567,7 @@ final class StrapLabController: ObservableObject {
     running = true
     Task { @MainActor in
       await self.afeCampaign(auto: false)
-      if self.stopRequested { self.running = false } else { await self.commandSweep(auto: false) }
+      if self.stopRequested || !Self.sweepEnabled { self.running = false } else { await self.commandSweep(auto: false) }
     }
   }
 
@@ -685,7 +692,7 @@ final class StrapLabController: ObservableObject {
     if auto { autopilot = "Balayage des commandes inconnues en cours" }
     let d = UserDefaults.standard
     var skip = Set(d.array(forKey: StrapLabKey.sweepSkip) as? [Int] ?? [])
-    let todo = (0...255).filter { !Self.catalogue.contains($0) && !skip.contains($0) }
+    let todo = (0...255).filter { !Self.catalogue.contains($0) && !skip.contains($0) && !Self.dangerous.contains($0) }
     var start = d.integer(forKey: StrapLabKey.sweepNext)
     var answers: [Answer] = []
     for n in todo where n >= start && !stopRequested {
@@ -896,7 +903,7 @@ final class StrapLabController: ObservableObject {
       Task { @MainActor in await self.afeCampaign(auto: true) }
       return
     }
-    if UserDefaults.standard.integer(forKey: StrapLabKey.sweepDone) < Self.sweepRevision,
+    if Self.sweepEnabled, UserDefaults.standard.integer(forKey: StrapLabKey.sweepDone) < Self.sweepRevision,
        let synced = ble.lastHistoricalSyncCompletedAt, Date().timeIntervalSince(synced) < 20 * 60 {
       guard daytime, !activityActive(), !captureActive() else { return }
       running = true
@@ -1044,7 +1051,7 @@ final class StrapLabController: ObservableObject {
     let adopted = d.string(forKey: StrapLabKey.promoted).map { "levier adopté : \($0)" } ?? (done >= need ? "aucun levier ne donne de R-R en mouvement" : "R-R en mouvement : \(done)/\(need) mesures")
     let ecg = d.integer(forKey: StrapLabKey.ecgDone) >= Self.ecgRevision ? "campagne ECG faite" : "campagne ECG en attente du bracelet"
     let afe = d.integer(forKey: StrapLabKey.afeDone) >= Self.afeRevision ? "écriture optique testée" : "écriture optique en attente"
-    let sweep = d.integer(forKey: StrapLabKey.sweepDone) >= Self.sweepRevision ? "balayage fait" : "balayage \(d.integer(forKey: StrapLabKey.sweepNext))/255"
+    let sweep = !Self.sweepEnabled ? "balayage arrêté (commande 15 a effacé l'appairage)" : d.integer(forKey: StrapLabKey.sweepDone) >= Self.sweepRevision ? "balayage fait" : "balayage \(d.integer(forKey: StrapLabKey.sweepNext))/255"
     autopilot = "\(read) · \(ecg) · \(afe) · \(sweep) · \(adopted)"
   }
 
