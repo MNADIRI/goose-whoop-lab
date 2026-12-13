@@ -197,7 +197,10 @@ extension GooseBLEClient {
   }
 
   /// At the end of a sync: packets received for the pages that were behind.
+  static let lastSyncKey = "ble.history.lastCompletedAt"
+
   func learnPacketsPerPage(packets: Int) {
+    UserDefaults.standard.set(Date(), forKey: Self.lastSyncKey)
     defer { historicalPagesAtSyncStart = nil }
     guard let pages = historicalPagesAtSyncStart, pages >= 30, packets > 0 else { return }
     let observed = min(20, max(0.5, Double(packets) / Double(pages)))
@@ -213,7 +216,9 @@ extension GooseBLEClient {
     let pages = newest >= acked ? newest - acked : newest + end - acked
     if historicalPagesAtSyncStart == nil { historicalPagesAtSyncStart = pages }
     let packets = Int(Double(pages) * learntPacketsPerPage)
-    let gap = lastHistoricalSyncCompletedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+    // the previous sync, from an earlier launch too (13 Dec: each relaunch showed a catch-up)
+    let previous = lastHistoricalSyncCompletedAt ?? (UserDefaults.standard.object(forKey: Self.lastSyncKey) as? Date)
+    let gap = previous.map { Date().timeIntervalSince($0) } ?? .infinity
     let catchUp = packets >= Self.catchUpThresholdPackets && gap >= Self.catchUpMinGap
     historicalBacklogPackets = catchUp ? packets : 0
     CaptureFrameWriteQueue.bulkMode = catchUp
