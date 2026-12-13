@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import SQLite3
 
 /// whoop-lab: incremental export of raw strap frames to a user-chosen folder (typically iCloud Drive),
@@ -13,7 +14,13 @@ import SQLite3
 @MainActor
 final class WhoopLabAutoExport: ObservableObject {
   static let autoHistoricalSyncKey = "whoopLab.autoHistoricalSync"
-  static let syncInterval: TimeInterval = 5 * 60
+  /// History sync cadence: a small burst every minute while the app is open, every 2 min in the
+  /// background (13 Dec: at 5 min the opening often landed mid-sync and the data was minutes old;
+  /// a 2 min burst takes ~10 s). The analysis keeps its own throttle (90 s open, 15-45 min closed).
+  static let syncIntervalForeground: TimeInterval = 60
+  static let syncIntervalBackground: TimeInterval = 2 * 60
+  static var syncInterval: TimeInterval { AppForegroundState.isBackground ? syncIntervalBackground : syncIntervalForeground }
+  private var foregroundObserver: NSObjectProtocol?
   static let exportInterval: TimeInterval = 10 * 60
   nonisolated static let maxRowsPerChunk = 200_000
 
@@ -56,6 +63,12 @@ final class WhoopLabAutoExport: ObservableObject {
     timer.tolerance = 15
     RunLoop.main.add(timer, forMode: .common)
     self.timer = timer
+    // opening the app syncs at once instead of waiting for the next tick
+    if foregroundObserver == nil {
+      foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor in self?.tick(opening: true) }
+      }
+    }
     checkUploads(force: true)
     if !defaults.bool(forKey: "whoop-lab.outbox.seeded"), let folder = resolveFolder() {
       workQueue.async { [weak self] in
@@ -68,10 +81,10 @@ final class WhoopLabAutoExport: ObservableObject {
     }
   }
 
-  func tick(now: Date = Date()) {
+  func tick(now: Date = Date(), opening: Bool = false) {
     if autoHistoricalSync, let ble, ble.canStartPeriodicSync {
       let last = ble.lastHistoricalSyncCompletedAt ?? .distantPast
-      if now.timeIntervalSince(last) >= Self.syncInterval {
+      if now.timeIntervalSince(last) >= (opening ? 20 : Self.syncInterval) {
         ble.record(source: "whoop-lab", title: "auto_sync.requested", body: "since_last=\(Int(now.timeIntervalSince(last)))s")
         ble.syncHistoricalPackets()
         return

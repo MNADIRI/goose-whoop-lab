@@ -180,10 +180,30 @@ extension GooseBLEClient {
 
   // MARK: catch-up after a long gap (strap flat, app closed or unavailable)
 
-  /// About 15 history packets per strap page (146 234 packets for 9 679 pages on 1 Dec).
-  static let packetsPerHistoryPage = 15
+  /// About 15 history packets per strap page during the day (146 234 packets for 9 679 pages on
+  /// 1 Dec), but about 1 at night with the optical sensors on (13 Dec: 334 pages, 361 packets every
+  /// 6 min). The ratio is learnt from each sync; this is the starting value.
+  static let packetsPerHistoryPage = 15.0
+  private static let packetsPerPageKey = "ble.history.packetsPerPage"
   /// one hour of history: below that a sync is routine
   static let catchUpThresholdPackets = 3_600
+  /// a sync this soon after the previous one is never a catch-up, whatever the page count says
+  /// (13 Dec night: every 6 min sync showed « Rattrapage 7 % » for 6 minutes of data)
+  static let catchUpMinGap: TimeInterval = 45 * 60
+
+  var learntPacketsPerPage: Double {
+    let v = UserDefaults.standard.double(forKey: Self.packetsPerPageKey)
+    return v > 0 ? v : Self.packetsPerHistoryPage
+  }
+
+  /// At the end of a sync: packets received for the pages that were behind.
+  func learnPacketsPerPage(packets: Int) {
+    defer { historicalPagesAtSyncStart = nil }
+    guard let pages = historicalPagesAtSyncStart, pages >= 30, packets > 0 else { return }
+    let observed = min(20, max(0.5, Double(packets) / Double(pages)))
+    let blended = learntPacketsPerPage * 0.5 + observed * 0.5
+    UserDefaults.standard.set(blended, forKey: Self.packetsPerPageKey)
+  }
 
   /// GET_DATA_RANGE words [?, read, newest, acked, tag, end]: pages between the acknowledged one and
   /// the newest, wrapping at `end`.
@@ -191,8 +211,10 @@ extension GooseBLEClient {
     guard w.count >= 6, w[5] > 0 else { return }
     let (newest, acked, end) = (Int(w[2]), Int(w[3]), Int(w[5]))
     let pages = newest >= acked ? newest - acked : newest + end - acked
-    let packets = pages * Self.packetsPerHistoryPage
-    let catchUp = packets >= Self.catchUpThresholdPackets
+    if historicalPagesAtSyncStart == nil { historicalPagesAtSyncStart = pages }
+    let packets = Int(Double(pages) * learntPacketsPerPage)
+    let gap = lastHistoricalSyncCompletedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+    let catchUp = packets >= Self.catchUpThresholdPackets && gap >= Self.catchUpMinGap
     historicalBacklogPackets = catchUp ? packets : 0
     CaptureFrameWriteQueue.bulkMode = catchUp
     if catchUp {

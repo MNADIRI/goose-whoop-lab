@@ -626,6 +626,7 @@ extension GooseBLEClient {
     historicalRangePollOnly = false
     historicalBacklogPackets = 0
     CaptureFrameWriteQueue.bulkMode = false
+    if !rangeOnly { learnPacketsPerPage(packets: historicalPacketsReceivedThisSync) } else { historicalPagesAtSyncStart = nil }
     publishHistoricalPacketCountIfNeeded(force: true, at: completedAt)
     historicalSyncStatus = "synced"
     lastHistoricalSyncCompletedAt = completedAt
@@ -662,6 +663,7 @@ extension GooseBLEClient {
     isHistoricalSyncing = false
     historicalRangePollOnly = false
     historicalBacklogPackets = 0
+    historicalPagesAtSyncStart = nil
     CaptureFrameWriteQueue.bulkMode = false
     publishHistoricalPacketCountIfNeeded(force: true)
     historicalSyncStatus = "failed"

@@ -66,6 +66,9 @@ final class GooseBLEClient: NSObject, ObservableObject {
   /// packets this sync is expected to bring (strap pages behind x 15), 0 below one hour of history:
   /// drives the catch-up progress and the larger write batches
   @Published var historicalBacklogPackets = 0
+  /// strap pages behind at the start of the running sync (first GET_DATA_RANGE): with the packets
+  /// it brought, teaches the packets-per-page ratio
+  var historicalPagesAtSyncStart: Int?
   @Published var lastHistoricalSyncCompletedAt: Date?
   @Published var lastHistoricalRangeCommandStatus = "No GET_DATA_RANGE response"
   @Published var alarmCommandStatus = "No alarm command sent"
