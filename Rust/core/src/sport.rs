@@ -38,6 +38,9 @@ pub const FEATURES: [&str; 16] = [
 ];
 const PRE_BUFFER_S: i64 = 120;
 const POST_BUFFER_S: i64 = 180;
+/// how far back one engine step looks: a replay starting less than this after a known session sees
+/// that session's minutes
+const LOOKBACK_S: i64 = 40 * 60;
 const IMU_FS: f64 = 100.0;
 
 pub fn ensure_tables(conn: &Connection) -> GooseResult<()> {
@@ -1621,6 +1624,51 @@ pub fn store_gps(args: &GpsArgs) -> GooseResult<Value> {
 /// A session the athlete closed in the app: its end is theirs, nothing reopens or removes it.
 const STOPPED_BY_ATHLETE: &str = "SELECT target_id FROM sport_annotations WHERE target = 'session' AND field = 'stopped'";
 
+/// End (+1 min) of the latest session, other than a sauna or a discarded one, covering `t`; `t` if none.
+fn covered_until(conn: &Connection, t: i64, now: i64) -> GooseResult<i64> {
+    let end: Option<i64> = conn.query_row(
+        "SELECT MAX(COALESCE(end_ts, ?2)) FROM sport_sessions WHERE start_ts <= ?1 AND COALESCE(end_ts, ?2) >= ?1 AND status != 'discarded' AND source != ?3",
+        params![t, now, heat::SAUNA_SOURCE],
+        |r| r.get(0),
+    )?;
+    Ok(end.map_or(t, |e| (e + 60).max(t)))
+}
+
+/// Automatic sessions that repeat another one: an unlabelled auto session lying for at least half
+/// of its length inside a session started by hand, labelled, or detected earlier is removed (its
+/// minutes are the other's). 13 Dec: the run started by hand at 17:24 came back as an auto
+/// session 17:24-18:07 from the replay. Logged as "merged" (not "deleted": the replay must still
+/// be free to look at those hours).
+pub fn merge_duplicates(conn: &Connection, now: i64) -> GooseResult<Vec<String>> {
+    let pairs: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT a.id, b.id FROM sport_sessions a JOIN sport_sessions b ON b.id != a.id
+             WHERE a.source = 'auto' AND a.label_status = 'pending' AND a.status = 'ended'
+               AND b.status != 'discarded' AND b.source != ?2 AND a.source != ?2
+               AND (b.source != 'auto' OR b.label_status != 'pending' OR b.start_ts < a.start_ts OR (b.start_ts = a.start_ts AND b.id < a.id))
+               AND MIN(COALESCE(a.end_ts, ?1), COALESCE(b.end_ts, ?1)) - MAX(a.start_ts, b.start_ts)
+                   >= (COALESCE(a.end_ts, ?1) - a.start_ts) / 2.0
+               AND COALESCE(a.end_ts, ?1) > a.start_ts
+             ORDER BY a.start_ts",
+        )?
+        .query_map(params![now, heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut merged: Vec<String> = Vec::new();
+    for (dup, kept) in pairs {
+        if merged.contains(&dup) || merged.contains(&kept) {
+            continue;
+        }
+        conn.execute("DELETE FROM sport_segments WHERE session_id = ?1", [&dup])?;
+        conn.execute("DELETE FROM sport_sessions WHERE id = ?1", [&dup])?;
+        conn.execute(
+            "INSERT INTO sport_annotations (ts, target, target_id, field, old_value, new_value, engine_version, source) VALUES (?1, 'session', ?2, 'merged', NULL, ?3, ?4, 'dedupe')",
+            params![now, dup, kept, ENGINE_VERSION],
+        )?;
+        merged.push(dup);
+    }
+    Ok(merged)
+}
+
 fn new_session(conn: &Connection, start: i64, source: &str, label: Option<&str>, now: i64, resume_from: Option<i64>) -> GooseResult<String> {
     // an auto session that ended less than 5 min before this start is resumed, never duplicated;
     // never one that starts after this one, one the athlete closed, or (replay) one the replay did
@@ -1639,6 +1687,9 @@ fn new_session(conn: &Connection, start: i64, source: &str, label: Option<&str>,
             return Ok(id);
         }
     }
+    // an automatic start never falls inside another session: it begins after it (13 Dec: the
+    // replay backdated a start into the run started by hand and listed the run twice)
+    let start = if source == "auto" { start.max(covered_until(conn, start, now)?) } else { start };
     let id = format!("sp-{start}");
     conn.execute(
         "INSERT OR IGNORE INTO sport_sessions (id, start_ts, status, source, engine_version, label_type, label_status, created_at, updated_at) VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -1667,7 +1718,7 @@ pub fn update(args: &UpdateArgs) -> GooseResult<Value> {
     let mut st = state_get(&conn, "engine")?.unwrap_or_else(|| json!({"state": "idle"}));
     let state = st["state"].as_str().unwrap_or("idle").to_string();
     let p = profile(&conn, now, args.age)?;
-    let from = now - 40 * 60;
+    let from = now - LOOKBACK_S;
     let imu = load_imu(&conn, from as f64, (now + 1) as f64)?;
     let mut secs = load_secs(&conn, from, now + 1)?;
     if let Some(lag) = args.history_lag_s {
@@ -2207,6 +2258,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     ensure_tables(&conn)?;
     let _ = crate::whoop5_store::ingest(&conn);
     let now = args.now_unix.unwrap_or_else(now_s);
+    let merged = merge_duplicates(&conn, now)?;
     let saved = state_get(&conn, "engine")?;
     // a replay fix bumps BACKFILL_VERSION: the last days are replayed once more (sessions the
     // older replay missed are created; windows holding a session are left alone)
@@ -2245,7 +2297,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     }
     let from = done_until.max(now - args.days.unwrap_or(14) * 86_400);
     if to <= from {
-        return Ok(json!({"from": from, "to": to, "windows": 0, "replayed": 0, "labelled": 0, "sessions": [], "saunas": [], "waiting_for_history": true}));
+        return Ok(json!({"from": from, "to": to, "windows": 0, "replayed": 0, "labelled": 0, "sessions": [], "saunas": [], "merged": merged, "waiting_for_history": true}));
     }
     let p = profile(&conn, to, args.age)?;
     let mut windows: Vec<(i64, i64)> = Vec::new();
@@ -2278,9 +2330,12 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
         let c = Connection::open(&args.database_path)?;
         for (a, b) in &windows {
             let (a, b) = ((a - 20 * 60).max(from), (b + 40 * 60).min(to));
+            // sessions ending up to one engine look-back before the stretch count too: 13 Dec, the
+            // stretch began 26 s after the run stopped by hand, the replay saw the run's minutes
+            // without a hold and opened it a second time
             let known: Vec<(i64, i64)> = c
                 .prepare("SELECT start_ts, COALESCE(end_ts, ?3) FROM sport_sessions WHERE start_ts <= ?2 AND COALESCE(end_ts, ?3) >= ?1 AND source != ?4 AND status != 'discarded' ORDER BY start_ts")?
-                .query_map(params![a, b, now, heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map(params![a - LOOKBACK_S, b, now, heat::SAUNA_SOURCE], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
             let mut cur = a;
             let mut hold: Option<i64> = None;
@@ -2290,6 +2345,8 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
                 }
                 if e0 + 60 > cur {
                     cur = e0 + 60;
+                }
+                if hold.is_none_or(|h| e0 > h) {
                     hold = Some(e0);
                 }
             }
@@ -2374,6 +2431,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
     let conn = Connection::open(&args.database_path)?;
     state_set(&conn, "engine", &saved.unwrap_or_else(|| json!({"state": "idle"})))?;
     let saunas = heat::sync(&conn, from, to, p.rest, now)?;
+    let merged: Vec<String> = merged.into_iter().chain(merge_duplicates(&conn, now)?).collect();
     state_set(&conn, "backfill", &json!({"done_until": held.map_or(to, |h| h.min(to)), "at": now, "v": BACKFILL_VERSION}))?;
     let mut labelled = 0;
     for l in &args.labels {
@@ -2393,7 +2451,7 @@ pub fn backfill(args: &BackfillArgs) -> GooseResult<Value> {
         .prepare("SELECT id, start_ts, end_ts, status, source, predicted_type, probs_json, confidence, summary_json, model_version, label_type, label_status FROM sport_sessions WHERE start_ts >= ?1 AND start_ts <= ?2 ORDER BY start_ts")?
         .query_map(params![from - 3600, to], row_session)?
         .collect::<Result<_, _>>()?;
-    Ok(json!({"from": from, "to": to, "windows": windows.len(), "replayed": replayed, "labelled": labelled, "sessions": sessions, "saunas": saunas, "more": more}))
+    Ok(json!({"from": from, "to": to, "windows": windows.len(), "replayed": replayed, "labelled": labelled, "sessions": sessions, "saunas": saunas, "merged": merged, "more": more}))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2484,6 +2542,7 @@ pub fn list(args: &ListArgs) -> GooseResult<Value> {
     let conn = Connection::open(&args.database_path)?;
     ensure_tables(&conn)?;
     // a newer engine re-analyses finished sessions once (human-labelled segments are kept)
+    merge_duplicates(&conn, now_s())?;
     let stale: Vec<String> = conn
         .prepare("SELECT id FROM sport_sessions WHERE status = 'ended' AND engine_version != ?1 AND source != ?2")?
         .query_map([ENGINE_VERSION, heat::SAUNA_SOURCE], |r| r.get(0))?
@@ -3133,6 +3192,48 @@ mod tests {
             .query_map([], |r| Ok((r.get::<_, i64>(0)? - t0, r.get::<_, i64>(1)? - t0, r.get(2)?))).unwrap().flatten().collect();
         assert_eq!(back.len(), 1, "{back:?}");
         assert!(back[0].0 <= 1800 && back[0].1 >= 3600 && back[0].1 <= 4200 + 300 && back[0].2 == "ended", "{back:?}");
+    }
+
+    /// 13 Dec: run started and stopped by hand; the next replay began 26 s after the stop, saw
+    /// the run's minutes in its look-back and opened it again as an auto session.
+    #[test]
+    fn a_replay_starting_just_after_a_manual_run_does_not_open_it_again() {
+        let (dir, t0, end) = workout_then_sauna_day();
+        let dbs = dir.path().join("t.sqlite").to_string_lossy().to_string();
+        let conn = Connection::open(&dbs).unwrap();
+        conn.execute("DELETE FROM sport_sessions", []).unwrap();
+        let (s, e) = (t0 + 30 * 60, t0 + 65 * 60);
+        new_session(&conn, s, "manual", Some("course"), s, None).unwrap();
+        conn.execute("UPDATE sport_sessions SET status = 'ended', end_ts = ?1", [e]).unwrap();
+        annotate_row(&conn, "session", &format!("sp-{s}"), "stopped", None, Some("athlete"), "manual_stop").unwrap();
+        state_set(&conn, "backfill", &json!({"done_until": e + 26, "at": e + 600, "v": BACKFILL_VERSION})).unwrap();
+        state_set(&conn, "engine", &json!({"state": "idle"})).unwrap();
+        backfill(&BackfillArgs { database_path: dbs.clone(), days: Some(14), now_unix: Some(end + 3600), age: Some(30.0), labels: vec![], budget_s: None }).unwrap();
+        let auto: Vec<(i64, i64)> = conn.prepare("SELECT start_ts, end_ts FROM sport_sessions WHERE source = 'auto' AND status != 'discarded'").unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? - t0, r.get::<_, i64>(1)? - t0))).unwrap().flatten().collect();
+        assert!(auto.iter().all(|(a, _)| *a >= e - t0), "{auto:?}");
+    }
+
+    /// The duplicate already stored is folded into the run kept by hand, once, and an auto start
+    /// never falls inside another session.
+    #[test]
+    fn an_auto_copy_of_a_manual_run_is_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("t.sqlite")).unwrap();
+        ensure_tables(&conn).unwrap();
+        let (s, e) = (1_797_179_084, 1_797_181_490);
+        new_session(&conn, s, "manual", Some("course"), s, None).unwrap();
+        conn.execute("UPDATE sport_sessions SET status = 'ended', end_ts = ?1", [e]).unwrap();
+        conn.execute("INSERT INTO sport_sessions (id, start_ts, end_ts, status, source, engine_version, label_status, created_at, updated_at) VALUES ('sp-1797179160', 1797179160, 1797181620, 'ended', 'auto', 'sport-7', 'pending', 1797181696, 1797181696)", []).unwrap();
+        // a real second session the next morning stays
+        conn.execute("INSERT INTO sport_sessions (id, start_ts, end_ts, status, source, engine_version, label_status, created_at, updated_at) VALUES ('sp-1797240000', 1797240000, 1797242000, 'ended', 'auto', 'sport-7', 'pending', 1797242000, 1797242000)", []).unwrap();
+        assert_eq!(merge_duplicates(&conn, e + 9000).unwrap(), vec!["sp-1797179160".to_string()]);
+        assert!(merge_duplicates(&conn, e + 9000).unwrap().is_empty());
+        let ids: Vec<String> = conn.prepare("SELECT id FROM sport_sessions ORDER BY start_ts").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(ids, vec![format!("sp-{s}"), "sp-1797240000".to_string()]);
+        // an automatic start backdated into the run begins after it
+        let id = new_session(&conn, s + 600, "auto", None, e + 100, None).unwrap();
+        assert_eq!(id, format!("sp-{}", e + 60));
     }
 
     /// Past its time budget the replay stops between stretches, keeps its place and finishes on
